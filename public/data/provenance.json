@@ -1,0 +1,59 @@
+{
+  "source": "OpenStreetMap, via the Overpass API",
+  "license": "Open Database License (ODbL) 1.0, https://opendatacommons.org/licenses/odbl/",
+  "attribution": "© OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+  "osmBase": "2026-12-04T09:30:53Z",
+  "bbox": [
+    45.42,
+    12.302,
+    45.452,
+    12.368
+  ],
+  "origin": {
+    "lat": 45.4375,
+    "lon": 12.3325
+  },
+  "themes": {
+    "water": {
+      "theme": "water",
+      "query": "[out:json][timeout:170][bbox:45.42,12.302,45.452,12.368];\n(way[\"natural\"=\"coastline\"];way[\"natural\"=\"water\"];relation[\"natural\"=\"water\"];way[\"waterway\"];nwr[\"place\"~\"island|islet\"];nwr[\"man_made\"~\"pier|quay|breakwater\"];node[\"amenity\"=\"ferry_terminal\"];way[\"amenity\"=\"ferry_terminal\"];relation[\"route\"=\"ferry\"];);\nout body;\n>>;\nout skel qt;",
+      "endpoint": "https://overpass-api.de/api/interpreter",
+      "fetchedAt": "2026-12-04T09:28:07.782Z",
+      "osmBase": "2026-12-04T09:26:51Z",
+      "elements": 102508,
+      "bytes": 10664584,
+      "sha256": "a50c23ea423e7fb5b655983aa1f465335035ca9e0dec6d561cfd5b46c05d0169"
+    },
+    "streets": {
+      "theme": "streets",
+      "query": "[out:json][timeout:170][bbox:45.42,12.302,45.452,12.368];\n(way[\"highway\"~\"footway|pedestrian|steps|path|residential|living_street|unclassified|tertiary|secondary|primary|service|trunk\"];way[\"bridge\"];way[\"railway\"~\"rail|tram|monorail|funicular\"];node[\"railway\"~\"station|stop\"];way[\"place\"=\"square\"];);\nout body;\n>;\nout skel qt;",
+      "endpoint": "https://overpass-api.de/api/interpreter",
+      "fetchedAt": "2026-12-04T09:31:16.369Z",
+      "osmBase": "2026-12-04T09:29:51Z",
+      "elements": 40634,
+      "bytes": 5296107,
+      "sha256": "d4d3cabee39c8fbeeedd7dca8aaa03e0263d7c28ded844068cbd70e45ec0731b"
+    },
+    "buildings": {
+      "theme": "buildings",
+      "query": "[out:json][timeout:170][bbox:45.42,12.302,45.452,12.368];\n(way[\"building\"];relation[\"building\"];way[\"building:part\"];);\nout body;\n>>;\nout skel qt;",
+      "endpoint": "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+      "fetchedAt": "2026-12-04T09:31:42.611Z",
+      "osmBase": "2026-12-04T09:29:51Z",
+      "elements": 112733,
+      "bytes": 12263271,
+      "sha256": "96f7a898cc58268c14676c31b5fe776ad52667df33f85c70bd3a85d3c10d48c7"
+    },
+    "places": {
+      "theme": "places",
+      "query": "[out:json][timeout:170][bbox:45.42,12.302,45.452,12.368];\n(node[\"shop\"];way[\"shop\"];node[\"amenity\"];way[\"amenity\"];node[\"tourism\"];way[\"tourism\"];node[\"historic\"];way[\"historic\"];node[\"craft\"];way[\"leisure\"~\"park|garden|marina|pitch\"];way[\"landuse\"];way[\"natural\"~\"wood|grass|scrub|wetland\"];node[\"place\"~\"suburb|quarter|neighbourhood|square|island|islet\"];);\nout body;\n>;\nout skel qt;",
+      "endpoint": "https://overpass-api.de/api/interpreter",
+      "fetchedAt": "2026-12-04T09:32:22.866Z",
+      "osmBase": "2026-12-04T09:30:53Z",
+      "elements": 23179,
+      "bytes": 3382001,
+      "sha256": "c1a055999e3941dc66fea78e2a78fe5475868b9b77b7e2bee95463eccf938773"
+    }
+  },
+  "generatedBy": "tools/osm/fetch.mjs then tools/osm/build-layout.ts"
+}

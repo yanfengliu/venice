@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "allocations": [
+    {
+      "id": 0,
+      "theme": "venice-simulation"
+    }
+  ]
+}

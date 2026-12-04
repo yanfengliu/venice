@@ -1,0 +1,114 @@
+// Sestiere classification and realistic Venetian ground elevation above ZMPS (Zero Mareografico di Punta della Salute).
+// Piazza San Marco (~0.82 m) is Venice's lowest basin and floods first during Acqua Alta.
+
+import { project } from './geo.ts';
+import type { SestiereId } from './layout.ts';
+
+export interface SestiereMeta {
+  id: SestiereId;
+  label: string;
+  /** Representative centre in local metres. */
+  x: number;
+  y: number;
+  /** Typical rent multiplier and tourist share. */
+  rentFactor: number;
+  touristWeight: number;
+  colour: number;
+}
+
+const p = (lat: number, lon: number): [number, number] => project(lat, lon);
+
+const CENTRES: Record<SestiereId, [number, number]> = {
+  'san-marco': p(45.4342, 12.3378),
+  'san-polo': p(45.4380, 12.3312),
+  'santa-croce': p(45.4394, 12.3228),
+  dorsoduro: p(45.4320, 12.3258),
+  cannaregio: p(45.4448, 12.3270),
+  castello: p(45.4348, 12.3525),
+  giudecca: p(45.4262, 12.3260),
+  'san-giorgio': p(45.4292, 12.3435),
+  tronchetto: p(45.4395, 12.3075),
+};
+
+export const SESTIERI: readonly SestiereMeta[] = [
+  { id: 'san-marco', label: 'San Marco', x: CENTRES['san-marco'][0], y: CENTRES['san-marco'][1], rentFactor: 1.65, touristWeight: 0.34, colour: 0xd99b43 },
+  { id: 'san-polo', label: 'San Polo', x: CENTRES['san-polo'][0], y: CENTRES['san-polo'][1], rentFactor: 1.35, touristWeight: 0.18, colour: 0xc96a4b },
+  { id: 'santa-croce', label: 'Santa Croce', x: CENTRES['santa-croce'][0], y: CENTRES['santa-croce'][1], rentFactor: 1.05, touristWeight: 0.08, colour: 0x7e96a8 },
+  { id: 'dorsoduro', label: 'Dorsoduro', x: CENTRES['dorsoduro'][0], y: CENTRES['dorsoduro'][1], rentFactor: 1.22, touristWeight: 0.14, colour: 0xd4845a },
+  { id: 'cannaregio', label: 'Cannaregio', x: CENTRES['cannaregio'][0], y: CENTRES['cannaregio'][1], rentFactor: 1.08, touristWeight: 0.11, colour: 0xb97b62 },
+  { id: 'castello', label: 'Castello', x: CENTRES['castello'][0], y: CENTRES['castello'][1], rentFactor: 0.98, touristWeight: 0.09, colour: 0x8ea371 },
+  { id: 'giudecca', label: 'Giudecca', x: CENTRES['giudecca'][0], y: CENTRES['giudecca'][1], rentFactor: 0.90, touristWeight: 0.04, colour: 0x6f9694 },
+  { id: 'san-giorgio', label: 'San Giorgio Maggiore', x: CENTRES['san-giorgio'][0], y: CENTRES['san-giorgio'][1], rentFactor: 0.85, touristWeight: 0.02, colour: 0xc9b48d },
+  { id: 'tronchetto', label: 'Tronchetto', x: CENTRES['tronchetto'][0], y: CENTRES['tronchetto'][1], rentFactor: 0.75, touristWeight: 0.0, colour: 0x7b8085 },
+];
+
+export const SESTIERE_BY_ID: ReadonlyMap<SestiereId, SestiereMeta> = new Map(SESTIERI.map((s) => [s.id, s]));
+
+const SAN_MARCO_XY = p(45.4342, 12.3385);
+const RIALTO_XY = p(45.4380, 12.3359);
+const ACCADEMIA_XY = p(45.4317, 12.3289);
+const SANTA_LUCIA_XY = p(45.4411, 12.3210);
+const TRONCHETTO_X = p(45.440, 12.3128)[0];
+const GIUDECCA_CUT_Y = p(45.4292, 12.330)[1];
+const SAN_GIORGIO_XY = p(45.4292, 12.3435);
+
+/** Classify any local (x, y) metre coordinate into historic Venice's sestieri. */
+export function sestiereAt(x: number, y: number): SestiereId {
+  if (x < TRONCHETTO_X && y > GIUDECCA_CUT_Y) return 'tronchetto';
+  if (Math.hypot(x - SAN_GIORGIO_XY[0], y - SAN_GIORGIO_XY[1]) < 360) return 'san-giorgio';
+  // South of the Giudecca Canal
+  const giudeccaLineY = GIUDECCA_CUT_Y - 0.14 * (x + 200);
+  if (y < giudeccaLineY) return 'giudecca';
+  // East of Rio di Palazzo / Campo SS. Giovanni e Paolo -> Castello
+  if (x > 690 || (x > 520 && y < -420)) return 'castello';
+  // North of the upper Grand Canal -> Cannaregio
+  if (y > 390 || (y > 220 && x > -50 && x < 720)) return 'cannaregio';
+  // Inside the eastern bend of the Grand Canal -> San Marco
+  if (x > 110 && y < 220 && y > -680 && x > 140 - (y + 300) * 0.28) return 'san-marco';
+  // South of Rio Nuovo / Grand Canal bend -> Dorsoduro
+  if (y < -220) return 'dorsoduro';
+  // Northwest of San Polo -> Santa Croce
+  if (x < -420) return 'santa-croce';
+  return 'san-polo';
+}
+
+/**
+ * Ground pavement elevation above ZMPS (metres) at (x, y).
+ * Reflects Venice's real topography:
+ * - Piazza San Marco & Molo: 0.80–0.88 m (floods first in Acqua Alta)
+ * - Rialto Mercato / Riva del Vin: 0.96–1.08 m
+ * - Low Cannaregio / San Polo / Dorsoduro riva: 1.05–1.20 m
+ * - Castello, Giudecca, Piazzale Roma, Santa Lucia: 1.25–1.45 m
+ */
+export function elevationAt(x: number, y: number): number {
+  const dSanMarco = Math.hypot(x - SAN_MARCO_XY[0], y - SAN_MARCO_XY[1]);
+  const dRialto = Math.hypot(x - RIALTO_XY[0], y - RIALTO_XY[1]);
+  const dAccademia = Math.hypot(x - ACCADEMIA_XY[0], y - ACCADEMIA_XY[1]);
+  const dRail = Math.hypot(x - SANTA_LUCIA_XY[0], y - SANTA_LUCIA_XY[1]);
+
+  let elev = 1.22;
+  // Piazza San Marco bowl: real Venetian minimum around +0.82 m ZMPS
+  if (dSanMarco < 260) {
+    const t = 1 - dSanMarco / 260;
+    elev -= 0.40 * t * t;
+  }
+  // Rialto waterfront depression
+  if (dRialto < 180) {
+    const t = 1 - dRialto / 180;
+    elev -= 0.22 * t * t;
+  }
+  // Low Campo Accademia / Dorsoduro bend
+  if (dAccademia < 150) {
+    const t = 1 - dAccademia / 150;
+    elev -= 0.14 * t * t;
+  }
+  // Elevated railway/port/Tronchetto/Castello areas
+  if (dRail < 420) {
+    const t = 1 - dRail / 420;
+    elev += 0.18 * t;
+  }
+  const s = sestiereAt(x, y);
+  if (s === 'castello' || s === 'giudecca' || s === 'tronchetto') elev += 0.12;
+  if (s === 'san-giorgio') elev += 0.16;
+  return Math.round(Math.max(0.80, Math.min(1.55, elev)) * 100) / 100;
+}

@@ -1,0 +1,32 @@
+{
+  "name": "venice",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "audit": "npm audit --audit-level=high",
+    "data:fetch": "node tools/osm/fetch.mjs",
+    "data:build": "node tools/osm/build-layout.ts",
+    "models:build": "node tools/models/build-models.ts",
+    "visual": "node tools/visual/sweep.mjs && node tools/visual/controls.mjs"
+  },
+  "dependencies": {
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.10",
+    "@types/three": "0.187.0",
+    "playwright": "1.58.2",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vitest": "5.1.2"
+  }
+}

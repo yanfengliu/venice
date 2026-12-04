@@ -1,0 +1,177 @@
+// Buildings section builder: real Venetian palazzi, townhouses, churches, campanili and
+// iconic landmarks from OpenStreetMap, split west/east of Rialto so each JSON stays well under 1 MiB.
+
+import { project, ringArea, ringCentroid, round1, simplifyRing, type Vec2 } from '../../src/shared/geo.ts';
+import type { BuildingData, BuildingKind, LandmarkId, RoofKind } from '../../src/shared/layout.ts';
+import { sestiereAt } from '../../src/shared/sestieri.ts';
+import { numberTag, type OsmData, type Tags } from './lib/osm.ts';
+import { flat } from './land.ts';
+
+const p = (lat: number, lon: number): Vec2 => project(lat, lon);
+
+const LANDMARK_ANCHORS: { id: LandmarkId; pos: Vec2; radius: number; match?: RegExp; height: number; roof: RoofKind; kind: BuildingKind; name: string }[] = [
+  { id: 'campanile-san-marco', pos: p(45.43404, 12.33902), radius: 22, match: /campanile/i, height: 98.6, roof: 'spire', kind: 'campanile', name: 'Campanile di San Marco' },
+  { id: 'basilica-san-marco', pos: p(45.43455, 12.33971), radius: 55, match: /san marco|basilica/i, height: 22, roof: 'dome', kind: 'church', name: 'Basilica di San Marco' },
+  { id: 'palazzo-ducale', pos: p(45.43370, 12.34040), radius: 65, match: /ducale|doge/i, height: 21, roof: 'flat', kind: 'palazzo', name: 'Palazzo Ducale' },
+  { id: 'salute', pos: p(45.43075, 12.33470), radius: 55, match: /salute/i, height: 34, roof: 'dome', kind: 'church', name: 'Santa Maria della Salute' },
+  { id: 'san-giorgio', pos: p(45.42935, 12.34330), radius: 55, match: /giorgio/i, height: 24, roof: 'dome', kind: 'church', name: 'San Giorgio Maggiore' },
+  { id: 'redentore', pos: p(45.42512, 12.33245), radius: 50, match: /redentore/i, height: 26, roof: 'dome', kind: 'church', name: 'Chiesa del Redentore' },
+  { id: 'frari', pos: p(45.43665, 12.32665), radius: 55, match: /frari|gloriosa/i, height: 24, roof: 'pitched', kind: 'church', name: 'Santa Maria Gloriosa dei Frari' },
+  { id: 'san-giovanni-paolo', pos: p(45.43935, 12.34220), radius: 55, match: /giovanni.*paolo|zanipolo/i, height: 24, roof: 'dome', kind: 'church', name: 'Santi Giovanni e Paolo' },
+  { id: 'santa-lucia', pos: p(45.44140, 12.32070), radius: 70, match: /santa lucia|stazione/i, height: 14, roof: 'flat', kind: 'civic', name: 'Stazione Venezia Santa Lucia' },
+  { id: 'fenice', pos: p(45.43360, 12.33380), radius: 42, match: /fenice/i, height: 19, roof: 'hip', kind: 'civic', name: 'Teatro La Fenice' },
+  { id: 'arsenale', pos: p(45.43480, 12.35020), radius: 60, match: /arsenale/i, height: 15, roof: 'pitched', kind: 'warehouse', name: 'Arsenale di Venezia' },
+];
+
+function hash2d(x: number, y: number): number {
+  let h = (Math.imul(Math.round(x * 3), 374761393) ^ Math.imul(Math.round(y * 3), 668265263)) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function classifyBuilding(tags: Tags, area: number, cx: number, cy: number): { kind: BuildingKind; roof: RoofKind; h: number; tone: number; landmark?: LandmarkId; name?: string } {
+  const b = tags.building ?? 'yes';
+  const name = tags.name;
+  const hHash = hash2d(cx, cy);
+
+  // Check landmark anchors
+  for (const lm of LANDMARK_ANCHORS) {
+    const d = Math.hypot(cx - lm.pos[0], cy - lm.pos[1]);
+    if (d <= lm.radius && ((name && lm.match?.test(name)) || d <= lm.radius * 0.45)) {
+      const explicitH = numberTag(tags, 'height');
+      return {
+        kind: lm.kind,
+        roof: lm.roof,
+        h: round1(explicitH && explicitH > 8 ? Math.max(explicitH, lm.height * 0.85) : lm.height),
+        tone: lm.kind === 'church' || lm.id === 'palazzo-ducale' ? 14 : lm.id === 'campanile-san-marco' ? 13 : 12,
+        landmark: lm.id,
+        name: name ?? lm.name,
+      };
+    }
+  }
+
+  let kind: BuildingKind = 'house';
+  let roof: RoofKind = 'pitched';
+  if (b === 'church' || b === 'cathedral' || b === 'chapel' || tags.amenity === 'place_of_worship') {
+    kind = 'church';
+    roof = area > 500 ? 'dome' : 'pitched';
+  } else if (tags.man_made === 'tower' || /campanile/i.test(name ?? '') || (area < 90 && (numberTag(tags, 'height') ?? 0) > 22)) {
+    kind = 'campanile';
+    roof = 'spire';
+  } else if (/palazzo|ca['’]/i.test(name ?? '') || b === 'palace' || (area > 420 && area < 3500 && tags.historic)) {
+    kind = 'palazzo';
+    roof = 'hip';
+  } else if (b === 'warehouse' || b === 'industrial' || b === 'hangar' || b === 'garages' || b === 'parking') {
+    kind = 'warehouse';
+    roof = 'flat';
+  } else if (b === 'civic' || b === 'public' || b === 'hospital' || b === 'university' || b === 'school' || b === 'train_station' || b === 'museum') {
+    kind = 'civic';
+    roof = 'hip';
+  } else if (b === 'commercial' || b === 'retail' || b === 'hotel') {
+    kind = 'commercial';
+    roof = 'hip';
+  }
+
+  const rawHeight = numberTag(tags, 'height');
+  const rawLevels = numberTag(tags, 'building:levels');
+  let h: number;
+  if (rawHeight && rawHeight >= 3 && rawHeight <= 105) {
+    h = rawHeight;
+  } else if (rawLevels && rawLevels >= 1 && rawLevels <= 10) {
+    h = rawLevels * 3.35 + 1.2;
+  } else {
+    const jitter = ((hHash % 100) / 100) * 3.4;
+    if (kind === 'campanile') h = 34 + jitter * 5;
+    else if (kind === 'church') h = 16 + jitter * 2;
+    else if (kind === 'palazzo') h = 13.5 + jitter;
+    else if (kind === 'warehouse') h = 7.5 + jitter * 0.8;
+    else if (kind === 'civic') h = 12.5 + jitter;
+    else h = 9.8 + jitter;
+  }
+
+  // Tone 0..11 = Venetian warm stucco/terracotta/ochre/rose/sienna/cream; 12..15 = Istrian stone / brick
+  let tone = hHash % 12;
+  if (kind === 'church' || kind === 'civic') tone = 14;
+  else if (kind === 'campanile' || kind === 'warehouse') tone = 13;
+  else if (kind === 'palazzo') tone = (hHash % 4) + 8; // Rich Venetian ochre, terracotta, faded rose, warm cream
+
+  return { kind, roof, h: round1(h), tone, ...(name && (kind === 'palazzo' || kind === 'church' || kind === 'civic') ? { name } : {}) };
+}
+
+export function buildBuildings(
+  osm: OsmData,
+  bounds: [number, number, number, number],
+  log: (line: string) => void,
+): { west: BuildingData[]; east: BuildingData[] } {
+  const west: BuildingData[] = [];
+  const east: BuildingData[] = [];
+  const seenLandmarks = new Set<LandmarkId>();
+
+  const pushPoly = (ring: Vec2[], tags: Tags): void => {
+    const area = Math.abs(ringArea(ring));
+    if (area < 18 || area > 55_000) return;
+    const [cx, cy] = ringCentroid(ring);
+    if (cx < bounds[0] - 40 || cx > bounds[2] + 40 || cy < bounds[1] - 40 || cy > bounds[3] + 40) return;
+
+    const tol = area > 400 ? 0.7 : 0.45;
+    const simple = simplifyRing(ring, tol);
+    if (simple.length < 3) return;
+    // Cap super-noisy rings while keeping architectural silhouette
+    const trimmed = simple.length > 26 ? simplifyRing(simple, 1.3) : simple;
+    if (trimmed.length < 3) return;
+
+    const info = classifyBuilding(tags, area, cx, cy);
+    if (info.landmark) seenLandmarks.add(info.landmark);
+
+    const entry: BuildingData = {
+      poly: flat(trimmed),
+      h: info.h,
+      roof: info.roof,
+      tone: info.tone,
+      kind: info.kind,
+      sestiere: sestiereAt(cx, cy),
+      ...(info.name ? { name: info.name } : {}),
+      ...(info.landmark ? { landmark: info.landmark } : {}),
+    };
+    if (cx < 0) west.push(entry);
+    else east.push(entry);
+  };
+
+  for (const w of osm.taggedWays('building')) {
+    if (!w.tags || w.tags.building === 'no' || w.tags.building === 'roof') continue;
+    const ring = osm.wayRing(w);
+    if (ring) pushPoly(ring, w.tags);
+  }
+
+  for (const r of osm.taggedRelations('building')) {
+    if (!r.tags || r.tags.building === 'no') continue;
+    for (const poly of osm.relationPolygons(r)) {
+      pushPoly(poly.outer, r.tags);
+    }
+  }
+
+  // Guarantee Campanile di San Marco exists explicitly (sometimes mapped only as building:part or tower)
+  if (!seenLandmarks.has('campanile-san-marco')) {
+    const [cx, cy] = p(45.43404, 12.33902);
+    const half = 6.0;
+    east.push({
+      poly: flat([
+        [cx - half, cy - half],
+        [cx + half, cy - half],
+        [cx + half, cy + half],
+        [cx - half, cy + half],
+      ]),
+      h: 98.6,
+      roof: 'spire',
+      tone: 13,
+      kind: 'campanile',
+      sestiere: 'san-marco',
+      name: 'Campanile di San Marco',
+      landmark: 'campanile-san-marco',
+    });
+    seenLandmarks.add('campanile-san-marco');
+  }
+
+  log(`buildings: ${west.length} west + ${east.length} east = ${west.length + east.length} total, ${seenLandmarks.size} landmarks (${[...seenLandmarks].join(', ')})`);
+  return { west, east };
+}

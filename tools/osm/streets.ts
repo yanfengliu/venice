@@ -1,0 +1,473 @@
+// Streets & bridges section builder: real OSM Venetian calli, fondamenta, campi paths,
+// arched footbridges, Santa Lucia railway approaches and arrival portals.
+
+import { dist, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
+import type { BridgeData, BridgeStyle, Portal, StreetEdge, StreetKind, Streets } from '../../src/shared/layout.ts';
+import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
+import type { OsmData, OsmWay } from './lib/osm.ts';
+import { flat } from './land.ts';
+
+const WALKABLE_HIGHWAYS = new Set([
+  'footway',
+  'pedestrian',
+  'steps',
+  'path',
+  'residential',
+  'living_street',
+  'unclassified',
+  'tertiary',
+  'secondary',
+  'primary',
+  'service',
+]);
+
+function inBounds(p: Vec2, bounds: [number, number, number, number], pad = 60): boolean {
+  return p[0] >= bounds[0] - pad && p[0] <= bounds[2] + pad && p[1] >= bounds[1] - pad && p[1] <= bounds[3] + pad;
+}
+
+function classifyBridge(name: string | undefined, len: number): { style: BridgeStyle; arch: number; width: number } {
+  const lower = (name ?? '').toLowerCase();
+  if (lower.includes('rialto')) return { style: 'rialto', arch: 5.8, width: 16.0 };
+  if (lower.includes('accademia')) return { style: 'accademia', arch: 4.8, width: 7.5 };
+  if (lower.includes('scalzi')) return { style: 'scalzi', arch: 4.8, width: 8.5 };
+  if (lower.includes('costituzione') || lower.includes('calatrava')) return { style: 'costituzione', arch: 4.6, width: 9.0 };
+  if (lower.includes('guglie') || lower.includes('tre archi')) return { style: 'stone', arch: 3.1, width: 5.4 };
+  if (lower.includes('sospiri')) return { style: 'stone', arch: 6.2, width: 2.8 };
+  if (len > 30) return { style: 'stone', arch: 3.2, width: 4.8 };
+  if (lower.includes('ferro') || lower.includes('acciaio')) return { style: 'iron', arch: 2.1, width: 3.0 };
+  return { style: 'stone', arch: Math.min(2.6, Math.max(1.4, len * 0.14)), width: Math.min(4.2, Math.max(2.4, len * 0.22)) };
+}
+
+function streetKind(way: OsmWay): StreetKind {
+  const hw = way.tags?.highway ?? 'footway';
+  if (way.tags?.bridge && way.tags.bridge !== 'no') return 'bridge';
+  if (hw === 'steps') return 'steps';
+  if (hw === 'primary' || hw === 'secondary' || hw === 'tertiary' || hw === 'trunk' || hw === 'service') return 'road';
+  if (hw === 'pedestrian') {
+    const name = (way.tags?.name ?? '').toLowerCase();
+    if (name.includes('campo') || name.includes('piazza') || name.includes('campiello')) return 'campo';
+    if (name.includes('fondamenta') || name.includes('riva') || name.includes('zattere')) return 'fondamenta';
+  }
+  const name = (way.tags?.name ?? '').toLowerCase();
+  if (name.includes('fondamenta') || name.includes('riva') || name.includes('zattere')) return 'fondamenta';
+  return 'calle';
+}
+
+function streetWidth(kind: StreetKind, way: OsmWay): number {
+  const raw = Number.parseFloat(way.tags?.width ?? '');
+  if (Number.isFinite(raw) && raw > 1 && raw < 40) return round1(raw);
+  switch (kind) {
+    case 'campo':
+      return 12;
+    case 'fondamenta':
+      return 5.5;
+    case 'bridge':
+      return 3.4;
+    case 'steps':
+      return 2.6;
+    case 'road':
+      return 8.0;
+    default:
+      return 3.2;
+  }
+}
+
+export function buildStreets(osm: OsmData, bounds: [number, number, number, number], log: (line: string) => void): Streets {
+  // ---- Extract real footbridges for 3D rendering and canal clearance intersection -----------
+  const rawBridges: BridgeData[] = [];
+  const bridgeCenters: [number, number][] = [];
+  let bridgeId = 0;
+
+  // Ensure the 4 iconic Grand Canal bridges always have crisp canonical entries
+  const p = (lat: number, lon: number): Vec2 => project(lat, lon);
+  const canonicalBridges: { name: string; a: Vec2; b: Vec2; style: BridgeStyle; arch: number; width: number }[] = [
+    { name: 'Ponte di Rialto', a: p(45.43813, 12.33560), b: p(45.43782, 12.33616), style: 'rialto', arch: 5.8, width: 18.0 },
+    { name: "Ponte dell'Accademia", a: p(45.43146, 12.32872), b: p(45.43195, 12.32914), style: 'accademia', arch: 5.2, width: 7.5 },
+    { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44110, 12.32305), style: 'scalzi', arch: 5.0, width: 8.5 },
+    { name: 'Ponte della Costituzione', a: p(45.43849, 12.31932), b: p(45.43916, 12.31942), style: 'costituzione', arch: 4.8, width: 9.0 },
+  ];
+  for (const cb of canonicalBridges) {
+    const cx = (cb.a[0] + cb.b[0]) / 2;
+    const cy = (cb.a[1] + cb.b[1]) / 2;
+    bridgeCenters.push([cx, cy]);
+    rawBridges.push({
+      id: bridgeId++,
+      name: cb.name,
+      x0: round1(cb.a[0]),
+      y0: round1(cb.a[1]),
+      x1: round1(cb.b[0]),
+      y1: round1(cb.b[1]),
+      width: cb.width,
+      arch: cb.arch,
+      style: cb.style,
+    });
+  }
+
+  for (const w of osm.taggedWays('bridge')) {
+    if (!w.tags || w.tags.bridge === 'no' || w.tags.railway || w.tags.highway === 'motorway') continue;
+    const pts = osm.wayPoints(w);
+    if (pts.length < 2) continue;
+    const a = pts[0];
+    const b = pts[pts.length - 1];
+    if (!inBounds(a, bounds, 0) || !inBounds(b, bounds, 0)) continue;
+    const len = dist(a, b);
+    if (len < 3.5 || len > 85) continue;
+    const cx = (a[0] + b[0]) / 2;
+    const cy = (a[1] + b[1]) / 2;
+    // Deduplicate parallel ways on the same footbridge deck (within 8 m)
+    let dup = false;
+    for (const [bx, by] of bridgeCenters) {
+      if (Math.hypot(cx - bx, cy - by) < 8.5) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) continue;
+    bridgeCenters.push([cx, cy]);
+    const spec = classifyBridge(w.tags.name, len);
+    rawBridges.push({
+      id: bridgeId++,
+      ...(w.tags.name ? { name: w.tags.name } : {}),
+      x0: round1(a[0]),
+      y0: round1(a[1]),
+      x1: round1(b[0]),
+      y1: round1(b[1]),
+      width: round1(spec.width),
+      arch: round1(spec.arch),
+      style: spec.style,
+    });
+  }
+
+  // ---- Build compact walkable pedestrian graph --------------------------------------------
+  // Snap coordinates to a 10 m grid to merge parallel sidewalks, campo corners and micro-segments,
+  // keeping streets.json compact (~550 KiB) and pedestrian routing fast and fully connected.
+  const CELL = 10.0;
+  const nodeKeyToIdx = new Map<string, number>();
+  const coords: Vec2[] = [];
+  const nodeIndex = (pt: Vec2): number => {
+    const gx = Math.round(pt[0] / CELL);
+    const gy = Math.round(pt[1] / CELL);
+    const key = `${gx},${gy}`;
+    let idx = nodeKeyToIdx.get(key);
+    if (idx === undefined) {
+      idx = coords.length;
+      nodeKeyToIdx.set(key, idx);
+      coords.push([round1(pt[0]), round1(pt[1])]);
+    }
+    return idx;
+  };
+
+  interface RawEdge {
+    a: number;
+    b: number;
+    length: number;
+    width: number;
+    kind: StreetKind;
+  }
+  const edgeMap = new Map<string, RawEdge>();
+  const addEdge = (a: number, b: number, length: number, width: number, kind: StreetKind): void => {
+    if (a === b || length < 0.8) return;
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    const key = `${lo}:${hi}`;
+    const existing = edgeMap.get(key);
+    if (!existing || length < existing.length) {
+      edgeMap.set(key, { a: lo, b: hi, length, width, kind });
+    }
+  };
+
+  for (const w of osm.ways.values()) {
+    const hw = w.tags?.highway;
+    const isSquare = w.tags?.place === 'square';
+    if (!isSquare && (!hw || !WALKABLE_HIGHWAYS.has(hw))) continue;
+    if (w.tags?.access === 'private' || w.tags?.foot === 'no') continue;
+    const rawPts = osm.wayPoints(w);
+    if (rawPts.length < 2) continue;
+    if (!inBounds(rawPts[0], bounds, 20) && !inBounds(rawPts[rawPts.length - 1], bounds, 20)) continue;
+    const isArea = isSquare || (w.tags?.area === 'yes' && osm.isClosed(w));
+    const pts = simplify(rawPts, isArea ? 8.0 : 4.0);
+    const kind: StreetKind = isArea ? 'campo' : streetKind(w);
+    const width = isArea ? 14 : streetWidth(kind, w);
+    for (let i = 1; i < pts.length; i += 1) {
+      if (!inBounds(pts[i - 1], bounds, 30) && !inBounds(pts[i], bounds, 30)) continue;
+      const a = nodeIndex(pts[i - 1]);
+      const b = nodeIndex(pts[i]);
+      const segLen = dist(coords[a], coords[b]);
+      if (segLen > 120) continue;
+      addEdge(a, b, segLen, width, kind);
+    }
+    // For open campi/piazzas, connect perimeter corners through the centre so walkers cross directly
+    if (isArea && pts.length >= 4) {
+      let cx = 0;
+      let cy = 0;
+      for (const pt of pts) {
+        cx += pt[0];
+        cy += pt[1];
+      }
+      cx /= pts.length;
+      cy /= pts.length;
+      const center = nodeIndex([cx, cy]);
+      const step = Math.max(1, Math.floor(pts.length / 5));
+      for (let i = 0; i < pts.length; i += step) {
+        const v = nodeIndex(pts[i]);
+        const segLen = dist(coords[center], coords[v]);
+        if (segLen > 2 && segLen < 120) addEdge(center, v, segLen, 14, 'campo');
+      }
+    }
+  }
+
+  // Also link every extracted footbridge's two ends explicitly in the pedestrian graph
+  for (const br of rawBridges) {
+    const a = nodeIndex([br.x0, br.y0]);
+    const b = nodeIndex([br.x1, br.y1]);
+    addEdge(a, b, dist(coords[a], coords[b]), br.width, 'bridge');
+  }
+
+  // Contract degree-2 non-bridge chains to compact the graph while preserving true distances & shapes
+  const adj: number[][] = Array.from({ length: coords.length }, () => []);
+  const rawEdges = [...edgeMap.values()];
+  rawEdges.forEach((e, idx) => {
+    adj[e.a].push(idx);
+    adj[e.b].push(idx);
+  });
+
+  // Keep nodes that are junctions (deg != 2), bridge endpoints, or spaced > 28 m along long runs
+  const removedEdge = new Uint8Array(rawEdges.length);
+  const finalEdges: RawEdge[] = [];
+
+  const isAnchor = (n: number): boolean => {
+    const inc = adj[n];
+    if (inc.length !== 2) return true;
+    const e0 = rawEdges[inc[0]];
+    const e1 = rawEdges[inc[1]];
+    if (e0.kind === 'bridge' || e1.kind === 'bridge') return true;
+    if (e0.kind !== e1.kind) return true;
+    const o0 = e0.a === n ? e0.b : e0.a;
+    const o1 = e1.a === n ? e1.b : e1.a;
+    // Keep corners sharper than 22 degrees so winding Venetian calli keep real curvature
+    const v0x = coords[n][0] - coords[o0][0];
+    const v0y = coords[n][1] - coords[o0][1];
+    const v1x = coords[o1][0] - coords[n][0];
+    const v1y = coords[o1][1] - coords[n][1];
+    const l0 = Math.hypot(v0x, v0y) || 1;
+    const l1 = Math.hypot(v1x, v1y) || 1;
+    const dot = (v0x * v1x + v0y * v1y) / (l0 * l1);
+    return dot < 0.84;
+  };
+
+  const anchor = new Uint8Array(coords.length);
+  for (let i = 0; i < coords.length; i += 1) if (isAnchor(i)) anchor[i] = 1;
+
+  for (let i = 0; i < rawEdges.length; i += 1) {
+    if (removedEdge[i]) continue;
+    const e = rawEdges[i];
+    if (anchor[e.a] && anchor[e.b]) {
+      finalEdges.push(e);
+      removedEdge[i] = 1;
+      continue;
+    }
+    // Walk to anchors in both directions from an uncontracted chain
+    if (!anchor[e.a] && !anchor[e.b]) continue;
+    let start = anchor[e.a] ? e.a : e.b;
+    let cur = anchor[e.a] ? e.b : e.a;
+    let edgeIdx = i;
+    let totalLen = e.length;
+    removedEdge[edgeIdx] = 1;
+    let guard = 0;
+    while (!anchor[cur] && guard < 200) {
+      guard += 1;
+      const nextIdx = adj[cur].find((idx) => !removedEdge[idx]);
+      if (nextIdx === undefined) break;
+      const ne = rawEdges[nextIdx];
+      removedEdge[nextIdx] = 1;
+      totalLen += ne.length;
+      const nextNode = ne.a === cur ? ne.b : ne.a;
+      if (totalLen > 40) {
+        finalEdges.push({ a: start, b: cur, length: totalLen - ne.length, width: e.width, kind: e.kind });
+        start = cur;
+        totalLen = ne.length;
+      }
+      cur = nextNode;
+    }
+    if (start !== cur) finalEdges.push({ a: start, b: cur, length: totalLen, width: e.width, kind: e.kind });
+  }
+  for (let i = 0; i < rawEdges.length; i += 1) {
+    if (!removedEdge[i]) finalEdges.push(rawEdges[i]);
+  }
+
+  // Stitch tiny OSM gaps (<= 16 m, e.g. across unmapped sottoporteghi or campo edges) between
+  // separate components on the same landmass so Centro Storico forms one contiguous walking graph.
+  const stitchComponents = (): void => {
+    const parent = Int32Array.from({ length: coords.length }, (_, i) => i);
+    const find = (x: number): number => {
+      while (parent[x] !== x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+    const unite = (a: number, b: number): void => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[ra] = rb;
+    };
+    for (const e of finalEdges) unite(e.a, e.b);
+
+    // Spatial hash at 16 m cells to stitch adjacent components cleanly in O(N)
+    const CELL_S = 16;
+    const grid = new Map<string, number[]>();
+    for (let i = 0; i < coords.length; i += 1) {
+      const gx = Math.floor(coords[i][0] / CELL_S);
+      const gy = Math.floor(coords[i][1] / CELL_S);
+      const key = `${gx},${gy}`;
+      let list = grid.get(key);
+      if (!list) {
+        list = [];
+        grid.set(key, list);
+      }
+      list.push(i);
+    }
+    for (let i = 0; i < coords.length; i += 1) {
+      const gx = Math.floor(coords[i][0] / CELL_S);
+      const gy = Math.floor(coords[i][1] / CELL_S);
+      let best = -1;
+      let bestD = 16;
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dy = -1; dy <= 1; dy += 1) {
+          const bucket = grid.get(`${gx + dx},${gy + dy}`);
+          if (!bucket) continue;
+          for (const j of bucket) {
+            if (find(i) === find(j)) continue;
+            const d = dist(coords[i], coords[j]);
+            if (d < bestD) {
+              bestD = d;
+              best = j;
+            }
+          }
+        }
+      }
+      if (best !== -1) {
+        finalEdges.push({ a: i, b: best, length: bestD, width: 3.5, kind: 'calle' });
+        unite(i, best);
+      }
+    }
+  };
+  stitchComponents();
+
+  // Keep connected components of meaningful size (>= 25 nodes: main Venice, Giudecca, San Giorgio, Tronchetto)
+  const compAdj: number[][] = Array.from({ length: coords.length }, () => []);
+  for (const e of finalEdges) {
+    compAdj[e.a].push(e.b);
+    compAdj[e.b].push(e.a);
+  }
+  const visited = new Int32Array(coords.length).fill(-1);
+  const compSizes: number[] = [];
+  for (let i = 0; i < coords.length; i += 1) {
+    if (visited[i] !== -1 || compAdj[i].length === 0) continue;
+    const cid = compSizes.length;
+    const queue = [i];
+    visited[i] = cid;
+    let head = 0;
+    while (head < queue.length) {
+      const u = queue[head++];
+      for (const v of compAdj[u]) {
+        if (visited[v] === -1) {
+          visited[v] = cid;
+          queue.push(v);
+        }
+      }
+    }
+    compSizes.push(queue.length);
+  }
+  const keepComp = new Set<number>();
+  compSizes.forEach((sz, cid) => {
+    if (sz >= 25) keepComp.add(cid);
+  });
+
+  // Re-index kept nodes compactly
+  const oldToNew = new Int32Array(coords.length).fill(-1);
+  const nodes: number[] = [];
+  const keptCoords: Vec2[] = [];
+  for (let i = 0; i < coords.length; i += 1) {
+    if (!keepComp.has(visited[i])) continue;
+    oldToNew[i] = keptCoords.length;
+    const [x, y] = coords[i];
+    const elev = elevationAt(x, y);
+    keptCoords.push([x, y]);
+    nodes.push(round1(x), round1(y), elev);
+  }
+
+  const sanMarcoPos = p(45.4342, 12.3385);
+  const rialtoPos = p(45.4380, 12.3359);
+
+  const dedupFinal = new Map<string, StreetEdge>();
+  for (const e of finalEdges) {
+    const na = oldToNew[e.a];
+    const nb = oldToNew[e.b];
+    if (na === -1 || nb === -1 || na === nb) continue;
+    const lo = Math.min(na, nb);
+    const hi = Math.max(na, nb);
+    const key = `${lo}:${hi}`;
+    const pa = keptCoords[lo];
+    const pb = keptCoords[hi];
+    const mx = (pa[0] + pb[0]) / 2;
+    const my = (pa[1] + pb[1]) / 2;
+    const elev = Math.min(elevationAt(pa[0], pa[1]), elevationAt(pb[0], pb[1]));
+    const passerella =
+      elev < 0.98 &&
+      (Math.hypot(mx - sanMarcoPos[0], my - sanMarcoPos[1]) < 220 || Math.hypot(mx - rialtoPos[0], my - rialtoPos[1]) < 120);
+    const edge: StreetEdge = {
+      a: lo,
+      b: hi,
+      length: round1(Math.max(1, e.length)),
+      width: round1(e.width),
+      kind: e.kind,
+      elevation: elev,
+      ...(passerella ? { passerella: true } : {}),
+    };
+    const prev = dedupFinal.get(key);
+    if (!prev || edge.length < prev.length) dedupFinal.set(key, edge);
+  }
+  const edges = [...dedupFinal.values()];
+
+  const nearestNode = (target: Vec2): number => {
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < keptCoords.length; i += 1) {
+      const d = dist(keptCoords[i], target);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    return best;
+  };
+
+  // ---- Human arrival/departure portals ----------------------------------------------------
+  const portalDefs: { id: string; name: string; kind: Portal['kind']; pt: Vec2 }[] = [
+    { id: 'santa-lucia', name: 'Stazione Venezia Santa Lucia', kind: 'rail', pt: p(45.4410, 12.3210) },
+    { id: 'piazzale-roma', name: 'Piazzale Roma Bus & Car Terminal', kind: 'bus', pt: p(45.4381, 12.3182) },
+    { id: 'tronchetto', name: 'Tronchetto Garage & Ferry Hub', kind: 'garage', pt: p(45.4401, 12.3078) },
+    { id: 'san-zaccaria-ferry', name: 'San Zaccaria Lagoon & Lido Ferries', kind: 'ferry', pt: p(45.4335, 12.3426) },
+    { id: 'fondamente-nove-ferry', name: 'Fondamente Nove Airport & Murano Ferries', kind: 'ferry', pt: p(45.4436, 12.3413) },
+  ];
+  const portals: Portal[] = portalDefs.map((d) => ({
+    id: d.id,
+    name: d.name,
+    kind: d.kind,
+    x: round1(d.pt[0]),
+    y: round1(d.pt[1]),
+    streetNode: nearestNode(d.pt),
+    sestiere: sestiereAt(d.pt[0], d.pt[1]),
+  }));
+
+  // ---- Railway tracks approaching Santa Lucia ---------------------------------------------
+  const rails = [...osm.taggedWays('railway', /^(rail|monorail|funicular|tram)$/)]
+    .map((w) => simplify(osm.wayPoints(w), 1.2))
+    .filter((pts) => pts.length >= 2 && polylineLength(pts) > 25 && pts.some((pt) => inBounds(pt, bounds, 80)))
+    .map(flat);
+
+  log(`streets: ${keptCoords.length} nodes, ${edges.length} edges, ${rawBridges.length} bridges, ${rails.length} rail lines, ${portals.length} portals`);
+
+  return { nodes, edges, bridges: rawBridges, portals, rails };
+}
