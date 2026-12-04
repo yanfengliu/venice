@@ -53,7 +53,7 @@ export class Stage {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
-    this.camera = new THREE.PerspectiveCamera(42, 1, 1.5, 38_000);
+    this.camera = new THREE.PerspectiveCamera(42, 1, 3.0, 20_000);
     this.scene.fog = this.fog;
 
     this.sky.scale.setScalar(30_000);

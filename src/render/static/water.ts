@@ -162,8 +162,11 @@ export function createWaterLayer(): WaterLayer {
   const material = new THREE.ShaderMaterial({
     vertexShader: VERT,
     fragmentShader: FRAG,
-    transparent: true,
+    transparent: false,
     depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 6,
     uniforms: {
       uTime: { value: 0 },
       uCurrent: { value: new THREE.Vector2(0, 0) },

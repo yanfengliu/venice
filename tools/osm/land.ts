@@ -143,6 +143,41 @@ export function buildLand(osm: OsmData, bbox: [number, number, number, number], 
   log(`islands: ${islands.length} closed lagoon islands`);
 
   // ---- Canal water cutouts (Grand Canal, internal rii, Arsenale basins) --------------------
+  // Only keep water polygons that carve INTO an island (never open-lagoon channels like Giudecca
+  // or Bacino di San Marco, whose boundaries would otherwise draw stone walls across open water).
+  const islandRings: Vec2[][] = islands.map((isl) => {
+    const r: Vec2[] = [];
+    for (let i = 0; i < isl.poly.outer.length; i += 2) r.push([isl.poly.outer[i], isl.poly.outer[i + 1]]);
+    return r;
+  });
+  const isInsideAnyIsland = (pt: Vec2): boolean => {
+    for (const r of islandRings) {
+      let inside = false;
+      for (let i = 0, j = r.length - 1; i < r.length; j = i, i += 1) {
+        const [xi, yi] = r[i];
+        const [xj, yj] = r[j];
+        if (yi > pt[1] !== yj > pt[1] && pt[0] < ((xj - xi) * (pt[1] - yi)) / (yj - yi) + xi) inside = !inside;
+      }
+      if (inside) return true;
+    }
+    return false;
+  };
+  const isInternalCanal = (ring: Vec2[], name: string | undefined, area: number): boolean => {
+    if (area < 40 || area > 350_000) return false;
+    if (/giudecca|bacino|san marco|san nicol|marani|orfanello|laguna|fusina|scomenzera|brentella|san secondo|san michele/i.test(name ?? '')) {
+      return false;
+    }
+    // Check that a majority of sampled boundary points lie inside an island polygon
+    const step = Math.max(1, Math.floor(ring.length / 16));
+    let hits = 0;
+    let total = 0;
+    for (let i = 0; i < ring.length; i += step) {
+      total += 1;
+      if (isInsideAnyIsland(ring[i])) hits += 1;
+    }
+    return hits / Math.max(1, total) >= 0.45;
+  };
+
   const canalCutouts: PolygonData[] = [];
   for (const w of osm.taggedWays('natural', 'water')) {
     if (!w.tags) continue;
@@ -150,22 +185,20 @@ export function buildLand(osm: OsmData, bbox: [number, number, number, number], 
     const ring = osm.wayRing(w);
     if (!ring || !overlapsBox(ring, bounds)) continue;
     const area = Math.abs(ringArea(ring));
-    if (area < 40 || area > 1_200_000) continue;
+    if (!isInternalCanal(ring, w.tags.name, area)) continue;
     const poly = toPolyData({ outer: ring, holes: [] }, area > 20_000 ? 0.6 : 0.35);
     if (poly) canalCutouts.push(poly);
   }
   for (const r of osm.taggedRelations('natural', 'water')) {
     if (!r.tags || r.tags.name === 'Laguna di Venezia' || r.tags.water === 'lagoon') continue;
-    // Skip open-lagoon basin relations (Bacino San Marco, Canale San Marco, Canale Orfanello) — they are already open water outside islands
-    if (/bacino|san marco|orfanello|giudecca/i.test(r.tags.name ?? '')) continue;
     for (const p of osm.relationPolygons(r)) {
       const area = Math.abs(ringArea(p.outer));
-      if (area < 80 || area > 500_000 || !overlapsBox(p.outer, bounds)) continue;
+      if (!overlapsBox(p.outer, bounds) || !isInternalCanal(p.outer, r.tags.name, area)) continue;
       const poly = toPolyData(p, 0.6);
       if (poly) canalCutouts.push(poly);
     }
   }
-  log(`canal cutouts: ${canalCutouts.length} water polygons (Grand Canal, rii, basins)`);
+  log(`canal cutouts: ${canalCutouts.length} internal water polygons (Grand Canal, rii, basins)`);
 
   // ---- Ground surfaces (campi, parks, gardens, rail yards) ---------------------------------
   const found: { kind: SurfaceKind; name?: string; poly: Polygon; area: number; cx: number; cy: number }[] = [];

@@ -1,0 +1,108 @@
+// GPU-instanced 3D Venetian Vessel Layer: draws ACTV vaporetti, gondolas, traghetti, water taxis,
+// cargo barges, Veritas refuse boats and emergency launches with physical tide elevation, heave,
+// pitch, roll, night cabin glow and live wake emitters fed into the GLSL lagoon water shader.
+
+import * as THREE from 'three';
+import type { Vessel } from '../../sim/marine/marine.ts';
+import type { VesselClass } from '../../sim/marine/physics.ts';
+import { flatModelMaterial, glowingModelMaterial, type Models } from '../models/library.ts';
+import { MAX_WAKES, type WakeEmitter } from '../static/water.ts';
+
+const CLASS_TO_MODEL: Record<VesselClass, { id: string; max: number; glowHex: number }> = {
+  vaporetto: { id: 'venice-vaporetto', max: 32, glowHex: 0xffc870 },
+  gondola: { id: 'venice-gondola', max: 40, glowHex: 0x000000 },
+  traghetto: { id: 'venice-traghetto', max: 12, glowHex: 0x000000 },
+  waterTaxi: { id: 'venice-water-taxi', max: 24, glowHex: 0xffd284 },
+  cargoBarge: { id: 'venice-cargo-barge', max: 20, glowHex: 0xffce7c },
+  wasteBarge: { id: 'venice-waste-barge', max: 10, glowHex: 0xffce7c },
+  emergency: { id: 'venice-emergency', max: 8, glowHex: 0x4db5ff },
+};
+
+const mat4 = new THREE.Matrix4();
+const pos = new THREE.Vector3();
+const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+const quat = new THREE.Quaternion();
+const scale = new THREE.Vector3(1, 1, 1);
+
+export class VesselLayer {
+  readonly group = new THREE.Group();
+  private readonly meshes = new Map<VesselClass, THREE.InstancedMesh>();
+  private readonly glowMats: { kind: VesselClass; mat: THREE.MeshLambertMaterial }[] = [];
+  readonly wakes: WakeEmitter[] = [];
+
+  constructor(models: Models) {
+    this.group.name = 'venice-vessels';
+    for (const [kind, spec] of Object.entries(CLASS_TO_MODEL) as [VesselClass, (typeof CLASS_TO_MODEL)[VesselClass]][]) {
+      const model = models.get(spec.id);
+      if (!model) continue;
+      const mat =
+        model.info.glowSlots && model.info.glowSlots.length > 0
+          ? glowingModelMaterial(model.info.glowSlots, spec.glowHex)
+          : flatModelMaterial();
+      if (model.info.glowSlots?.length) this.glowMats.push({ kind, mat });
+
+      const mesh = new THREE.InstancedMesh(model.geometry, mat, spec.max);
+      mesh.name = `vessels-${kind}`;
+      mesh.count = 0;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 6;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.meshes.set(kind, mesh);
+      this.group.add(mesh);
+    }
+  }
+
+  update(vessels: readonly Vessel[], lagoonLevelM: number, nightStrength: number, animSeconds: number): readonly WakeEmitter[] {
+    const counts = new Map<VesselClass, number>();
+    for (const k of this.meshes.keys()) counts.set(k, 0);
+
+    // Night cabin window glow + flashing emergency beacon
+    for (const item of this.glowMats) {
+      if (item.kind === 'emergency') {
+        item.mat.emissiveIntensity = 0.55 + 0.65 * Math.abs(Math.sin(animSeconds * 7.5));
+      } else {
+        item.mat.emissiveIntensity = 0.08 + nightStrength * 1.15;
+      }
+    }
+
+    this.wakes.length = 0;
+
+    for (const v of vessels) {
+      const mesh = this.meshes.get(v.kind);
+      if (!mesh) continue;
+      const idx = counts.get(v.kind) ?? 0;
+      if (idx >= mesh.instanceMatrix.count) continue;
+
+      // Map (x east, y north) heading h (0 = east, CCW) -> Three (+x east, -z north, model +z forward)
+      // When h=0 (+x east), rotate Y by +PI/2 so +z points to +x.
+      // When h=PI/2 (+y north = -z), rotate Y by +PI so +z points to -z.
+      euler.set(-v.pitchRad, v.heading + Math.PI / 2, v.rollRad);
+      quat.setFromEuler(euler);
+      pos.set(v.x, lagoonLevelM + v.heaveM, -v.y);
+      mat4.compose(pos, quat, scale);
+      mesh.setMatrixAt(idx, mat4);
+      counts.set(v.kind, idx + 1);
+
+      // Emit live water shader wakes behind moving powered craft
+      if (v.groundSpeedMs > 0.8 && this.wakes.length < MAX_WAKES) {
+        const back = v.kind === 'vaporetto' ? 11 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 7 : 4.5;
+        const intensity = Math.min(1, v.wakeIntensity * 0.9 + (v.groundSpeedMs / 5.5) * 0.45);
+        this.wakes.push({
+          x: v.x - Math.cos(v.heading) * back,
+          y: v.y - Math.sin(v.heading) * back,
+          radius: v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9,
+          intensity,
+        });
+      }
+    }
+
+    for (const [kind, mesh] of this.meshes.entries()) {
+      mesh.count = counts.get(kind) ?? 0;
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+
+    return this.wakes;
+  }
+}

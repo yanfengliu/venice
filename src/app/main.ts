@@ -1,7 +1,9 @@
-// Main Venice application entry point: loads real OSM geometry, constructs the 3D Venetian world,
-// drives the deterministic simulation clock and exposes automation hooks for GPU visual verification.
+// Main Venice application entry point: loads real OSM geometry and compact 3D models,
+// runs the deterministic Venice simulation and exposes automation hooks for GPU verification.
 
 import { MapCamera } from '../render/camera.ts';
+import { VesselLayer } from '../render/dynamic/vessel-layer.ts';
+import { loadModels, type Models } from '../render/models/library.ts';
 import { Stage } from '../render/stage.ts';
 import { buildStaticWorld } from '../render/world.ts';
 import { formatClock } from '../shared/sun.ts';
@@ -47,12 +49,19 @@ async function start(): Promise<void> {
   const stage = new Stage({ canvas, preserveDrawingBuffer: params.has('capture') });
   const camera = new MapCamera(stage.camera, canvas);
 
-  const { layout, provenance } = await loadLayout((done, total) => setProgress((done / total) * 0.55, 'Loading Venice OSM geometry…'));
-  setProgress(0.7, 'Building palazzi, canals & lagoon water…');
+  const modelsPromise: Promise<Models> = loadModels().catch((err: unknown) => {
+    console.warn(`Models failed to load: ${err instanceof Error ? err.message : String(err)}`);
+    return new Map();
+  });
+
+  const { layout, provenance } = await loadLayout((done, total) => setProgress((done / total) * 0.5, 'Loading Venice OSM geometry…'));
+  const models = await modelsPromise;
+  setProgress(0.68, 'Building palazzi, canals, bridges & lagoon water…');
   await nextFrame();
 
   const world = buildStaticWorld(layout);
-  stage.scene.add(world.group);
+  const vesselLayer = new VesselLayer(models);
+  stage.scene.add(world.group, vesselLayer.group);
 
   const [west, south, east, north] = layout.land.bounds;
   camera.area = { west: west + 150, south: south + 150, east: east - 150, north: north - 150 };
@@ -62,10 +71,18 @@ async function start(): Promise<void> {
   const startWeather = (WEATHER_PRESETS.some((w) => w.id === params.get('weather')) ? params.get('weather') : 'clear') as WeatherPresetId;
   const startMose = (['auto', 'raised', 'lowered'].includes(params.get('mose') ?? '') ? params.get('mose') : 'auto') as MoseMode;
 
-  setProgress(0.9, 'Starting Venice tide & simulation clock…');
+  const WARM_UP_S = 12 * 60;
+  const createSimAt = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode): Sim => {
+    const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
+    const fresh = new Sim(layout, { seed, startTime: startAt, weather: weatherId, moseMode: mose });
+    fresh.warmUp(WARM_UP_S);
+    return fresh;
+  };
+
+  setProgress(0.88, 'Warming up Grand Canal marine traffic…');
   await nextFrame();
 
-  let sim = new Sim(layout, { seed, startTime: startClock, weather: startWeather, moseMode: startMose });
+  let sim = createSimAt(startClock, startWeather, startMose);
   let speed: Speed = (SPEEDS.includes(Number(params.get('speed')) as Speed) ? Number(params.get('speed')) : 1) as Speed;
   let activePreset = presetById(params.get('view')).id;
   camera.setView(presetById(activePreset).view, true);
@@ -79,7 +96,15 @@ async function start(): Promise<void> {
       speed = next;
     },
     onJump(seconds): void {
-      sim = new Sim(layout, { seed, startTime: seconds, weather: sim.tide.weather.id, moseMode: sim.tide.moseMode });
+      const w = sim.tide.weather.id;
+      const m = sim.tide.moseMode;
+      const hw = sim.marine.headwayMode;
+      const enf = sim.marine.speedEnforcement;
+      const reg = sim.marine.regattaClosure;
+      sim = createSimAt(seconds, w, m);
+      sim.setHeadwayMode(hw);
+      sim.setSpeedEnforcement(enf);
+      if (reg) sim.setRegattaClosure(true);
       owed = 0;
     },
     onPreset(id): void {
@@ -111,8 +136,9 @@ async function start(): Promise<void> {
     }
   });
 
-  const renderStateText = (): string =>
-    JSON.stringify({
+  const renderStateText = (): string => {
+    const underway = sim.marine.vessels.filter((v) => v.state === 'underway').length;
+    return JSON.stringify({
       clock: formatClock(sim.secondsOfDay, true),
       speed,
       weather: sim.tide.weather.id,
@@ -121,12 +147,14 @@ async function start(): Promise<void> {
       moseMode: sim.tide.moseMode,
       moseElevation: Math.round(sim.tide.moseElevation * 100) / 100,
       passerelleDeployed: sim.tide.passerelleDeployed,
-      buildings: layout.buildings.length,
-      bridges: layout.streets.bridges.length,
-      piers: layout.canals.piers.length,
-      businesses: layout.places.businesses.length,
+      vesselsTotal: sim.marine.vessels.length,
+      vesselsUnderway: underway,
+      stopsCompleted: sim.marine.totalStopsCompleted,
+      cargoCratesDelivered: sim.marine.totalCargoCratesDelivered,
+      wakeEnergy: Math.round(sim.marine.totalWakeEnergy * 10) / 10,
       view: camera.view(),
     });
+  };
 
   window.render_game_to_text = renderStateText;
   window.advanceTime = (ms: number): void => {
@@ -176,9 +204,19 @@ async function start(): Promise<void> {
     camera.update(dt);
     const v = camera.view();
     stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, dt);
-    world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density);
+    const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
+    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds);
+    world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
     stage.renderer.render(stage.scene, stage.camera);
-    hud.update(sim.secondsOfDay, sim.tide, speed, activePreset);
+
+    const underway = sim.marine.vessels.filter((b) => b.state === 'underway').length;
+    hud.update(
+      sim.secondsOfDay,
+      sim.tide,
+      speed,
+      activePreset,
+      `${sim.tide.weather.label} · ${underway} boats underway${sim.tide.passerelleDeployed ? ' · Passerelle' : ''}`,
+    );
 
     requestAnimationFrame(loop);
   };
