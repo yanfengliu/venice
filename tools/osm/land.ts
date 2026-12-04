@@ -156,9 +156,11 @@ export function buildLand(osm: OsmData, bbox: [number, number, number, number], 
   }
   for (const r of osm.taggedRelations('natural', 'water')) {
     if (!r.tags || r.tags.name === 'Laguna di Venezia' || r.tags.water === 'lagoon') continue;
+    // Skip open-lagoon basin relations (Bacino San Marco, Canale San Marco, Canale Orfanello) — they are already open water outside islands
+    if (/bacino|san marco|orfanello|giudecca/i.test(r.tags.name ?? '')) continue;
     for (const p of osm.relationPolygons(r)) {
       const area = Math.abs(ringArea(p.outer));
-      if (area < 80 || area > 800_000 || !overlapsBox(p.outer, bounds)) continue;
+      if (area < 80 || area > 500_000 || !overlapsBox(p.outer, bounds)) continue;
       const poly = toPolyData(p, 0.6);
       if (poly) canalCutouts.push(poly);
     }
@@ -195,10 +197,11 @@ export function buildLand(osm: OsmData, bbox: [number, number, number, number], 
   log(`surfaces: ${surfaces.length} ${JSON.stringify(counts)}`);
 
   // ---- Piers and Passerelle ----------------------------------------------------------------
+  // Exclude long seasonal cross-channel pontoon bridges (e.g. Redentore / Salute) mapped as piers
   const piers = [...osm.taggedWays('man_made', 'pier')]
     .filter((w) => !osm.isClosed(w))
     .map((w) => simplify(osm.wayPoints(w), 0.5))
-    .filter((pts) => pts.length >= 2 && polylineLength(pts) > 8 && overlapsBox(pts, bounds))
+    .filter((pts) => pts.length >= 2 && polylineLength(pts) > 8 && polylineLength(pts) <= 65 && overlapsBox(pts, bounds))
     .map(flat);
   const passerelle = buildPasserelle();
   log(`piers: ${piers.length}, passerelle routes: ${passerelle.length}`);

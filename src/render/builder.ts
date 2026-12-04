@@ -1,0 +1,334 @@
+// Lightweight merged BufferGeometry builder for Venice's static 3D world.
+// Coordinates use map (x east, y north, h up) mapped to Three.js (x, h, -y).
+
+import * as THREE from 'three';
+
+export type RGB = readonly [number, number, number];
+
+export function rgb(hex: number): RGB {
+  return [((hex >> 16) & 0xff) / 255, ((hex >> 8) & 0xff) / 255, (hex & 0xff) / 255];
+}
+
+export function tint(c: RGB, factor: number): RGB {
+  return [Math.min(1, c[0] * factor), Math.min(1, c[1] * factor), Math.min(1, c[2] * factor)];
+}
+
+export function mixRgb(a: RGB, b: RGB, t: number): RGB {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+}
+
+export class MeshBuilder {
+  private readonly pos: number[] = [];
+  private readonly nor: number[] = [];
+  private readonly uv: number[] = [];
+  private readonly col: number[] = [];
+
+  get count(): number {
+    return this.pos.length / 3;
+  }
+
+  tri(
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    color: RGB,
+    u0 = 0,
+    v0 = 0,
+    u1 = 1,
+    v1 = 0,
+    u2 = 0,
+    v2 = 1,
+    cB: RGB = color,
+    cC: RGB = color,
+  ): void {
+    // Map (x, y, h) -> Three (x, h, -y)
+    const p0x = ax;
+    const p0y = az;
+    const p0z = -ay;
+    const p1x = bx;
+    const p1y = bz;
+    const p1z = -by;
+    const p2x = cx;
+    const p2y = cz;
+    const p2z = -cy;
+
+    const e1x = p1x - p0x;
+    const e1y = p1y - p0y;
+    const e1z = p1z - p0z;
+    const e2x = p2x - p0x;
+    const e2y = p2y - p0y;
+    const e2z = p2z - p0z;
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len;
+    ny /= len;
+    nz /= len;
+
+    this.pos.push(p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z);
+    this.nor.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    this.uv.push(u0, v0, u1, v1, u2, v2);
+    this.col.push(color[0], color[1], color[2], cB[0], cB[1], cB[2], cC[0], cC[1], cC[2]);
+  }
+
+  quad(
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    color: RGB,
+    u0 = 0,
+    v0 = 0,
+    u1 = 1,
+    v1 = 1,
+    topColor: RGB = color,
+  ): void {
+    this.tri(ax, ay, az, bx, by, bz, cx, cy, cz, color, u0, v0, u1, v0, u1, v1, color, topColor);
+    this.tri(ax, ay, az, cx, cy, cz, dx, dy, dz, color, u0, v0, u1, v1, u0, v1, topColor, topColor);
+  }
+
+  /** Axis-aligned or heading-rotated box standing from z0 to z1 centred at (x, y). */
+  box(
+    x: number,
+    y: number,
+    z0: number,
+    z1: number,
+    lenX: number,
+    lenY: number,
+    headingRad: number,
+    wallColor: RGB,
+    topColor: RGB = wallColor,
+    uvScale = 0.12,
+  ): void {
+    const c = Math.cos(headingRad);
+    const s = Math.sin(headingRad);
+    const hx = lenX / 2;
+    const hy = lenY / 2;
+    const pt = (lx: number, ly: number): [number, number] => [x + lx * c - ly * s, y + lx * s + ly * c];
+    const [x0, y0] = pt(-hx, -hy);
+    const [x1, y1] = pt(hx, -hy);
+    const [x2, y2] = pt(hx, hy);
+    const [x3, y3] = pt(-hx, hy);
+    const h = z1 - z0;
+    const uX = lenX * uvScale;
+    const uY = lenY * uvScale;
+    const vH = h * uvScale;
+    this.quad(x0, y0, z0, x1, y1, z0, x1, y1, z1, x0, y0, z1, wallColor, 0, 0, uX, vH);
+    this.quad(x1, y1, z0, x2, y2, z0, x2, y2, z1, x1, y1, z1, tint(wallColor, 0.94), 0, 0, uY, vH);
+    this.quad(x2, y2, z0, x3, y3, z0, x3, y3, z1, x2, y2, z1, wallColor, 0, 0, uX, vH);
+    this.quad(x3, y3, z0, x0, y0, z0, x0, y0, z1, x3, y3, z1, tint(wallColor, 0.94), 0, 0, uY, vH);
+    this.quad(x0, y0, z1, x1, y1, z1, x2, y2, z1, x3, y3, z1, topColor, 0, 0, uX, uY);
+  }
+
+  /** Cylinder or tapered frustum standing from z0 to z1 at map (x, y). */
+  cylinder(
+    x: number,
+    y: number,
+    z0: number,
+    z1: number,
+    rBottom: number,
+    rTop: number,
+    segments: number,
+    sideColor: RGB,
+    capColor: RGB = sideColor,
+  ): void {
+    const step = (Math.PI * 2) / segments;
+    for (let i = 0; i < segments; i += 1) {
+      const a0 = i * step;
+      const a1 = (i + 1) * step;
+      const c0 = Math.cos(a0);
+      const s0 = Math.sin(a0);
+      const c1 = Math.cos(a1);
+      const s1 = Math.sin(a1);
+      const bx0 = x + c0 * rBottom;
+      const by0 = y + s0 * rBottom;
+      const bx1 = x + c1 * rBottom;
+      const by1 = y + s1 * rBottom;
+      const tx0 = x + c0 * rTop;
+      const ty0 = y + s0 * rTop;
+      const tx1 = x + c1 * rTop;
+      const ty1 = y + s1 * rTop;
+      const shade = 0.88 + 0.14 * Math.sin(a0 + 0.7);
+      const col = tint(sideColor, shade);
+      if (rTop > 0.001) {
+        this.quad(bx0, by0, z0, bx1, by1, z0, tx1, ty1, z1, tx0, ty0, z1, col, i / segments, 0, (i + 1) / segments, 1);
+        this.tri(x, y, z1, tx0, ty0, z1, tx1, ty1, z1, capColor);
+      } else {
+        this.tri(bx0, by0, z0, bx1, by1, z0, x, y, z1, col);
+      }
+    }
+  }
+
+  /** Hemisphere / Byzantine onion dome standing on zBase with radius r and height h. */
+  dome(x: number, y: number, zBase: number, r: number, h: number, segs: number, rings: number, color: RGB): void {
+    for (let j = 0; j < rings; j += 1) {
+      const t0 = j / rings;
+      const t1 = (j + 1) / rings;
+      const phi0 = t0 * (Math.PI / 2);
+      const phi1 = t1 * (Math.PI / 2);
+      // Slight Venetian baroque/Byzantine fullness
+      const r0 = r * Math.cos(phi0) * (1 + 0.06 * Math.sin(phi0 * 2));
+      const r1 = r * Math.cos(phi1) * (1 + 0.06 * Math.sin(phi1 * 2));
+      const z0 = zBase + h * Math.sin(phi0);
+      const z1 = zBase + h * Math.sin(phi1);
+      const col = tint(color, 0.86 + 0.18 * t1);
+      for (let i = 0; i < segs; i += 1) {
+        const a0 = (i / segs) * Math.PI * 2;
+        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        const x00 = x + Math.cos(a0) * r0;
+        const y00 = y + Math.sin(a0) * r0;
+        const x10 = x + Math.cos(a1) * r0;
+        const y10 = y + Math.sin(a1) * r0;
+        const x01 = x + Math.cos(a0) * r1;
+        const y01 = y + Math.sin(a0) * r1;
+        const x11 = x + Math.cos(a1) * r1;
+        const y11 = y + Math.sin(a1) * r1;
+        if (j === rings - 1) {
+          this.tri(x00, y00, z0, x10, y10, z0, x, y, zBase + h, col);
+        } else {
+          this.quad(x00, y00, z0, x10, y10, z0, x11, y11, z1, x01, y01, z1, col);
+        }
+      }
+    }
+  }
+
+  build(): THREE.BufferGeometry {
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
+    geom.setAttribute('normal', new THREE.Float32BufferAttribute(this.nor, 3));
+    geom.setAttribute('uv', new THREE.Float32BufferAttribute(this.uv, 2));
+    geom.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
+    geom.computeBoundingSphere();
+    return geom;
+  }
+}
+
+/** Triangulate flat CCW ring with optional holes into builder at per-vertex elevation heightFn(x, y). */
+export function fillFlatPolygon(
+  builder: MeshBuilder,
+  outer: readonly number[],
+  holes: readonly (readonly number[])[] | undefined,
+  heightFn: (x: number, y: number) => number,
+  color: RGB,
+  uvScale = 0.05,
+): void {
+  const contour: THREE.Vector2[] = [];
+  for (let i = 0; i < outer.length; i += 2) contour.push(new THREE.Vector2(outer[i], outer[i + 1]));
+  if (contour.length < 3) return;
+  const holeVecs: THREE.Vector2[][] = (holes ?? []).map((h) => {
+    const arr: THREE.Vector2[] = [];
+    for (let i = 0; i < h.length; i += 2) arr.push(new THREE.Vector2(h[i], h[i + 1]));
+    return arr;
+  });
+  const faces = THREE.ShapeUtils.triangulateShape(contour, holeVecs);
+  const all = [...contour, ...holeVecs.flat()];
+  for (const [ia, ib, ic] of faces) {
+    const a = all[ia];
+    const b = all[ib];
+    const c = all[ic];
+    builder.tri(
+      a.x,
+      a.y,
+      heightFn(a.x, a.y),
+      b.x,
+      b.y,
+      heightFn(b.x, b.y),
+      c.x,
+      c.y,
+      heightFn(c.x, c.y),
+      color,
+      a.x * uvScale,
+      a.y * uvScale,
+      b.x * uvScale,
+      b.y * uvScale,
+      c.x * uvScale,
+      c.y * uvScale,
+    );
+  }
+}
+
+/** Build vertical walls around a flat polygon ring from zBottom up to topHeightFn(x, y). */
+export function wallFlatRing(
+  builder: MeshBuilder,
+  ring: readonly number[],
+  zBottom: number,
+  topHeightFn: (x: number, y: number) => number,
+  bottomColor: RGB,
+  topColor: RGB,
+  flip = false,
+  uvScale = 0.18,
+): void {
+  const n = ring.length;
+  for (let i = 0; i < n; i += 2) {
+    const j = (i + 2) % n;
+    const ax = flip ? ring[j] : ring[i];
+    const ay = flip ? ring[j + 1] : ring[i + 1];
+    const bx = flip ? ring[i] : ring[j];
+    const by = flip ? ring[i + 1] : ring[j + 1];
+    const len = Math.hypot(bx - ax, by - ay);
+    if (len < 0.05) continue;
+    const ta = topHeightFn(ax, ay);
+    const tb = topHeightFn(bx, by);
+    builder.quad(ax, ay, zBottom, bx, by, zBottom, bx, by, tb, ax, ay, ta, bottomColor, 0, 0, len * uvScale, (ta - zBottom) * uvScale, topColor);
+  }
+}
+
+/** Flat ribbon along polyline [x0, y0, x1, y1, ...] at elevation zFn(x, y). */
+export function ribbonPolyline(
+  builder: MeshBuilder,
+  pts: readonly number[],
+  width: number,
+  zFn: (x: number, y: number) => number,
+  color: RGB,
+  uvScale = 0.25,
+): void {
+  const hw = width / 2;
+  let acc = 0;
+  for (let i = 2; i < pts.length; i += 2) {
+    const ax = pts[i - 2];
+    const ay = pts[i - 1];
+    const bx = pts[i];
+    const by = pts[i + 1];
+    const len = Math.hypot(bx - ax, by - ay);
+    if (len < 0.05) continue;
+    const nx = (-(by - ay) / len) * hw;
+    const ny = ((bx - ax) / len) * hw;
+    const za = zFn(ax, ay);
+    const zb = zFn(bx, by);
+    builder.quad(
+      ax - nx,
+      ay - ny,
+      za,
+      ax + nx,
+      ay + ny,
+      za,
+      bx + nx,
+      by + ny,
+      zb,
+      bx - nx,
+      by - ny,
+      zb,
+      color,
+      0,
+      acc * uvScale,
+      1,
+      (acc + len) * uvScale,
+    );
+    acc += len;
+  }
+}

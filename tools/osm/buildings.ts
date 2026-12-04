@@ -107,11 +107,15 @@ export function buildBuildings(
   const east: BuildingData[] = [];
   const seenLandmarks = new Set<LandmarkId>();
 
+  const rialtoCenter = p(45.43798, 12.33588);
+
   const pushPoly = (ring: Vec2[], tags: Tags): void => {
     const area = Math.abs(ringArea(ring));
     if (area < 18 || area > 55_000) return;
     const [cx, cy] = ringCentroid(ring);
     if (cx < bounds[0] - 40 || cx > bounds[2] + 40 || cy < bounds[1] - 40 || cy > bounds[3] + 40) return;
+    // Skip raw OSM shop polygons sitting directly on Ponte di Rialto (rendered as part of our bespoke Rialto bridge)
+    if (Math.hypot(cx - rialtoCenter[0], cy - rialtoCenter[1]) < 24 && area < 350) return;
 
     const tol = area > 400 ? 0.7 : 0.45;
     const simple = simplifyRing(ring, tol);
@@ -120,7 +124,7 @@ export function buildBuildings(
     const trimmed = simple.length > 26 ? simplifyRing(simple, 1.3) : simple;
     if (trimmed.length < 3) return;
 
-    const info = classifyBuilding(tags, area, cx, cy);
+    const info = area < 34 ? { kind: 'warehouse' as BuildingKind, roof: 'flat' as RoofKind, h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 } : classifyBuilding(tags, area, cx, cy);
     if (info.landmark) seenLandmarks.add(info.landmark);
 
     const entry: BuildingData = {

@@ -114,10 +114,12 @@ export function buildStreets(osm: OsmData, bounds: [number, number, number, numb
     if (len < 3.5 || len > 85) continue;
     const cx = (a[0] + b[0]) / 2;
     const cy = (a[1] + b[1]) / 2;
-    // Deduplicate parallel ways on the same footbridge deck (within 8 m)
+    // Deduplicate parallel ways on the same footbridge deck (28 m around the 4 major Grand Canal spans, 9 m elsewhere)
     let dup = false;
-    for (const [bx, by] of bridgeCenters) {
-      if (Math.hypot(cx - bx, cy - by) < 8.5) {
+    for (let bi = 0; bi < bridgeCenters.length; bi += 1) {
+      const [bx, by] = bridgeCenters[bi];
+      const radius = bi < canonicalBridges.length ? 28 : 9;
+      if (Math.hypot(cx - bx, cy - by) < radius) {
         dup = true;
         break;
       }

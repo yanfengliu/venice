@@ -1,0 +1,50 @@
+// Complete static + water Venetian world builder.
+
+import * as THREE from 'three';
+import type { Layout } from '../shared/layout.ts';
+import type { TideSim } from '../sim/water/tide.ts';
+import { buildBridgesAndRails } from './static/bridges.ts';
+import { buildBuildings } from './static/buildings.ts';
+import { buildGround } from './static/ground.ts';
+import { buildProps } from './static/props.ts';
+import { createWaterLayer, type WakeEmitter } from './static/water.ts';
+
+export interface StaticWorld {
+  group: THREE.Group;
+  update(
+    seconds: number,
+    tide: TideSim,
+    sunDir: readonly [number, number, number],
+    day: number,
+    golden: number,
+    haze: number,
+    fogColor: THREE.Color,
+    fogDensity: number,
+    wakes?: readonly WakeEmitter[],
+  ): void;
+}
+
+export function buildStaticWorld(layout: Layout): StaticWorld {
+  const group = new THREE.Group();
+  group.name = 'venice-world';
+
+  const ground = buildGround(layout.land, layout.canals);
+  const buildings = buildBuildings(layout.buildings);
+  const bridges = buildBridgesAndRails(layout.streets);
+  const props = buildProps(layout.canals, layout.places);
+  const water = createWaterLayer();
+
+  group.add(ground.group, buildings.group, bridges, props.group, water.mesh);
+
+  return {
+    group,
+    update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes): void {
+      const nightStrength = Math.max(0, Math.min(1, 1 - day * 1.15 + golden * 0.35));
+      // Warm Venetian palazzo window lights fade in through golden hour into night
+      buildings.wallMaterial.emissiveIntensity = nightStrength * 0.92;
+      ground.passerelleMesh.visible = tide.passerelleDeployed;
+      props.update(tide, nightStrength);
+      water.update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes);
+    },
+  };
+}

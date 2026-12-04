@@ -1,0 +1,157 @@
+// Harmonic Adriatic tide physics, Scirocco/Bora surge, MOSE flood barriers, tidal currents,
+// Acqua Alta flooding and dynamic bridge air-draft clearance.
+
+import { clamp } from '../behaviour/geometry.ts';
+import { CONFIG } from '../config.ts';
+import { weatherById, type WeatherPresetId, type WeatherState } from './weather.ts';
+
+export type MoseMode = 'auto' | 'raised' | 'lowered';
+
+export class TideSim {
+  weather: WeatherState;
+  moseMode: MoseMode = 'auto';
+  /** Current meteorological surge (metres), smoothly approaching weather.surgeTargetM. */
+  surgeM: number;
+  /** Open Adriatic sea level outside the Lido/Malamocco inlets (metres above ZMPS). */
+  seaLevelM = 0;
+  /** Lagoon water level inside historic Venice (metres above ZMPS). */
+  lagoonLevelM = 0;
+  /** Previous lagoon level for finite-difference dh/dt tidal current calculation. */
+  private prevLagoonLevelM = 0;
+  /** MOSE barrier elevation 0 (lowered on seabed) .. 1 (fully raised). */
+  moseElevation = 0;
+  /** Signed tidal current along Grand/Giudecca channels (m/s, +flood / -ebb). */
+  currentSpeedMs = 0;
+  /** Significant wind wave height on open lagoon/Giudecca (m). */
+  waveHeightM = 0.08;
+  /** True when raised timber passerelle are deployed across Piazza San Marco & low riva. */
+  passerelleDeployed = false;
+  /** Cumulative MOSE operating cost incurred during this run (EUR). */
+  moseCostEur = 0;
+  /** Peak lagoon level observed during this run (m). */
+  peakLagoonLevelM = 0;
+  /** Whether tide is rising or falling. */
+  trend: 'rising' | 'falling' | 'slack' = 'slack';
+
+  constructor(startTime: number, weatherId: WeatherPresetId = 'clear', moseMode: MoseMode = 'auto') {
+    this.weather = weatherById(weatherId);
+    this.moseMode = moseMode;
+    this.surgeM = this.weather.surgeTargetM;
+    this.recompute(startTime, 0, true);
+  }
+
+  setWeather(id: WeatherPresetId, instant = false): void {
+    this.weather = weatherById(id);
+    if (instant) this.surgeM = this.weather.surgeTargetM;
+  }
+
+  setMoseMode(mode: MoseMode, instant = false): void {
+    this.moseMode = mode;
+    if (instant) {
+      this.moseElevation = mode === 'raised' ? 1 : mode === 'lowered' ? 0 : this.seaLevelM >= CONFIG.tide.moseAutoThresholdM ? 1 : 0;
+    }
+  }
+
+  /** Astronomical harmonic tide height (metres above ZMPS) at simulation time `timeS`. */
+  astronomicalHeight(timeS: number): number {
+    const t = timeS + CONFIG.tide.phaseOffsetS;
+    const twoPi = 2 * Math.PI;
+    const m2 = CONFIG.tide.m2AmpM * Math.cos((twoPi * t) / CONFIG.tide.m2PeriodS);
+    const s2 = CONFIG.tide.s2AmpM * Math.cos((twoPi * t) / CONFIG.tide.s2PeriodS - 0.25);
+    const k1 = CONFIG.tide.k1AmpM * Math.cos((twoPi * t) / CONFIG.tide.k1PeriodS - 0.45);
+    return CONFIG.tide.meanLevelM + m2 + s2 + k1;
+  }
+
+  step(timeS: number, dt: number): void {
+    this.recompute(timeS, dt, false);
+  }
+
+  private recompute(timeS: number, dt: number, init: boolean): void {
+    // Smooth meteorological surge response (~25 min time constant)
+    if (dt > 0) {
+      const alpha = 1 - Math.exp(-dt / 1500);
+      this.surgeM += (this.weather.surgeTargetM - this.surgeM) * alpha;
+    }
+
+    this.seaLevelM = this.astronomicalHeight(timeS) + this.surgeM;
+
+    // MOSE floodgate decision: real Venice Consorzio protocol forecasts ~90 min ahead and begins
+    // inflating gates once lagoon approaches the 0.88 m cap while forecasted peak exceeds 1.10 m.
+    const forecastPeak = Math.max(
+      this.seaLevelM,
+      this.astronomicalHeight(timeS + 1800) + this.surgeM,
+      this.astronomicalHeight(timeS + 3600) + this.surgeM,
+      this.astronomicalHeight(timeS + 5400) + this.surgeM,
+    );
+    const wantRaised =
+      this.moseMode === 'raised' ||
+      (this.moseMode === 'auto' &&
+        ((forecastPeak >= CONFIG.tide.moseAutoThresholdM && this.seaLevelM >= CONFIG.tide.moseCapM - 0.14) ||
+          (this.moseElevation > 0.2 && this.seaLevelM >= CONFIG.tide.moseCapM + 0.04)));
+
+    if (init) {
+      this.moseElevation = wantRaised ? 1 : 0;
+    } else if (dt > 0) {
+      const rate = dt / CONFIG.tide.moseTransitionS;
+      this.moseElevation = clamp(this.moseElevation + (wantRaised ? rate : -rate), 0, 1);
+      if (this.moseElevation > 0.1) {
+        this.moseCostEur += (CONFIG.tide.moseOperatingCostPerHourEur * dt * this.moseElevation) / 3600;
+      }
+    }
+
+    // Effective lagoon water level: MOSE caps rising sea above moseCapM proportionally to gate elevation
+    const cappedSea = Math.min(this.seaLevelM, CONFIG.tide.moseCapM);
+    const targetLagoon = this.seaLevelM * (1 - this.moseElevation) + cappedSea * this.moseElevation;
+    if (init) {
+      this.lagoonLevelM = targetLagoon;
+      this.prevLagoonLevelM = targetLagoon;
+    } else {
+      this.prevLagoonLevelM = this.lagoonLevelM;
+      // Lagoon basin lags open Adriatic by ~8 min through the three inlets
+      const lagAlpha = 1 - Math.exp(-dt / 480);
+      this.lagoonLevelM += (targetLagoon - this.lagoonLevelM) * lagAlpha;
+    }
+
+    // Tidal current speed from rate of water level change (m/s)
+    const dhdt = dt > 0 ? (this.lagoonLevelM - this.prevLagoonLevelM) / dt : 0;
+    // Typical spring max dh/dt is ~7e-5 m/s -> maps to maxCurrentMs (~0.72 m/s)
+    this.currentSpeedMs = clamp((dhdt / 7e-5) * CONFIG.tide.maxCurrentMs, -CONFIG.tide.maxCurrentMs, CONFIG.tide.maxCurrentMs);
+    this.trend = dhdt > 5e-6 ? 'rising' : dhdt < -5e-6 ? 'falling' : 'slack';
+
+    // Significant wave height from wind speed (damped slightly when MOSE closes inlets)
+    const windFactor = clamp(this.weather.windSpeedMs / 15, 0, 1.3);
+    this.waveHeightM = (0.04 + 0.24 * windFactor * windFactor) * (1 - 0.2 * this.moseElevation);
+
+    // Deploy raised passerelle walkways when Piazza San Marco approaches flooding
+    if (this.lagoonLevelM >= CONFIG.tide.passerelleThresholdM) this.passerelleDeployed = true;
+    else if (this.lagoonLevelM <= CONFIG.tide.passerelleThresholdM - 0.08) this.passerelleDeployed = false;
+
+    if (this.lagoonLevelM > this.peakLagoonLevelM) this.peakLagoonLevelM = this.lagoonLevelM;
+  }
+
+  /** Standing water depth above pavement at elevation `elevM` (0 if dry). */
+  floodDepthAt(elevM: number): number {
+    return Math.max(0, this.lagoonLevelM - elevM);
+  }
+
+  /** Effective bridge air-draft clearance in metres at current lagoon tide. */
+  availableClearance(bridgeClearanceM: number): number {
+    if (bridgeClearanceM > 50) return 99;
+    return bridgeClearanceM - this.lagoonLevelM;
+  }
+
+  /** Current vector (vx, vy) m/s oriented along Venice's SE-NW lagoon tidal axis. */
+  currentVector(): [number, number] {
+    // Flood enters from SE (Lido/Malamocco) toward NW; ebb reverses
+    const ux = -0.68;
+    const uy = 0.73;
+    return [ux * this.currentSpeedMs, uy * this.currentSpeedMs];
+  }
+
+  checksum(): number {
+    const a = Math.round(this.lagoonLevelM * 10_000);
+    const b = Math.round(this.moseElevation * 10_000);
+    const c = Math.round(this.moseCostEur * 100);
+    return (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791)) >>> 0;
+  }
+}
