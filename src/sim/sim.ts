@@ -1,9 +1,12 @@
-// Venice master deterministic simulation clock and subsystem orchestrator.
-// Zero Three.js or DOM imports: runs identically in browser and under Vitest.
+// Venice master deterministic simulation clock uniting Lagoon Tide/MOSE physics, Marine Traffic
+// & Hydrodynamics, Pedestrian Human Behavior, Last-Mile Handcart Logistics and Municipal Economy.
+// Zero Three.js or DOM imports: runs identically in the browser and under Vitest.
 
 import type { Layout } from '../shared/layout.ts';
 import { CONFIG } from './config.ts';
+import { EconomySim } from './economy/economy.ts';
 import { MarineSim, type HeadwayMode, type MarineCallbacks, type SpeedEnforcement } from './marine/marine.ts';
+import { PeopleSim } from './people/people.ts';
 import { Rng } from './rng.ts';
 import { TideSim, type MoseMode } from './water/tide.ts';
 import type { WeatherPresetId } from './water/weather.ts';
@@ -14,6 +17,7 @@ export interface SimOptions {
   startTime: number;
   weather?: WeatherPresetId;
   moseMode?: MoseMode;
+  accessFeeEur?: number;
 }
 
 export interface LogEntry {
@@ -27,7 +31,9 @@ export class Sim {
   readonly startTime: number;
   readonly rng: Rng;
   readonly tide: TideSim;
+  readonly economy: EconomySim;
   readonly marine: MarineSim;
+  readonly people: PeopleSim;
   readonly eventLog: LogEntry[] = [];
 
   time: number;
@@ -40,11 +46,24 @@ export class Sim {
     this.time = options.startTime;
     this.rng = new Rng(options.seed);
     this.tide = new TideSim(options.startTime, options.weather ?? 'clear', options.moseMode ?? 'auto');
+    this.economy = new EconomySim(layout.places.businesses, layout.canals);
+    if (options.accessFeeEur !== undefined) this.economy.setAccessFee(options.accessFeeEur);
 
+    let peopleRef: PeopleSim | null = null;
     const marineCb: MarineCallbacks = {
+      onVaporettoDock: (vessel, pierId) => peopleRef?.onVaporettoDocked(vessel, pierId),
+      onCargoDelivered: (_vessel, wharfId, orders) => this.economy.onBargeDeliveredToWharf(wharfId, orders),
+      onWasteCollected: (_vessel, _wharfId, bins) => this.economy.recordWasteHauled(bins),
+      onGondolaRideComplete: (_vessel, fare) => this.economy.recordGondolaFare(fare),
+      onTaxiRideComplete: (_vessel, fare) => this.economy.recordTaxiFare(fare),
+      onSpeedFine: (_vessel, fine) => this.economy.recordSpeedFine(fine),
+      onWakeErosion: (cost) => this.economy.recordWakeErosion(cost),
       onLog: (text) => this.log(text),
     };
+
     this.marine = new MarineSim(layout.canals, this.rng.fork('marine'), this.tide.lagoonLevelM, marineCb);
+    this.people = new PeopleSim(layout, this.rng.fork('people'), this.economy, this.marine, this.secondsOfDay);
+    peopleRef = this.people;
   }
 
   get secondsOfDay(): number {
@@ -60,12 +79,12 @@ export class Sim {
 
   setWeather(id: WeatherPresetId, instant = false): void {
     this.tide.setWeather(id, instant);
-    this.log(`Weather set to ${this.tide.weather.label}`);
+    this.log(`Weather changed to ${this.tide.weather.label}`);
   }
 
   setMoseMode(mode: MoseMode, instant = false): void {
     this.tide.setMoseMode(mode, instant);
-    this.log(`MOSE barriers set to ${mode}`);
+    this.log(`MOSE floodgates set to ${mode}`);
   }
 
   setHeadwayMode(mode: HeadwayMode): void {
@@ -80,12 +99,20 @@ export class Sim {
     this.marine.setRegattaClosure(closed);
   }
 
+  setAccessFee(eur: number): void {
+    this.economy.setAccessFee(eur);
+    this.log(`Contributo di Accesso set to €${this.economy.accessFeeEur}`);
+  }
+
   step(): void {
     const dt = CONFIG.dt;
     this.time += dt;
     this.steps += 1;
+    const sod = this.secondsOfDay;
     this.tide.step(this.time, dt);
-    this.marine.step(this.time, this.secondsOfDay, dt, this.tide);
+    this.marine.step(this.time, sod, dt, this.tide);
+    this.people.step(sod, dt, this.tide);
+    this.economy.step(sod, dt, this.marine, this.tide.moseCostEur);
   }
 
   run(seconds: number): void {
@@ -93,12 +120,18 @@ export class Sim {
     for (let i = 0; i < count; i += 1) this.step();
   }
 
-  /** Run warm-up steps before first render so boats are underway across every canal. */
   warmUp(seconds: number): void {
     this.run(seconds);
   }
 
   checksum(): number {
-    return (this.tide.checksum() ^ this.marine.checksum() ^ this.rng.checksum() ^ Math.imul(this.steps, 2654435761)) >>> 0;
+    return (
+      this.tide.checksum() ^
+      this.marine.checksum() ^
+      this.people.checksum() ^
+      this.economy.checksum() ^
+      this.rng.checksum() ^
+      Math.imul(this.steps, 2654435761)
+    ) >>> 0;
   }
 }

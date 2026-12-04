@@ -2,9 +2,11 @@
 // runs the deterministic Venice simulation and exposes automation hooks for GPU verification.
 
 import { MapCamera } from '../render/camera.ts';
+import { PeopleLayer } from '../render/dynamic/people-layer.ts';
 import { VesselLayer } from '../render/dynamic/vessel-layer.ts';
 import { loadModels, type Models } from '../render/models/library.ts';
 import { Stage } from '../render/stage.ts';
+import { buildStreetLife } from '../render/static/street-life.ts';
 import { buildStaticWorld } from '../render/world.ts';
 import { formatClock } from '../shared/sun.ts';
 import { CONFIG } from '../sim/config.ts';
@@ -60,8 +62,10 @@ async function start(): Promise<void> {
   await nextFrame();
 
   const world = buildStaticWorld(layout);
+  const streetLife = buildStreetLife(layout.places, models);
   const vesselLayer = new VesselLayer(models);
-  stage.scene.add(world.group, vesselLayer.group);
+  const peopleLayer = new PeopleLayer(models);
+  stage.scene.add(world.group, streetLife, vesselLayer.group, peopleLayer.group);
 
   const [west, south, east, north] = layout.land.bounds;
   camera.area = { west: west + 150, south: south + 150, east: east - 150, north: north - 150 };
@@ -152,6 +156,12 @@ async function start(): Promise<void> {
       stopsCompleted: sim.marine.totalStopsCompleted,
       cargoCratesDelivered: sim.marine.totalCargoCratesDelivered,
       wakeEnergy: Math.round(sim.marine.totalWakeEnergy * 10) / 10,
+      activePeople: sim.people.people.length,
+      vaporettoBoardings: sim.people.totalVaporettoBoardings,
+      porterDeliveries: sim.people.totalPorterDeliveries,
+      cityGdpEur: Math.round(sim.economy.totalCityGdpEur()),
+      treasuryEur: Math.round(sim.economy.treasuryEur),
+      accessFeeEur: sim.economy.accessFeeEur,
       view: camera.view(),
     });
   };
@@ -206,16 +216,18 @@ async function start(): Promise<void> {
     stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, dt);
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
     const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds);
+    peopleLayer.update(sim.people.people, animSeconds);
     world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
     stage.renderer.render(stage.scene, stage.camera);
 
     const underway = sim.marine.vessels.filter((b) => b.state === 'underway').length;
+    const gdpK = (sim.economy.totalCityGdpEur() / 1000).toFixed(1);
     hud.update(
       sim.secondsOfDay,
       sim.tide,
       speed,
       activePreset,
-      `${sim.tide.weather.label} · ${underway} boats underway${sim.tide.passerelleDeployed ? ' · Passerelle' : ''}`,
+      `${underway} boats · ${sim.people.people.length} people · €${gdpK}k GDP`,
     );
 
     requestAnimationFrame(loop);
