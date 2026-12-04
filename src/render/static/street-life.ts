@@ -1,8 +1,8 @@
 // Venetian outdoor street life: Piazza San Marco & Campo café parasols/tables and Rialto Mercato awning stalls.
 
 import * as THREE from 'three';
-import { project } from '../../shared/geo.ts';
-import type { Places } from '../../shared/layout.ts';
+import { pointInFlatRing, project } from '../../shared/geo.ts';
+import type { Layout } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import { flatModelMaterial, type Models } from '../models/library.ts';
 
@@ -12,20 +12,40 @@ const quat = new THREE.Quaternion();
 const yAxis = new THREE.Vector3(0, 1, 0);
 const scale = new THREE.Vector3(1, 1, 1);
 
-export function buildStreetLife(places: Places, models: Models): THREE.Group {
+/** Deterministic placement guard: ensures every café table & market stall sits on dry island land outside all canals and buildings. */
+function isDryOpenGround(x: number, y: number, layout: Layout): boolean {
+  let onIsland = false;
+  for (const isl of layout.land.islands) {
+    if (pointInFlatRing(x, y, isl.poly.outer)) {
+      onIsland = true;
+      break;
+    }
+  }
+  if (!onIsland) return false;
+  for (const cut of layout.land.canalCutouts) {
+    if (pointInFlatRing(x, y, cut.outer)) return false;
+  }
+  for (const b of layout.buildings) {
+    if (pointInFlatRing(x, y, b.poly)) return false;
+  }
+  return true;
+}
+
+export function buildStreetLife(layout: Layout, models: Models): THREE.Group {
+  const places = layout.places;
   const group = new THREE.Group();
   group.name = 'venice-street-life';
 
   // ---- Outdoor Campo & Piazza San Marco Café Tables & Parasols ----------------------------
   const cafeModel = models.get('venice-cafe-set');
   if (cafeModel) {
-    const spots: { x: number; y: number; rot: number }[] = [];
+    const rawSpots: { x: number; y: number; rot: number }[] = [];
     // Iconic Caffè Florian (south Procuratie) & Caffè Quadri (north Procuratie) open Piazza terraces
     const [flX, flY] = project(45.43402, 12.3380);
     const [quX, quY] = project(45.43440, 12.3381);
     for (let i = 0; i < 10; i += 1) {
-      spots.push({ x: flX - 28 + i * 6.2, y: flY + 8, rot: 0 });
-      spots.push({ x: quX - 26 + i * 6.2, y: quY - 8, rot: Math.PI });
+      rawSpots.push({ x: flX - 28 + i * 6.2, y: flY + 8, rot: 0 });
+      rawSpots.push({ x: quX - 26 + i * 6.2, y: quY - 8, rot: Math.PI });
     }
     // Campi outdoor cafés & bacari terraces
     for (const c of places.campi) {
@@ -33,10 +53,11 @@ export function buildStreetLife(places: Places, models: Models): THREE.Group {
       const n = Math.min(8, Math.max(3, Math.floor(c.radius / 6)));
       for (let i = 0; i < n; i += 1) {
         const a = (i / n) * Math.PI * 2 + 0.4;
-        spots.push({ x: c.x + Math.cos(a) * c.radius * 0.48, y: c.y + Math.sin(a) * c.radius * 0.48, rot: a });
+        rawSpots.push({ x: c.x + Math.cos(a) * c.radius * 0.48, y: c.y + Math.sin(a) * c.radius * 0.48, rot: a });
       }
     }
-    const mesh = new THREE.InstancedMesh(cafeModel.geometry, flatModelMaterial(), spots.length);
+    const spots = rawSpots.filter((s) => isDryOpenGround(s.x, s.y, layout));
+    const mesh = new THREE.InstancedMesh(cafeModel.geometry, flatModelMaterial(), Math.max(1, spots.length));
     mesh.name = 'venice-campo-cafes';
     mesh.castShadow = true;
     mesh.receiveShadow = true;
@@ -47,6 +68,7 @@ export function buildStreetLife(places: Places, models: Models): THREE.Group {
       mat4.compose(pos, quat, scale);
       mesh.setMatrixAt(i, mat4);
     });
+    mesh.count = spots.length;
     mesh.instanceMatrix.needsUpdate = true;
     group.add(mesh);
   }
@@ -54,24 +76,38 @@ export function buildStreetLife(places: Places, models: Models): THREE.Group {
   // ---- Rialto Mercato (Erberia & Pescheria) colorful market stalls ------------------------
   const stallModel = models.get('venice-market-stall');
   if (stallModel) {
-    const stalls: { x: number; y: number; rot: number }[] = [];
-    // Open sunlit Erberia waterfront promenade right along the Grand Canal
-    const [erX, erY] = project(45.43842, 12.33548);
-    for (let i = 0; i < 8; i += 1) {
-      stalls.push({ x: erX + (i % 4) * 4.5 - 6, y: erY + Math.floor(i / 4) * 5.2 - 3, rot: 0.45 });
-    }
-    const [peX, peY] = project(45.43938, 12.33535);
-    for (let i = 0; i < 4; i += 1) {
-      stalls.push({ x: peX + i * 4.5 - 6, y: peY, rot: 0.2 });
-    }
-    // Also a couple of produce stalls in Campo Santa Margherita & Via Garibaldi
-    for (const cid of ['campo-santa-margherita', 'via-garibaldi']) {
-      const c = places.campi.find((cp) => cp.id === cid);
-      if (c) {
-        stalls.push({ x: c.x - 4, y: c.y, rot: 0 }, { x: c.x + 4, y: c.y, rot: 0 });
+    const rawStalls: { x: number; y: number; rot: number }[] = [];
+    // Open sunlit Erberia waterfront quay & Campo San Giacometto beside the Grand Canal
+    const [erX, erY] = project(45.43845, 12.33505);
+    const rialtoStalls: { x: number; y: number; rot: number }[] = [];
+    for (let dx = -34; dx <= 30 && rialtoStalls.length < 10; dx += 5.5) {
+      for (let dy = -34; dy <= 30 && rialtoStalls.length < 10; dy += 5.5) {
+        const sx = erX + dx;
+        const sy = erY + dy;
+        if (!isDryOpenGround(sx, sy, layout)) continue;
+        // Ensure a clear 1.6 m buffer around the stall footprint so it never clips walls or canal edge
+        if (
+          !isDryOpenGround(sx + 1.6, sy, layout) ||
+          !isDryOpenGround(sx - 1.6, sy, layout) ||
+          !isDryOpenGround(sx, sy + 1.6, layout) ||
+          !isDryOpenGround(sx, sy - 1.6, layout)
+        ) {
+          continue;
+        }
+        if (rialtoStalls.some((p) => Math.hypot(p.x - sx, p.y - sy) < 5.0)) continue;
+        rialtoStalls.push({ x: sx, y: sy, rot: 0.48 });
       }
     }
-    const mesh = new THREE.InstancedMesh(stallModel.geometry, flatModelMaterial(), stalls.length);
+    rawStalls.push(...rialtoStalls);
+    // Produce stalls in open Campo Santa Margherita & Campo San Polo
+    for (const cid of ['campo-santa-margherita', 'campo-san-polo', 'via-garibaldi']) {
+      const c = places.campi.find((cp) => cp.id === cid);
+      if (c) {
+        rawStalls.push({ x: c.x - 5, y: c.y, rot: 0 }, { x: c.x + 5, y: c.y, rot: 0 });
+      }
+    }
+    const stalls = rawStalls.filter((s) => isDryOpenGround(s.x, s.y, layout));
+    const mesh = new THREE.InstancedMesh(stallModel.geometry, flatModelMaterial(), Math.max(1, stalls.length));
     mesh.name = 'venice-market-stalls';
     mesh.castShadow = true;
     mesh.receiveShadow = true;
@@ -82,6 +118,7 @@ export function buildStreetLife(places: Places, models: Models): THREE.Group {
       mat4.compose(pos, quat, scale);
       mesh.setMatrixAt(i, mat4);
     });
+    mesh.count = stalls.length;
     mesh.instanceMatrix.needsUpdate = true;
     group.add(mesh);
   }

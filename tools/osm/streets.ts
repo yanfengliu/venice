@@ -84,7 +84,7 @@ export function buildStreets(osm: OsmData, bounds: [number, number, number, numb
     { name: 'Ponte di Rialto', a: p(45.43813, 12.33560), b: p(45.43782, 12.33616), style: 'rialto', arch: 5.8, width: 18.0 },
     { name: "Ponte dell'Accademia", a: p(45.43146, 12.32872), b: p(45.43195, 12.32914), style: 'accademia', arch: 5.2, width: 7.5 },
     { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44110, 12.32305), style: 'scalzi', arch: 5.0, width: 8.5 },
-    { name: 'Ponte della Costituzione', a: p(45.43849, 12.31932), b: p(45.43916, 12.31942), style: 'costituzione', arch: 4.8, width: 9.0 },
+    { name: 'Ponte della Costituzione', a: p(45.43839, 12.31868), b: p(45.43912, 12.31954), style: 'costituzione', arch: 4.8, width: 9.0 },
   ];
   for (const cb of canonicalBridges) {
     const cx = (cb.a[0] + cb.b[0]) / 2;
@@ -125,8 +125,12 @@ export function buildStreets(osm: OsmData, bounds: [number, number, number, numb
       }
     }
     if (dup) continue;
-    bridgeCenters.push([cx, cy]);
     const spec = classifyBridge(w.tags.name, len);
+    // The 4 iconic Grand Canal spans are emitted cleanly above as canonicalBridges; skip duplicate OSM ways for them.
+    if (spec.style === 'rialto' || spec.style === 'accademia' || spec.style === 'scalzi' || spec.style === 'costituzione') {
+      continue;
+    }
+    bridgeCenters.push([cx, cy]);
     rawBridges.push({
       id: bridgeId++,
       ...(w.tags.name ? { name: w.tags.name } : {}),

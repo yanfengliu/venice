@@ -2,6 +2,7 @@
 // footbridges, iconic landmarks, businesses and OpenStreetMap ODbL provenance.
 
 import { describe, expect, it } from 'vitest';
+import { MeshBuilder, ribbonPolyline, rgb } from '../src/render/builder.ts';
 import { loadDiskLayout, loadProvenance } from './helpers/layout.ts';
 
 describe('Venice OSM layout', async () => {
@@ -58,11 +59,9 @@ describe('Venice OSM layout', async () => {
     expect(edges.length).toBeGreaterThanOrEqual(1200);
     expect(bridges.length).toBeGreaterThanOrEqual(200);
     expect(portals.length).toBeGreaterThanOrEqual(4);
-    const styles = new Set(bridges.map((b) => b.style));
-    expect(styles.has('rialto')).toBe(true);
-    expect(styles.has('accademia')).toBe(true);
-    expect(styles.has('scalzi')).toBe(true);
-    expect(styles.has('costituzione')).toBe(true);
+    for (const style of ['rialto', 'accademia', 'scalzi', 'costituzione'] as const) {
+      expect(bridges.filter((b) => b.style === style).length).toBe(1);
+    }
 
     // Santa Lucia, Piazzale Roma, San Zaccaria and Fondamente Nove all lie on one contiguous walking component
     const n = nodes.length / 3;
@@ -106,5 +105,17 @@ describe('Venice OSM layout', async () => {
     for (const req of ['hotel', 'restaurant', 'bacaro', 'cafe', 'market', 'artisan', 'grocery', 'museum', 'hospital'] as const) {
       expect(kinds.has(req)).toBe(true);
     }
+  });
+
+  it('builds ribbonPolyline geometry with upward (+Y) face normals for passerelle, piers and rail tracks', () => {
+    const b = new MeshBuilder();
+    ribbonPolyline(b, [0, 0, 12, 0, 12, 8], 2.0, () => 1.5, rgb(0xffffff));
+    const geom = b.build();
+    const nor = geom.getAttribute('normal');
+    expect(nor.count).toBeGreaterThanOrEqual(12);
+    for (let i = 0; i < nor.count; i += 1) {
+      expect(nor.getY(i)).toBeGreaterThan(0.99);
+    }
+    geom.dispose();
   });
 });

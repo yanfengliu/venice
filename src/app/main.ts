@@ -1,5 +1,5 @@
-// Main Venice application entry point: loads real OSM geometry and compact 3D models,
-// runs the deterministic Venice simulation and exposes automation hooks for GPU verification.
+// Main Venice application entry point: loads real OSM geometry & 3D models, runs the deterministic
+// Venice simulation, wires full Operations/Boards/Map/Inspector controls and exposes automation hooks.
 
 import { MapCamera } from '../render/camera.ts';
 import { PeopleLayer } from '../render/dynamic/people-layer.ts';
@@ -13,7 +13,12 @@ import { CONFIG } from '../sim/config.ts';
 import { Sim } from '../sim/sim.ts';
 import type { MoseMode } from '../sim/water/tide.ts';
 import { WEATHER_PRESETS, type WeatherPresetId } from '../sim/water/weather.ts';
+import { createBoardsPanel } from '../ui/boards.ts';
 import { SPEEDS, createHud, type Speed } from '../ui/hud.ts';
+import { createInspectorPanel } from '../ui/inspector.ts';
+import { createMapPanel } from '../ui/map.ts';
+import { createOpsPanel } from '../ui/ops.ts';
+import { pickEntity, positionOfSelection, screenOf, type Selection } from './inspect.ts';
 import { loadLayout } from './layout-loader.ts';
 import { PRESETS, presetById } from './presets.ts';
 
@@ -62,7 +67,7 @@ async function start(): Promise<void> {
   await nextFrame();
 
   const world = buildStaticWorld(layout);
-  const streetLife = buildStreetLife(layout.places, models);
+  const streetLife = buildStreetLife(layout, models);
   const vesselLayer = new VesselLayer(models);
   const peopleLayer = new PeopleLayer(models);
   stage.scene.add(world.group, streetLife, vesselLayer.group, peopleLayer.group);
@@ -76,24 +81,50 @@ async function start(): Promise<void> {
   const startMose = (['auto', 'raised', 'lowered'].includes(params.get('mose') ?? '') ? params.get('mose') : 'auto') as MoseMode;
 
   const WARM_UP_S = 12 * 60;
-  const createSimAt = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode): Sim => {
+  const createSimAt = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode, feeEur?: number): Sim => {
     const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
-    const fresh = new Sim(layout, { seed, startTime: startAt, weather: weatherId, moseMode: mose });
+    const fresh = new Sim(layout, { seed, startTime: startAt, weather: weatherId, moseMode: mose, accessFeeEur: feeEur });
     fresh.warmUp(WARM_UP_S);
     return fresh;
   };
 
-  setProgress(0.88, 'Warming up Grand Canal marine traffic…');
+  setProgress(0.88, 'Warming up Grand Canal marine traffic & city economy…');
   await nextFrame();
 
   let sim = createSimAt(startClock, startWeather, startMose);
-  let speed: Speed = (SPEEDS.includes(Number(params.get('speed')) as Speed) ? Number(params.get('speed')) : 1) as Speed;
+  const rawSpeed = params.has('speed') ? Number(params.get('speed')) : 1;
+  let speed: Speed = (SPEEDS.includes(rawSpeed as Speed) ? rawSpeed : 1) as Speed;
   let activePreset = presetById(params.get('view')).id;
   camera.setView(presetById(activePreset).view, true);
+
+  let selection: Selection | null = null;
+  let activePanel: 'ops' | 'boards' | 'map' | null = params.get('ops') === '0' || params.has('capture') ? null : 'ops';
 
   let owed = 0;
   let animSeconds = 0;
   let fpsSmoothed = 60;
+
+  const selectAndFrame = (next: Selection | null, follow = false): void => {
+    selection = next;
+    if (!next) {
+      camera.follow(null);
+      return;
+    }
+    const p = positionOfSelection(sim, next);
+    if (follow && next.kind !== 'business') {
+      camera.follow(() => (selection ? positionOfSelection(sim, selection) : null), next.kind === 'vessel' ? 120 : 65);
+    } else if (p) {
+      camera.setView({ x: p.x, y: p.y, h: p.h, distance: next.kind === 'business' ? 160 : 130, tilt: 32, bearing: camera.view().bearing }, false);
+    }
+  };
+
+  const setPanel = (next: 'ops' | 'boards' | 'map' | null): void => {
+    activePanel = next;
+    opsPanel.setVisible(activePanel === 'ops' && !hud.isHidden());
+    boardsPanel.setVisible(activePanel === 'boards' && !hud.isHidden());
+    mapPanel.setVisible(activePanel === 'map' && !hud.isHidden());
+    hud.setActivePanel(activePanel);
+  };
 
   const hud = createHud(hudRoot, PRESETS, `${provenance.attribution} (ODbL)`, {
     onSpeed(next): void {
@@ -105,17 +136,60 @@ async function start(): Promise<void> {
       const hw = sim.marine.headwayMode;
       const enf = sim.marine.speedEnforcement;
       const reg = sim.marine.regattaClosure;
-      sim = createSimAt(seconds, w, m);
+      const fee = sim.economy.accessFeeEur;
+      sim = createSimAt(seconds, w, m, fee);
       sim.setHeadwayMode(hw);
       sim.setSpeedEnforcement(enf);
       if (reg) sim.setRegattaClosure(true);
+      selection = null;
+      camera.follow(null);
       owed = 0;
     },
     onPreset(id): void {
       activePreset = id;
       camera.setView(presetById(id).view, false);
     },
+    onTogglePanel(id): void {
+      setPanel(activePanel === id ? null : id);
+    },
   });
+
+  const opsPanel = createOpsPanel(hudRoot, {
+    onWeather: (id) => sim.setWeather(id),
+    onMose: (mode) => sim.setMoseMode(mode),
+    onAccessFee: (eur) => sim.setAccessFee(eur),
+    onHeadway: (mode) => sim.setHeadwayMode(mode),
+    onEnforce: (mode) => sim.setSpeedEnforcement(mode),
+    onRegatta: () => sim.setRegattaClosure(!sim.marine.regattaClosure),
+  });
+
+  const boardsPanel = createBoardsPanel(
+    hudRoot,
+    (vesselId) => selectAndFrame({ kind: 'vessel', id: vesselId }, true),
+    (bizId) => selectAndFrame({ kind: 'business', id: bizId }, false),
+  );
+
+  const mapPanel = createMapPanel(hudRoot, layout, (x, y) => {
+    activePreset = '';
+    camera.setView({ x, y, h: 10, distance: 420, tilt: 34, bearing: 20 }, false);
+  });
+
+  const inspectorPanel = createInspectorPanel(
+    hudRoot,
+    () => {
+      if (!selection || selection.kind === 'business') return;
+      if (camera.isFollowing) camera.follow(null);
+      else camera.follow(() => (selection ? positionOfSelection(sim, selection) : null), selection.kind === 'vessel' ? 120 : 65);
+    },
+    () => selectAndFrame(null),
+  );
+
+  setPanel(activePanel);
+
+  camera.onClick = (clientX, clientY) => {
+    const picked = pickEntity(sim, stage.camera, clientX, clientY, canvas.clientWidth, canvas.clientHeight);
+    selectAndFrame(picked, false);
+  };
 
   window.addEventListener('keydown', (e) => {
     if ((e.target as HTMLElement | null)?.tagName === 'INPUT') return;
@@ -125,12 +199,31 @@ async function start(): Promise<void> {
       speed = speed === 0 ? 1 : 0;
     } else if (k === '[') {
       const i = SPEEDS.indexOf(speed);
-      speed = SPEEDS[Math.max(0, i - 1)];
+      speed = SPEEDS[Math.max(1, i - 1)];
     } else if (k === ']') {
       const i = SPEEDS.indexOf(speed);
-      speed = SPEEDS[Math.min(SPEEDS.length - 1, i + 1)];
+      speed = SPEEDS[Math.min(SPEEDS.length - 1, Math.max(1, i + 1))];
     } else if (k === 'h') {
-      hud.setHidden(!hud.isHidden());
+      const nextHidden = !hud.isHidden();
+      hud.setHidden(nextHidden);
+      opsPanel.setVisible(!nextHidden && activePanel === 'ops');
+      boardsPanel.setVisible(!nextHidden && activePanel === 'boards');
+      mapPanel.setVisible(!nextHidden && activePanel === 'map');
+      if (nextHidden) inspectorPanel.el.classList.remove('is-open');
+    } else if (k === 'o') {
+      setPanel(activePanel === 'ops' ? null : 'ops');
+    } else if (k === 'b') {
+      setPanel(activePanel === 'boards' ? null : 'boards');
+    } else if (k === 'm') {
+      setPanel(activePanel === 'map' ? null : 'map');
+    } else if (k === 'f') {
+      if (selection && selection.kind !== 'business') {
+        if (camera.isFollowing) camera.follow(null);
+        else camera.follow(() => (selection ? positionOfSelection(sim, selection) : null), selection.kind === 'vessel' ? 120 : 65);
+      }
+    } else if (k === 'escape') {
+      if (selection) selectAndFrame(null);
+      else if (activePanel) setPanel(null);
     } else {
       const preset = PRESETS.find((p) => p.key === k);
       if (preset) {
@@ -155,6 +248,8 @@ async function start(): Promise<void> {
       vesselsUnderway: underway,
       stopsCompleted: sim.marine.totalStopsCompleted,
       cargoCratesDelivered: sim.marine.totalCargoCratesDelivered,
+      closedCanalEdges: sim.marine.closedEdges.size,
+      speedEnforcement: sim.marine.speedEnforcement,
       wakeEnergy: Math.round(sim.marine.totalWakeEnergy * 10) / 10,
       activePeople: sim.people.people.length,
       vaporettoBoardings: sim.people.totalVaporettoBoardings,
@@ -162,6 +257,8 @@ async function start(): Promise<void> {
       cityGdpEur: Math.round(sim.economy.totalCityGdpEur()),
       treasuryEur: Math.round(sim.economy.treasuryEur),
       accessFeeEur: sim.economy.accessFeeEur,
+      selection,
+      following: camera.isFollowing,
       view: camera.view(),
     });
   };
@@ -181,6 +278,12 @@ async function start(): Promise<void> {
     settled: () => camera.settled(),
     fps: () => fpsSmoothed,
     time: () => sim.secondsOfDay,
+    selected: () => selection,
+    following: () => camera.isFollowing,
+    screenOfVessel: (id: number) => {
+      const v = sim.marine.vessels.find((b) => b.id === id);
+      return v ? screenOf(stage.camera, v.x, v.y, sim.tide.lagoonLevelM + 1.2, canvas.clientWidth, canvas.clientHeight) : null;
+    },
     renderInfo: () => ({
       calls: stage.renderer.info.render.calls,
       triangles: stage.renderer.info.render.triangles,
@@ -222,13 +325,11 @@ async function start(): Promise<void> {
 
     const underway = sim.marine.vessels.filter((b) => b.state === 'underway').length;
     const gdpK = (sim.economy.totalCityGdpEur() / 1000).toFixed(1);
-    hud.update(
-      sim.secondsOfDay,
-      sim.tide,
-      speed,
-      activePreset,
-      `${underway} boats · ${sim.people.people.length} people · €${gdpK}k GDP`,
-    );
+    hud.update(sim.secondsOfDay, sim.tide, speed, activePreset, `${underway} boats · ${sim.people.people.length} people · €${gdpK}k GDP`);
+    opsPanel.update(sim);
+    boardsPanel.update(sim);
+    mapPanel.update(sim);
+    if (!hud.isHidden()) inspectorPanel.update(sim, selection, camera.isFollowing);
 
     requestAnimationFrame(loop);
   };

@@ -144,7 +144,7 @@ export class MapCamera {
     this.followTarget = getter;
     if (getter) {
       this.target.distance = THREE.MathUtils.clamp(distance, 45, 320);
-      this.target.tilt = THREE.MathUtils.clamp(this.target.tilt, 22, 48);
+      this.target.tilt = THREE.MathUtils.clamp(this.target.tilt, 44, 58);
     }
   }
 
