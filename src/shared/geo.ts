@@ -176,3 +176,10 @@ export function alongFlatPolyline(pts: readonly number[], s: number): { x: numbe
   }
   return { x: pts[0], y: pts[1], heading: 0 };
 }
+
+/** Shared Venetian segmental bridge arch height offset above abutment deck at span fraction t in [0, 1].
+ *  Used identically by 3D bridge rendering, canal vertical clearance audit and pedestrian walking elevation. */
+export function bridgeArchOffset(t: number, arch: number): number {
+  const s = Math.max(0, 4 * t * (1 - t));
+  return Math.pow(s, 0.72) * arch;
+}

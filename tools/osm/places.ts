@@ -6,22 +6,61 @@ import type { BusinessKind, BusinessSite, CampoPlace, Canals, Land, Places, Stre
 import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
 import type { OsmData, Tags } from './lib/osm.ts';
 
-function nearestStreetNode(streets: Streets, x: number, y: number): number {
+function buildStreetComponents(streets: Streets): Int32Array {
+  const n = streets.nodes.length / 3;
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  for (const e of streets.edges) {
+    adj[e.a].push(e.b);
+    adj[e.b].push(e.a);
+  }
+  const comp = new Int32Array(n).fill(-1);
+  let cid = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (comp[i] !== -1) continue;
+    const q = [i];
+    comp[i] = cid;
+    for (let h = 0; h < q.length; h += 1) {
+      for (const v of adj[q[h]]) {
+        if (comp[v] === -1) {
+          comp[v] = cid;
+          q.push(v);
+        }
+      }
+    }
+    cid += 1;
+  }
+  return comp;
+}
+
+function nearestStreetNode(streets: Streets, x: number, y: number, allowedComps?: ReadonlySet<number>, comp?: Int32Array): number {
   let best = 0;
   let bestD = Infinity;
   for (let i = 0; i < streets.nodes.length; i += 3) {
+    const id = i / 3;
+    if (allowedComps && comp && !allowedComps.has(comp[id])) continue;
     const d = Math.hypot(streets.nodes[i] - x, streets.nodes[i + 1] - y);
     if (d < bestD) {
       bestD = d;
-      best = i / 3;
+      best = id;
     }
   }
   return best;
 }
 
-function nearestWharfId(canals: Canals, x: number, y: number): string {
-  let best = canals.wharves[0]?.id ?? 'wharf-tronchetto';
+function nearestWharfIdOnComponent(canals: Canals, x: number, y: number, compId: number, comp: Int32Array): string {
+  let best = '';
   let bestD = Infinity;
+  for (const w of canals.wharves) {
+    if (w.kind === 'waste') continue;
+    if (comp[w.streetNode] !== compId) continue;
+    const d = Math.hypot(w.x - x, w.y - y);
+    if (d < bestD) {
+      bestD = d;
+      best = w.id;
+    }
+  }
+  if (best) return best;
+  // Fallback: nearest non-waste wharf
   for (const w of canals.wharves) {
     if (w.kind === 'waste') continue;
     const d = Math.hypot(w.x - x, w.y - y);
@@ -30,7 +69,7 @@ function nearestWharfId(canals: Canals, x: number, y: number): string {
       best = w.id;
     }
   }
-  return best;
+  return best || canals.wharves[0]?.id || 'wharf-tronchetto';
 }
 
 function classifyBusiness(tags: Tags): { kind: BusinessKind; capacity: number; priceTier: 1 | 2 | 3 } | null {
@@ -59,6 +98,11 @@ function classifyBusiness(tags: Tags): { kind: BusinessKind; capacity: number; p
 export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: Streets, log: (line: string) => void): Places {
   const bounds = land.bounds;
   const inBox = (x: number, y: number): boolean => x >= bounds[0] && x <= bounds[2] && y >= bounds[1] && y <= bounds[3];
+  const streetComp = buildStreetComponents(streets);
+  const wharfComps = new Set<number>();
+  for (const w of canals.wharves) {
+    if (w.kind !== 'waste') wharfComps.add(streetComp[w.streetNode]);
+  }
 
   const p = (lat: number, lon: number): Vec2 => project(lat, lon);
 
@@ -66,6 +110,9 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
   const businesses: BusinessSite[] = [];
   const usedPositions: [number, number][] = [];
   const addBiz = (id: string, name: string, kind: BusinessKind, x: number, y: number, capacity: number, priceTier: 1 | 2 | 3): void => {
+    // Snap every business onto a street component served by a real cargo wharf so 100% of orders are deliverable (F7)
+    const streetNode = nearestStreetNode(streets, x, y, wharfComps.size > 0 ? wharfComps : undefined, streetComp);
+    const wharfId = nearestWharfIdOnComponent(canals, x, y, streetComp[streetNode], streetComp);
     businesses.push({
       id,
       name,
@@ -75,8 +122,8 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
       sestiere: sestiereAt(x, y),
       capacity,
       priceTier,
-      wharfId: nearestWharfId(canals, x, y),
-      streetNode: nearestStreetNode(streets, x, y),
+      wharfId,
+      streetNode,
     });
     usedPositions.push([x, y]);
   };

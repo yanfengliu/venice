@@ -23,6 +23,10 @@ const pos = new THREE.Vector3();
 const euler = new THREE.Euler(0, 0, 0, 'YXZ');
 const quat = new THREE.Quaternion();
 const scale = new THREE.Vector3(1, 1, 1);
+const frustum = new THREE.Frustum();
+const projScreen = new THREE.Matrix4();
+const wakeSphere = new THREE.Sphere();
+const wakeCenter = new THREE.Vector3();
 
 export class VesselLayer {
   readonly group = new THREE.Group();
@@ -67,6 +71,7 @@ export class VesselLayer {
     animSeconds: number,
     camX = 0,
     camY = 0,
+    camera?: THREE.Camera,
   ): readonly WakeEmitter[] {
     const counts = new Map<VesselClass, number>();
     for (const k of this.meshes.keys()) counts.set(k, 0);
@@ -80,7 +85,15 @@ export class VesselLayer {
       }
     }
 
-    const candidates: { score: number; emitter: WakeEmitter }[] = [];
+    let hasFrustum = false;
+    if (camera) {
+      camera.updateMatrixWorld();
+      projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      frustum.setFromProjectionMatrix(projScreen);
+      hasFrustum = true;
+    }
+
+    const candidates: { inFrustum: boolean; score: number; emitter: WakeEmitter }[] = [];
 
     for (const v of vessels) {
       const mesh = this.meshes.get(v.kind);
@@ -98,28 +111,38 @@ export class VesselLayer {
       mesh.setMatrixAt(idx, mat4);
       counts.set(v.kind, idx + 1);
 
-      // Collect directional Kelvin V-wake candidates and prioritize closest/strongest emitters to camera
+      // Collect directional Kelvin V-wake candidates and strictly prioritize in-frustum craft (F24)
       if (v.groundSpeedMs > 0.8) {
         const dx = Math.cos(v.heading);
         const dy = Math.sin(v.heading);
         const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
+        const radius = v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9;
         const intensity = Math.min(1, v.wakeIntensity * 0.9 + (v.groundSpeedMs / 5.5) * 0.45);
         const camDist = Math.hypot(v.x - camX, v.y - camY);
+        const wx = v.x - dx * back;
+        const wy = v.y - dy * back;
+        const inFrustum = hasFrustum
+          ? frustum.intersectsSphere(wakeSphere.set(wakeCenter.set(wx - dx * radius, lagoonLevelM, -(wy - dy * radius)), radius * 2.6))
+          : true;
         candidates.push({
+          inFrustum,
           score: intensity / (1 + camDist / 320),
           emitter: {
-            x: v.x - dx * back,
-            y: v.y - dy * back,
+            x: wx,
+            y: wy,
             dx,
             dy,
-            radius: v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9,
+            radius,
             intensity,
           },
         });
       }
     }
 
-    candidates.sort((a, b) => b.score - a.score);
+    candidates.sort((a, b) => {
+      if (a.inFrustum !== b.inFrustum) return a.inFrustum ? -1 : 1;
+      return b.score - a.score;
+    });
     this.wakes.length = 0;
     const limit = Math.min(MAX_WAKES, candidates.length);
     for (let i = 0; i < limit; i += 1) this.wakes.push(candidates[i].emitter);

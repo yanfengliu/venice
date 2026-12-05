@@ -78,16 +78,16 @@ export function pickEntity(
   let bestDist = 30;
   let bestCamDist = Infinity;
 
-  // 1. Vessels (must be in front of occluding roofs/buildings along both click ray and LOS)
+  // 1. Vessels (must be strictly in front of occluding roofs/buildings/bridges along both click ray and LOS, F22)
   for (const v of sim.marine.vessels) {
-    const h = sim.tide.lagoonLevelM + 1.4;
+    const h = sim.tide.lagoonLevelM + 1.0;
     const p = screenOf(camera, v.x, v.y, h, w, vh);
     if (!p.onScreen) continue;
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
     if (d >= bestDist) continue;
     const camDist = worldPt.set(v.x, h, -v.y).distanceTo(camera.position);
-    if (camDist > rayOccluderDist + 4.0) continue;
-    if (isOccluded(camera, v.x, v.y, h, occluders, 3.5)) continue;
+    if (camDist > rayOccluderDist + 0.35) continue;
+    if (isOccluded(camera, v.x, v.y, h, occluders, 0.5)) continue;
     if (d < bestDist || camDist < bestCamDist) {
       bestDist = d;
       bestCamDist = camDist;
@@ -107,8 +107,8 @@ export function pickEntity(
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
     if (d >= bestDist) continue;
     const camDist = worldPt.set(person.x, h, -person.y).distanceTo(camera.position);
-    if (camDist > rayOccluderDist + 2.5) continue;
-    if (isOccluded(camera, person.x, person.y, h, occluders, 2.0)) continue;
+    if (camDist > rayOccluderDist + 0.5) continue;
+    if (isOccluded(camera, person.x, person.y, h, occluders, 0.5)) continue;
     bestDist = d;
     bestCamDist = camDist;
     best = { kind: 'person', id: person.id };

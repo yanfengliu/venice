@@ -163,7 +163,10 @@ export class TideSim {
     const c = Math.round(this.moseCostEur * 100);
     const d = Math.round(this.seaLevelM * 10_000);
     const modeCode = this.moseMode === 'auto' ? 1 : this.moseMode === 'raised' ? 2 : 3;
-    const weatherCode = this.weather.id.length * 31 + this.weather.id.charCodeAt(0);
+    let weatherCode = 2166136261;
+    for (let i = 0; i < this.weather.id.length; i += 1) {
+      weatherCode = Math.imul(weatherCode ^ this.weather.id.charCodeAt(i), 16777619);
+    }
     return (
       Math.imul(a, 73856093) ^
       Math.imul(b, 19349663) ^

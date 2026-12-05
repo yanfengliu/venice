@@ -1,10 +1,11 @@
 // Main Venice application entry point: loads real OSM geometry & 3D models, runs the deterministic
 // Venice simulation, wires full Operations/Boards/Map/Inspector controls and exposes automation hooks.
 
+import * as THREE from 'three';
 import { MapCamera } from '../render/camera.ts';
 import { PeopleLayer } from '../render/dynamic/people-layer.ts';
 import { VesselLayer } from '../render/dynamic/vessel-layer.ts';
-import { loadModels, type Models } from '../render/models/library.ts';
+import { assertRequiredModels, loadModels, type Models } from '../render/models/library.ts';
 import { Stage } from '../render/stage.ts';
 import { buildStreetLife } from '../render/static/street-life.ts';
 import { buildStaticWorld } from '../render/world.ts';
@@ -65,7 +66,7 @@ async function start(): Promise<void> {
     layout = loaded.layout;
     provenance = loaded.provenance;
     models = await modelsPromise;
-    if (models.size === 0) throw new Error('No 3D models loaded from public/models/index.json');
+    assertRequiredModels(models);
   } catch (err: unknown) {
     stage.dispose();
     const msg = err instanceof Error ? err.message : String(err);
@@ -292,7 +293,22 @@ async function start(): Promise<void> {
     following: () => camera.isFollowing,
     screenOfVessel: (id: number) => {
       const v = sim.marine.vessels.find((b) => b.id === id);
-      return v ? screenOf(stage.camera, v.x, v.y, sim.tide.lagoonLevelM + 1.2, canvas.clientWidth, canvas.clientHeight) : null;
+      return v ? screenOf(stage.camera, v.x, v.y, sim.tide.lagoonLevelM + 1.0, canvas.clientWidth, canvas.clientHeight) : null;
+    },
+    screenOfPoint: (x: number, y: number, h: number) =>
+      screenOf(stage.camera, x, y, h, canvas.clientWidth, canvas.clientHeight),
+    /** Raw Three.js raycast LOS check against world occluders (independent of pickEntity, F22). */
+    hasClearSightToVessel: (id: number) => {
+      const v = sim.marine.vessels.find((b) => b.id === id);
+      if (!v) return false;
+      stage.camera.updateMatrixWorld();
+      const target = new THREE.Vector3(v.x, sim.tide.lagoonLevelM + 1.0, -v.y);
+      const dir = target.clone().sub(stage.camera.position);
+      const dist = dir.length();
+      if (dist < 1) return true;
+      dir.multiplyScalar(1 / dist);
+      const rc = new THREE.Raycaster(stage.camera.position, dir, 0.5, dist - 0.5);
+      return rc.intersectObjects(world.occluders, true).length === 0;
     },
     renderInfo: () => ({
       calls: stage.renderer.info.render.calls,
@@ -334,7 +350,7 @@ async function start(): Promise<void> {
     const v = camera.view();
     stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, dt);
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
-    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y);
+    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera);
     peopleLayer.update(sim.people.people, animSeconds);
     world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
     stage.renderer.render(stage.scene, stage.camera);

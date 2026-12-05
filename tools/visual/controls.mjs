@@ -152,17 +152,71 @@ try {
   const rialtoPresetActive = await page.isVisible('[data-preset="rialto"].is-active');
   await check('number key 3 moves to Rialto preset', rialtoPresetActive);
 
-  // Operations interventions: Acqua Alta + Lower MOSE -> floods San Marco & deploys passerelle!
+  // Operations interventions: Acqua Alta + Lower MOSE -> visibly floods Piazza San Marco & deploys passerelle (F14)!
+  // First sample dry Piazza San Marco center paving color from actual rendered screenshot at 11:30 clear
+  await page.click('[data-preset="san-marco"]');
+  await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
+  const samplePatchRgb = async (pngBuf, cx, cy) => {
+    const b64 = pngBuf.toString('base64');
+    return page.evaluate(
+      ({ dataUrl, px, py }) =>
+        new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            const c = document.createElement('canvas');
+            c.width = img.width;
+            c.height = img.height;
+            const ctx = c.getContext('2d');
+            ctx.drawImage(img, 0, 0);
+            const r0 = Math.max(0, Math.round(px) - 10);
+            const y0 = Math.max(0, Math.round(py) - 10);
+            const d = ctx.getImageData(r0, y0, 20, 20).data;
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            const n = d.length / 4;
+            for (let i = 0; i < d.length; i += 4) {
+              r += d[i];
+              g += d[i + 1];
+              b += d[i + 2];
+            }
+            resolve({ r: Math.round(r / n), g: Math.round(g / n), b: Math.round(b / n) });
+          };
+          img.src = dataUrl;
+        }),
+      { dataUrl: `data:image/png;base64,${b64}`, px: cx, py: cy },
+    );
+  };
+  // Piazza San Marco open stone basin center (45.4342, 12.3385 -> local ~468.5, -367.2)
+  const smDryScreen = await page.evaluate(() => window.__venice.screenOfPoint(468.5, -367.2, 0.85));
+  const dryBuf = await page.screenshot();
+  const dryRgb = smDryScreen?.onScreen ? await samplePatchRgb(dryBuf, smDryScreen.sx, smDryScreen.sy) : null;
+
+  // Jump to rising morning spring tide (06:45), set Acqua Alta + MOSE lowered, advance to 09:15 peak surge (> +120 cm)
+  await page.click('[data-jump="dawn"]');
   await page.click('[data-preset="san-marco"]');
   await page.click('[data-weather="acqua-alta"]');
   await page.click('[data-mose="lowered"]');
-  await page.evaluate(() => window.advanceTime(3600 * 1000));
+  await page.evaluate(() => window.advanceTime(2.5 * 3600 * 1000));
+  await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
   await page.waitForTimeout(400);
   const floodState = await page.evaluate(() => JSON.parse(window.render_game_to_text()));
+  const smFloodScreen = await page.evaluate((h) => window.__venice.screenOfPoint(468.5, -367.2, h), floodState.tideCm / 100);
+  const floodBuf = await page.screenshot();
+  const floodRgb = smFloodScreen?.onScreen ? await samplePatchRgb(floodBuf, smFloodScreen.sx, smFloodScreen.sy) : null;
+  const floodPixelDelta =
+    dryRgb && floodRgb ? Math.hypot(floodRgb.r - dryRgb.r, floodRgb.g - dryRgb.g, floodRgb.b - dryRgb.b) : 0;
+  const visiblyFlooded = Boolean(
+    dryRgb &&
+      floodRgb &&
+      floodPixelDelta > 28 &&
+      (floodRgb.b > floodRgb.r || floodRgb.g > floodRgb.r + 4) &&
+      dryRgb.r >= dryRgb.b - 5,
+  );
   await check(
-    'Acqua Alta + MOSE lowered raises tide and deploys passerelle',
-    floodState.weather === 'acqua-alta' && floodState.tideCm >= 85 && floodState.passerelleDeployed === true,
-    `tide +${floodState.tideCm} cm, passerelle=${floodState.passerelleDeployed}`,
+    'Acqua Alta + MOSE lowered raises tide, deploys passerelle and visibly floods Piazza San Marco',
+    floodState.weather === 'acqua-alta' && floodState.tideCm >= 110 && floodState.passerelleDeployed === true && visiblyFlooded,
+    `tide +${floodState.tideCm} cm, passerelle=${floodState.passerelleDeployed}, San Marco rgb(${dryRgb?.r},${dryRgb?.g},${dryRgb?.b})->(${floodRgb?.r},${floodRgb?.g},${floodRgb?.b}) Δ=${Math.round(floodPixelDelta)}`,
     true,
   );
 
@@ -178,10 +232,12 @@ try {
     polState.moseMode === 'raised' && polState.accessFeeEur === 20 && polState.speedEnforcement === 'strict' && polState.closedCanalEdges > 0,
     `mose=${polState.moseMode}, fee=€${polState.accessFeeEur}, wake=${polState.speedEnforcement}, closed=${polState.closedCanalEdges}`,
   );
-  // Restore normal clear operations
+  // Restore normal clear midday operations
   await page.click('[data-regatta="toggle"]');
   await page.click('[data-weather="clear"]');
   await page.click('[data-mose="auto"]');
+  await page.click('[data-jump="day"]');
+  await page.waitForTimeout(300);
 
   // Boards drawer (B): fleet, businesses, sestieri + click row to inspect & follow!
   await page.keyboard.press('KeyB');
@@ -213,18 +269,23 @@ try {
   await page.waitForTimeout(200);
   await check('Escape closes Inspector and releases follow', !(await page.isVisible('.inspector-card')));
 
-  // Real canvas click picks a visible unoccluded vessel at its exact screen pixel (occlusion-aware!)
+  // Real canvas click picks a visible unoccluded vessel chosen via independent raycast (NOT pickAt, F22!)
   await page.click('[data-preset="salute"]');
   await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
   const visibleVessel = await page.evaluate(() => {
     const sim = window.__venice.sim();
+    const projected = [];
     for (const v of sim.marine.vessels) {
       const p = window.__venice.screenOfVessel(v.id);
-      if (!p || !p.onScreen || p.sx < 120 || p.sx > 1400 || p.sy < 120 || p.sy > 960) continue;
-      const picked = window.__venice.pickAt(p.sx, p.sy);
-      if (picked && picked.kind === 'vessel' && picked.id === v.id) {
-        return { id: v.id, callsign: v.callsign, sx: p.sx, sy: p.sy };
-      }
+      if (!p || !p.onScreen || p.sx < 180 || p.sx > 1360 || p.sy < 140 || p.sy > 940) continue;
+      projected.push({ v, sx: p.sx, sy: p.sy });
+    }
+    for (const item of projected) {
+      if (!window.__venice.hasClearSightToVessel(item.v.id)) continue;
+      // Ensure no other vessel projects right on top of this pixel so click target is unambiguous
+      const crowded = projected.some((o) => o.v.id !== item.v.id && Math.hypot(o.sx - item.sx, o.sy - item.sy) < 34);
+      if (crowded) continue;
+      return { id: item.v.id, callsign: item.v.callsign, sx: item.sx, sy: item.sy };
     }
     return null;
   });

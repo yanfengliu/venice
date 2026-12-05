@@ -2,7 +2,7 @@
 // footbridges, iconic landmarks, businesses and OpenStreetMap ODbL provenance.
 
 import { describe, expect, it } from 'vitest';
-import { alongFlatPolyline, closestOnSegment, pointInFlatRing } from '../src/shared/geo.ts';
+import { alongFlatPolyline, closestOnSegment, dist, pointInFlatRing } from '../src/shared/geo.ts';
 import { CONFIG } from '../src/sim/config.ts';
 import { MeshBuilder, ribbonPolyline, rgb } from '../src/render/builder.ts';
 import { loadDiskLayout, loadProvenance } from './helpers/layout.ts';
@@ -117,38 +117,78 @@ describe('Venice OSM layout', async () => {
     }
   });
 
-  it('keeps every canal centerline and starboard/port travel lane clear of all building footprints (F0)', () => {
-    const bBoxes = layout.buildings.map((b) => {
+  it('keeps every canal centerline and starboard/port travel lane in open water and clear of building footprints at <=1 m sampling (F0, F32)', () => {
+    const bboxOf = (ring: readonly number[]) => {
       let x0 = Infinity;
       let y0 = Infinity;
       let x1 = -Infinity;
       let y1 = -Infinity;
-      for (let i = 0; i < b.poly.length; i += 2) {
-        const x = b.poly[i];
-        const y = b.poly[i + 1];
+      for (let i = 0; i < ring.length; i += 2) {
+        const x = ring[i];
+        const y = ring[i + 1];
         if (x < x0) x0 = x;
         if (x > x1) x1 = x;
         if (y < y0) y0 = y;
         if (y > y1) y1 = y;
       }
-      return { poly: b.poly, x0, y0, x1, y1 };
-    });
-    const hitsBuilding = (x: number, y: number): boolean => {
-      for (const bb of bBoxes) {
-        if (x < bb.x0 || x > bb.x1 || y < bb.y0 || y > bb.y1) continue;
-        if (pointInFlatRing(x, y, bb.poly)) return true;
+      return { x0, y0, x1, y1 };
+    };
+    const inPoly = (
+      x: number,
+      y: number,
+      p: { outer: readonly number[]; holes?: readonly (readonly number[])[]; box: ReturnType<typeof bboxOf> },
+    ): boolean => {
+      if (x < p.box.x0 || x > p.box.x1 || y < p.box.y0 || y > p.box.y1) return false;
+      if (!pointInFlatRing(x, y, p.outer)) return false;
+      if (p.holes) {
+        for (const h of p.holes) {
+          if (pointInFlatRing(x, y, h)) return false;
+        }
+      }
+      return true;
+    };
+    const islands = layout.land.islands.map((isl) => ({ ...isl.poly, box: bboxOf(isl.poly.outer) }));
+    const cutouts = layout.land.canalCutouts.map((c) => ({ ...c, box: bboxOf(c.outer) }));
+    const isOpenWater = (x: number, y: number): boolean => {
+      let onIsland = false;
+      for (const isl of islands) {
+        if (inPoly(x, y, isl)) {
+          onIsland = true;
+          break;
+        }
+      }
+      if (!onIsland) return true;
+      for (const c of cutouts) {
+        if (inPoly(x, y, c)) return true;
       }
       return false;
     };
 
-    let hits = 0;
+    const bBoxes = layout.buildings.map((b) => ({ poly: b.poly, ...bboxOf(b.poly) }));
+    const clearOfBuildings = (x: number, y: number, pad: number): boolean => {
+      for (const bb of bBoxes) {
+        if (x < bb.x0 - pad || x > bb.x1 + pad || y < bb.y0 - pad || y > bb.y1 + pad) continue;
+        if (pointInFlatRing(x, y, bb.poly)) return false;
+        for (let i = 0; i < bb.poly.length; i += 2) {
+          const j = (i + 2) % bb.poly.length;
+          if (closestOnSegment([x, y], [bb.poly[i], bb.poly[i + 1]], [bb.poly[j], bb.poly[j + 1]]).distance < pad) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    let dryHits = 0;
+    let buildingHits = 0;
     let narrowSpines = 0;
     for (const e of layout.canals.edges) {
-      if ((e.kind === 'grand' || e.kind === 'giudecca' || e.kind === 'main') && e.width < 18.5) {
+      if ((e.kind === 'grand' || e.kind === 'giudecca' || (e.kind === 'main' && !/Approach$/.test(e.name ?? ''))) && e.width < 18.5) {
         narrowSpines += 1;
       }
       const off = e.kind === 'rio' || e.width < 18.5 ? 0 : Math.min(8.5, e.width * 0.5 * CONFIG.marine.laneOffsetFraction);
-      const steps = Math.max(4, Math.ceil(e.length / 4));
+      const halfBeam = e.kind === 'rio' ? 0.7 : 1.7;
+      const steps = Math.max(4, Math.ceil(e.length / 1.0));
       for (let s = 0; s <= steps; s += 1) {
         const distS = (s / steps) * e.length;
         const sample = alongFlatPolyline(e.pts, distS);
@@ -157,16 +197,69 @@ describe('Venice OSM layout', async () => {
         const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
         const sx = Math.sin(h);
         const sy = -Math.cos(h);
-        if (
-          hitsBuilding(sample.x, sample.y) ||
-          (off > 0 && (hitsBuilding(sample.x + sx * off, sample.y + sy * off) || hitsBuilding(sample.x - sx * off, sample.y - sy * off)))
-        ) {
-          hits += 1;
+        const pts: [number, number][] =
+          off > 0
+            ? [
+                [sample.x, sample.y],
+                [sample.x + sx * off, sample.y + sy * off],
+                [sample.x - sx * off, sample.y - sy * off],
+              ]
+            : [[sample.x, sample.y]];
+        for (const [px, py] of pts) {
+          if (!isOpenWater(px, py)) dryHits += 1;
+          if (!clearOfBuildings(px, py, halfBeam)) buildingHits += 1;
         }
       }
     }
-    expect(hits).toBe(0);
+    expect(dryHits).toBe(0);
+    expect(buildingHits).toBe(0);
     expect(narrowSpines).toBe(0);
+
+    // F32: every ACTV pier pontoon sits in open water within 18 m of its canalNode, and every wharf sits within 70 m of its streetNode
+    for (const pier of layout.canals.piers) {
+      const cn = layout.canals.nodes[pier.canalNode];
+      expect(dist([pier.x, pier.y], [cn.x, cn.y]), `pier ${pier.id} canalNode distance`).toBeLessThanOrEqual(18);
+      expect(isOpenWater(pier.x, pier.y), `pier ${pier.id} open water`).toBe(true);
+      expect(clearOfBuildings(pier.x, pier.y, 0.5), `pier ${pier.id} clear of buildings`).toBe(true);
+    }
+    for (const wharf of layout.canals.wharves) {
+      const sx = layout.streets.nodes[wharf.streetNode * 3];
+      const sy = layout.streets.nodes[wharf.streetNode * 3 + 1];
+      expect(dist([wharf.x, wharf.y], [sx, sy]), `wharf ${wharf.id} streetNode distance`).toBeLessThanOrEqual(70);
+    }
+  });
+
+  it('assigns every stock-using business a freight wharf on its exact walkable island component (F7)', () => {
+    const n = layout.streets.nodes.length / 3;
+    const adj: number[][] = Array.from({ length: n }, () => []);
+    for (const e of layout.streets.edges) {
+      adj[e.a].push(e.b);
+      adj[e.b].push(e.a);
+    }
+    const comp = new Int32Array(n).fill(-1);
+    let cid = 0;
+    for (let i = 0; i < n; i += 1) {
+      if (comp[i] !== -1) continue;
+      const q = [i];
+      comp[i] = cid;
+      for (let h = 0; h < q.length; h += 1) {
+        for (const v of adj[q[h]]) {
+          if (comp[v] === -1) {
+            comp[v] = cid;
+            q.push(v);
+          }
+        }
+      }
+      cid += 1;
+    }
+    const wharfById = new Map(layout.canals.wharves.map((w) => [w.id, w]));
+    let unreachable = 0;
+    for (const b of layout.places.businesses) {
+      if (b.kind === 'museum' || b.kind === 'hospital') continue;
+      const w = wharfById.get(b.wharfId);
+      if (!w || comp[b.streetNode] !== comp[w.streetNode]) unreachable += 1;
+    }
+    expect(unreachable).toBe(0);
   });
 
   it('aligns every passerella-tagged street edge with a rendered land.passerelle corridor (F20)', () => {

@@ -195,6 +195,9 @@ export class EconomySim {
   cratesLoadedOnBarges = 0;
   cratesArrivedAtWharf = 0;
   cratesDeliveredToBusiness = 0;
+  /** Crates claimed by a porter who is still en route to the wharf (physically still at the wharf, F8). */
+  cratesReservedAtWharf = 0;
+  /** Crates physically loaded onto handcarts after the porter arrived at the wharf. */
   cratesOnHandcarts = 0;
 
   // Exact waste conservation counters (bins)
@@ -407,8 +410,9 @@ export class EconomySim {
 
   // ---- Atomic customer checkout, hotel room booking & true COGS on sale -------------------
 
-  /** Book one occupied hotel night for an overnight guest (room payment + Imposta di Soggiorno). */
-  bookHotelNight(hotel: BusinessState, guestBudgetCents: number, marine: MarineSim): SaleResult {
+  /** Book one occupied hotel night for an overnight guest (room payment + Imposta di Soggiorno).
+   *  Set `occupyNewRoom=false` for continuing multi-night billing of an already-occupied room. */
+  bookHotelNight(hotel: BusinessState, guestBudgetCents: number, marine: MarineSim, occupyNewRoom = true): SaleResult {
     if (hotel.site.kind !== 'hotel') return { ok: false, reason: 'closed', paidCents: 0, taxCents: 0, totalChargedCents: 0 };
     const roomCents = toCents(hotel.currentPriceEur);
     const taxCents = toCents(CONFIG.economy.hotelCityTaxEur);
@@ -422,7 +426,7 @@ export class EconomySim {
     hotel.revenueCents += roomCents;
     hotel.revenueEur = hotel.revenueCents / 100;
     hotel.customersServed += 1;
-    hotel.occupiedRooms += 1;
+    if (occupyNewRoom) hotel.occupiedRooms += 1;
     this.totalBusinessRevenueCents += roomCents;
     this.hotelTaxRevenueCents += taxCents;
     this.totalMunicipalRevCents += taxCents;
@@ -439,6 +443,12 @@ export class EconomySim {
     this.accumulateWaste(hotel, 0.18, marine);
     this.syncEur();
     return { ok: true, paidCents: roomCents, taxCents, totalChargedCents: total };
+  }
+
+  /** Release one occupied hotel room when a departing overnight guest checks out (F12). */
+  checkoutHotelGuest(hotel: BusinessState): void {
+    if (hotel.site.kind !== 'hotel') return;
+    hotel.occupiedRooms = Math.max(0, hotel.occupiedRooms - 1);
   }
 
   /** Atomic customer checkout validating opening hours, inventory and buyer funds as one transaction. */
@@ -536,7 +546,8 @@ export class EconomySim {
     }
   }
 
-  /** Claim next reachable wharf task matching an optional predicate (e.g. same walkable island component). */
+  /** Reserve next reachable wharf task for a porter walking to the wharf.
+   *  Crates remain physically at the wharf (`cratesReservedAtWharf`) until `pickupWharfTask` at the wharf door (F8). */
   claimWharfTask(preferredWharfId?: string, filter?: (task: WharfCrateTask) => boolean): WharfCrateTask | null {
     if (this.wharfTasks.length === 0) return null;
     let idx = -1;
@@ -548,13 +559,20 @@ export class EconomySim {
     }
     if (idx === -1) return null;
     const [task] = this.wharfTasks.splice(idx, 1);
-    this.cratesOnHandcarts += task.crates;
+    this.cratesReservedAtWharf += task.crates;
     return task;
   }
 
-  /** Return an uncompleted handcart task back to wharf staging cleanly (never losing crates). */
-  requeueWharfTask(task: WharfCrateTask): void {
-    this.cratesOnHandcarts -= task.crates;
+  /** Transfer physical custody from wharf staging onto the porter's handcart ONLY at the wharf street node (F8). */
+  pickupWharfTask(task: WharfCrateTask): void {
+    this.cratesReservedAtWharf -= task.crates;
+    this.cratesOnHandcarts += task.crates;
+  }
+
+  /** Return an uncompleted wharf or handcart task back to wharf staging cleanly (never losing crates). */
+  requeueWharfTask(task: WharfCrateTask, pickedUp = false): void {
+    if (pickedUp) this.cratesOnHandcarts -= task.crates;
+    else this.cratesReservedAtWharf -= task.crates;
     this.wharfTasks.push(task);
   }
 
@@ -597,7 +615,7 @@ export class EconomySim {
     const pendingHub = marine.pendingCargo.reduce((s, o) => s + o.crates, 0);
     const stagedForOrigin = marine.vessels.reduce((s, v) => s + v.stagedOrders.reduce((m, o) => m + o.crates, 0), 0);
     const onBarges = marine.vessels.reduce((s, v) => s + v.cargoManifest.reduce((m, o) => m + o.crates, 0), 0);
-    const atWharves = this.wharfTasks.reduce((s, t) => s + t.crates, 0);
+    const atWharves = this.wharfTasks.reduce((s, t) => s + t.crates, 0) + this.cratesReservedAtWharf;
     const accounted = pendingHub + stagedForOrigin + onBarges + atWharves + this.cratesOnHandcarts + this.cratesDeliveredToBusiness;
     const wharfChain = atWharves + this.cratesOnHandcarts + this.cratesDeliveredToBusiness;
     return {
@@ -816,13 +834,20 @@ export class EconomySim {
       Math.imul(this.totalBusinessRevenueCents, 19349663) ^
       Math.imul(this.cratesOrdered, 83492791) ^
       Math.imul(this.cratesDeliveredToBusiness, 2654435761) ^
-      Math.imul(Math.round(this.accessFeeEur * 100) + this.wharfTasks.length * 131 + this.totalPostings * 17, 1597334677)
+      Math.imul(
+        Math.round(this.accessFeeEur * 100) +
+          this.wharfTasks.length * 131 +
+          this.cratesReservedAtWharf * 43 +
+          this.cratesOnHandcarts * 61 +
+          this.totalPostings * 17,
+        1597334677,
+      )
     ) >>> 0;
     for (let i = 0; i < this.businesses.length; i += 1) {
       const b = this.businesses[i];
       h = (
         Math.imul(
-          h ^ (b.stockUnits + b.cratesInOrder * 31 + b.revenueCents * 7 + Math.round(b.currentPriceEur * 10) * 19),
+          h ^ (b.stockUnits + b.cratesInOrder * 31 + b.occupiedRooms * 53 + b.revenueCents * 7 + Math.round(b.currentPriceEur * 10) * 19),
           2246822519,
         )
       ) >>> 0;

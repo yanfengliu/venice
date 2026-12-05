@@ -2,6 +2,7 @@
 // Coordinates use map (x east, y north, h up) mapped to Three.js (x, h, -y).
 
 import * as THREE from 'three';
+import { pointInFlatRing } from '../shared/geo.ts';
 
 export type RGB = readonly [number, number, number];
 
@@ -264,7 +265,7 @@ export function fillFlatPolygon(
         heightFn(ax, ay) < 0.92 ||
         heightFn(bx, by) < 0.92 ||
         heightFn(cx, cy) < 0.92;
-      const limit = inLowZone ? Math.min(maxEdgeM, 14) : maxEdgeM;
+      const limit = inLowZone ? Math.min(maxEdgeM, 8) : maxEdgeM;
       if (longest > limit) {
         const mabx = (ax + bx) * 0.5;
         const maby = (ay + by) * 0.5;
@@ -303,6 +304,10 @@ export function fillFlatPolygon(
     const a = all[ia];
     const b = all[ib];
     const c = all[ic];
+    // Reject degenerate/inverted earcut slivers from self-touching OSM building footprints (F21)
+    const cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (cross <= 1e-5) continue;
+    if ((!holes || holes.length === 0) && !pointInFlatRing((a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3, outer)) continue;
     emitTri(a.x, a.y, b.x, b.y, c.x, c.y, 0);
   }
 }

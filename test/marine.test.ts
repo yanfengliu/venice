@@ -1,6 +1,7 @@
 // Marine traffic, hydrodynamics, moto ondoso wake enforcement, bridge clearance, determinism and 24-hour soak tests.
 
 import { describe, expect, it } from 'vitest';
+import { CONFIG } from '../src/sim/config.ts';
 import { hullsOverlap } from '../src/sim/marine/marine.ts';
 import { stepHydrodynamics } from '../src/sim/marine/physics.ts';
 import { Sim } from '../src/sim/sim.ts';
@@ -16,13 +17,19 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(sim.marine.totalCollisions).toBe(0);
     expect(sim.marine.maxWaitSeconds).toBeLessThan(180);
     expect(sim.marine.maxYieldSeconds).toBeLessThan(180);
+    expect(sim.marine.maxStallSeconds).toBeLessThan(180);
     expect(sim.marine.berthCapacityViolations).toBe(0);
+    expect(sim.marine.unberthedCargoLoads).toBe(0);
     expect(sim.marine.closedEdgeViolations).toBe(0);
     expect(sim.marine.clearanceViolations).toBe(0);
     expect(sim.marine.totalStopsCompleted).toBeGreaterThanOrEqual(800);
     expect(sim.marine.actvScheduleCompletionRate()).toBeGreaterThanOrEqual(0.95);
     for (const line of ['1', '2', '4.1', '4.2'] as const) {
       expect(sim.marine.actvScheduleCompletionRate(line)).toBeGreaterThanOrEqual(0.95);
+      // Every ACTV line must still be serving actively in the final hour (04:00..05:00 = 14400..18000 s, F4/F31)
+      const lastSec = sim.marine.lastActvCallSecByLine.get(line) ?? -1;
+      expect(lastSec, `ACTV line ${line} active near end of 24h day`).toBeGreaterThanOrEqual(14_400);
+      expect(lastSec, `ACTV line ${line} active near end of 24h day`).toBeLessThanOrEqual(18_000);
     }
     expect(sim.marine.totalCargoCratesDelivered).toBeGreaterThanOrEqual(250);
     expect(sim.marine.totalWasteBinsHauled).toBeGreaterThanOrEqual(40);
@@ -57,7 +64,65 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     sim.setHeadwayMode('reduced');
     sim.run(2 * 3600);
     expect(sim.marine.berthCapacityViolations).toBe(0);
+    expect(sim.marine.unberthedCargoLoads).toBe(0);
     expect(sim.marine.totalCollisions).toBe(0);
+  });
+
+  it('penalizes blocked ACTV launches honestly in schedule completion and wait counters (F4 negative control)', () => {
+    const sim = new Sim(layout, { seed: 7, startTime: 5 * 3600 });
+    const l41 = sim.marine.vessels.filter((v) => v.kind === 'vaporetto' && v.line === '4.1');
+    expect(l41.length).toBeGreaterThan(0);
+    // Pin idle blocking hulls right on top of Line 4.1's departure lane entries so Line 4.1 cannot launch
+    const origCheck = (sim.marine as unknown as { findLaneEntryBlocker: (v: unknown, de: unknown) => number }).findLaneEntryBlocker.bind(sim.marine);
+    (sim.marine as unknown as { findLaneEntryBlocker: (v: { line?: string }, de: unknown) => number }).findLaneEntryBlocker = (v, de) =>
+      v.line === '4.1' ? 9999 : origCheck(v, de);
+    sim.run(1800);
+    // Blocked launches MUST remain in the denominator (0% completion, NEVER 100%!) and increment maxWaitSeconds
+    expect(sim.marine.actvScheduledByLine.get('4.1') ?? 0).toBeGreaterThan(0);
+    expect(sim.marine.actvCompletedByLine.get('4.1') ?? 0).toBe(0);
+    expect(sim.marine.actvScheduleCompletionRate('4.1')).toBeLessThan(0.1);
+    expect(sim.marine.maxWaitSeconds).toBeGreaterThan(600);
+  });
+
+  it('finishes current edge smoothly when a water-taxi booking is canceled mid-edge so redispatch never jumps (F34)', () => {
+    const sim = new Sim(layout, { seed: 7, startTime: 10 * 3600 });
+    const orig = layout.canals.piers.find((p) => p.id === 'riva-di-biasio')!;
+    const dest = layout.canals.piers.find((p) => p.id === 'rialto')!;
+    const taxi = sim.marine.requestTrackedWaterTaxi(999_001, orig.canalNode, dest.canalNode, 65, sim.tide.lagoonLevelM);
+    expect(taxi).not.toBeNull();
+    // Advance until taxi is genuinely underway mid-edge (> 15 m along its current edge)
+    for (let s = 0; s < 180; s += 1) {
+      sim.step();
+      if (taxi!.state === 'underway' && taxi!.edgeProgressM > 15 && taxi!.taxiPhase === 'to-pickup') break;
+    }
+    expect(taxi!.state).toBe('underway');
+    expect(taxi!.edgeProgressM).toBeGreaterThan(15);
+
+    // Cancel booking mid-edge: taxi MUST finish current edge cleanly without teleporting!
+    let prevX = taxi!.x;
+    let prevY = taxi!.y;
+    let maxStepJump = 0;
+    sim.marine.cancelTaxiBooking(taxi!, 999_001);
+    for (let s = 0; s < 180 && taxi!.state !== 'idle'; s += 1) {
+      sim.step();
+      const d = Math.hypot(taxi!.x - prevX, taxi!.y - prevY);
+      if (d > maxStepJump) maxStepJump = d;
+      prevX = taxi!.x;
+      prevY = taxi!.y;
+    }
+    expect(taxi!.state).toBe('idle');
+    // Redispatch from its actual settled node: must not jump 27 m back to the previous edge's origin!
+    const beforeRedispX = taxi!.x;
+    const beforeRedispY = taxi!.y;
+    const dispatched = sim.marine.requestTrackedWaterTaxi(999_002, dest.canalNode, orig.canalNode, 65, sim.tide.lagoonLevelM);
+    expect(dispatched).not.toBeNull();
+    if (dispatched!.id === taxi!.id) {
+      // Starting on the canal lane from its berth pocket at nodeId stays within local canal width (<= 22 m), never jumping across an entire edge
+      const cn = layout.canals.nodes[taxi!.nodeId];
+      expect(Math.hypot(beforeRedispX - cn.x, beforeRedispY - cn.y)).toBeLessThan(26);
+      expect(Math.hypot(taxi!.x - cn.x, taxi!.y - cn.y)).toBeLessThan(12);
+    }
+    expect(maxStepJump).toBeLessThan(CONFIG.marine.classes.waterTaxi.maxSpeedMs * 3.5);
   });
 
   it('calibrates wave heave and roll response strongly by vessel displacement mass (F25)', () => {
@@ -129,8 +194,9 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     sim.run(900);
     sim.setRegattaClosure(true);
     expect(sim.marine.closedEdges.size).toBeGreaterThan(0);
-    // Vessels already mid-edge when closure drops finish their current edge; verify ZERO new entries onto closed edges afterward
+    // Vessels already mid-edge when closure drops are grandfathered for that single edge; ZERO closedEdgeViolations! (F33)
     sim.run(2 * 3600);
+    expect(sim.marine.closedEdgeViolations).toBe(0);
     expect(sim.marine.totalCollisions).toBe(0);
     expect(sim.marine.totalStopsCompleted).toBeGreaterThan(20);
 

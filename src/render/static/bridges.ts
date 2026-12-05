@@ -2,6 +2,7 @@
 // architectural builds for Ponte di Rialto, Accademia, Scalzi and Costituzione) and Santa Lucia rails.
 
 import * as THREE from 'three';
+import { bridgeArchOffset } from '../../shared/geo.ts';
 import type { BridgeData, Streets } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import { MeshBuilder, ribbonPolyline, rgb, tint, type RGB } from '../builder.ts';
@@ -27,7 +28,7 @@ function addArchedSpan(
   const paraH = br.style === 'rialto' ? 1.25 : 0.92;
   const paraW = 0.24;
 
-  const archAt = (t: number): number => baseZ + 0.25 + 4 * t * (1 - t) * br.arch;
+  const archAt = (t: number): number => baseZ + 0.25 + bridgeArchOffset(t, br.arch);
 
   for (let i = 0; i < segments; i += 1) {
     const t0 = i / segments;

@@ -273,14 +273,14 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
           roofs.tri(ax, ay, topZ, bx, by, topZ, cx, cy, topZ + ridgeLift, roofCol, ax * 0.12, ay * 0.12, bx * 0.12, by * 0.12, cx * 0.12, cy * 0.12);
         }
       } else {
-        fillFlatPolygon(roofs, poly, undefined, () => topZ + 0.5, roofCol, 0.09);
+        fillFlatPolygon(roofs, poly, undefined, () => topZ, roofCol, 0.09);
       }
 
       // Signature Venetian flared funnel chimney on ~25% of palazzi & houses
       if (idx % 4 === 0 && (b.kind === 'palazzo' || b.kind === 'house')) {
         const chx = cx + rx * 0.22;
         const chy = cy - ry * 0.18;
-        const chBase = topZ + ridgeLift * 0.55;
+        const chBase = starShaped ? topZ + ridgeLift * 0.55 : topZ;
         stone.cylinder(chx, chy, chBase, chBase + 1.4, 0.28, 0.28, 5, rgb(0xc46b4d), rgb(0xc46b4d));
         stone.cylinder(chx, chy, chBase + 1.4, chBase + 2.1, 0.28, 0.56, 5, rgb(0xd38866), rgb(0x453b34));
       }

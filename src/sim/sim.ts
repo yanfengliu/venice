@@ -56,8 +56,10 @@ export class Sim {
       onCargoDelivered: (_vessel, destWharfId, orders) => this.economy.onBargeDeliveredToWharf(destWharfId, orders),
       onWasteCollected: (_vessel, _wharfId, bins) => this.economy.recordWasteHauled(bins),
       onTaxiPickup: (vessel, personId) => peopleRef?.onTaxiPickup(vessel, personId),
-      onTaxiDropoff: (vessel, personId, nodeId, fare) => peopleRef?.onTaxiDropoff(vessel, personId, nodeId, fare),
-      onGondolaDropoff: (vessel, personId, nodeId, fare) => peopleRef?.onGondolaDropoff(vessel, personId, nodeId, fare),
+      onTaxiDropoff: (vessel, personId, nodeId, fare, completed) =>
+        peopleRef?.onTaxiDropoff(vessel, personId, nodeId, fare, completed),
+      onGondolaDropoff: (vessel, personId, nodeId, fare, completed) =>
+        peopleRef?.onGondolaDropoff(vessel, personId, nodeId, fare, completed),
       onSpeedFine: (_vessel, fine) => this.economy.recordSpeedFine(fine),
       onWakeErosion: (cost) => this.economy.recordWakeErosion(cost),
       onLog: (text) => this.log(text),

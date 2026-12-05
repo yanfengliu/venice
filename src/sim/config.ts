@@ -179,8 +179,8 @@ export const CONFIG = {
       retail: 74,
       hotel: 36,
     },
-    /** Servings or retail units yielded by one cargo crate. */
-    unitsPerCrate: 18,
+    /** Servings or retail units yielded by one cargo crate (divides every crateCostEur into exact euro-cents). */
+    unitsPerCrate: 20,
     /** Reorder threshold as fraction of business stock capacity. */
     reorderFraction: 0.35,
     /** Average hourly wage per staff member (EUR/h). */

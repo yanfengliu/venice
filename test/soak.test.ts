@@ -2,6 +2,7 @@
 // pedestrians, handcart porters, businesses and municipal ledger running together across a full day.
 
 import { describe, expect, it } from 'vitest';
+import { CONFIG } from '../src/sim/config.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
 
@@ -10,11 +11,17 @@ describe('24-hour integrated Venice city soak', async () => {
 
   it('completes a full 24-hour day with zero collisions, exact conservation, reconciled manifests and healthy urban economy', () => {
     const sim = new Sim(layout, { seed: 7, startTime: 5 * 3600, weather: 'clear', moseMode: 'auto' });
+    const t0HotelRev = sim.economy.businesses
+      .filter((b) => b.site.kind === 'hotel')
+      .reduce((s, b) => s + b.revenueCents, 0);
+    const t0HotelTax = sim.economy.hotelTaxRevenueCents;
 
-    // Verify F5 passenger manifest coherence continuously across 24 simulated hours (sampled hourly)
+    // Verify F5 passenger manifest, F8 physical porter custody, and F35 venue occupancy continuously across 24 simulated hours
     for (let h = 0; h < 24; h += 1) {
       sim.run(3600);
       const ridersByVessel = new Map<number, number>();
+      const occByBiz = new Map<string, number>();
+      let onCartsPhysical = 0;
       for (const p of sim.people.people) {
         if (
           (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') &&
@@ -22,26 +29,45 @@ describe('24-hour integrated Venice city soak', async () => {
         ) {
           ridersByVessel.set(p.ridingVesselId, (ridersByVessel.get(p.ridingVesselId) ?? 0) + 1);
         }
+        if (p.checkedInBizId) occByBiz.set(p.checkedInBizId, (occByBiz.get(p.checkedInBizId) ?? 0) + 1);
+        if (p.state === 'porter-delivering' && p.cartTask) onCartsPhysical += p.cartTask.crates;
+      }
+      expect(sim.economy.cratesOnHandcarts).toBe(onCartsPhysical);
+      for (const b of sim.economy.businesses) {
+        expect(b.currentCustomers).toBe(occByBiz.get(b.site.id) ?? 0);
       }
       for (const v of sim.marine.vessels) {
         const trackedRiders = ridersByVessel.get(v.id) ?? 0;
         expect(v.trackedPassengerIds.size).toBe(trackedRiders);
         expect(v.passengers).toBe(v.trackedPassengerIds.size + v.ambientPassengers);
         expect(v.passengers).toBeGreaterThanOrEqual(trackedRiders);
+        // Docked vessels holding a pier or wharf berth must stay moored beside that actual facility (F32)
+        if (v.state === 'docked' && v.heldBerthKey?.startsWith('pier:')) {
+          const p = sim.marine.net.pierById.get(v.heldBerthKey.slice(5));
+          if (p) expect(Math.hypot(v.x - p.x, v.y - p.y)).toBeLessThan(40);
+        } else if (v.state === 'docked' && v.heldBerthKey?.startsWith('wharf:')) {
+          const w = sim.marine.net.wharfById.get(v.heldBerthKey.slice(6));
+          if (w) expect(Math.hypot(v.x - w.x, v.y - w.y)).toBeLessThan(40);
+        }
       }
     }
 
-    // Marine invariants (F1-F4)
+    // Marine invariants (F1-F4, F31)
     expect(sim.marine.totalCollisions).toBe(0);
     expect(sim.marine.maxWaitSeconds).toBeLessThan(180);
     expect(sim.marine.maxYieldSeconds).toBeLessThan(180);
+    expect(sim.marine.maxStallSeconds).toBeLessThan(180);
     expect(sim.marine.berthCapacityViolations).toBe(0);
+    expect(sim.marine.unberthedCargoLoads).toBe(0);
     expect(sim.marine.closedEdgeViolations).toBe(0);
     expect(sim.marine.clearanceViolations).toBe(0);
     expect(sim.marine.totalStopsCompleted).toBeGreaterThanOrEqual(800);
     expect(sim.marine.actvScheduleCompletionRate()).toBeGreaterThanOrEqual(0.95);
     for (const line of ['1', '2', '4.1', '4.2'] as const) {
       expect(sim.marine.actvScheduleCompletionRate(line)).toBeGreaterThanOrEqual(0.95);
+      const lastSec = sim.marine.lastActvCallSecByLine.get(line) ?? -1;
+      expect(lastSec, `ACTV line ${line} active in final hour`).toBeGreaterThanOrEqual(14_400);
+      expect(lastSec, `ACTV line ${line} active in final hour`).toBeLessThanOrEqual(18_000);
     }
 
     // Exact person conservation & active multimodal ridership (F5, F13)
@@ -69,12 +95,26 @@ describe('24-hour integrated Venice city soak', async () => {
     expect(waste.discrepancy).toBe(0);
     expect(waste.hauled).toBeGreaterThan(200);
 
-    // Exact double-entry general ledger & buyer spend reconciliation (F10-F12)
+    // Exact double-entry general ledger, zero wholesale rounding error & live hotel activity (F10-F12)
     const ledger = sim.economy.ledgerAudit();
     expect(ledger.trialBalanceDiscrepancyCents).toBe(0);
     expect(ledger.treasuryDiscrepancyCents).toBe(0);
     expect(ledger.inventoryDiscrepancyCents).toBe(0);
     expect(sim.people.totalBuyerSpendCents).toBe(ledger.customerReceiptsCents);
+    let expectedWholesaleCents = 0;
+    for (const b of sim.economy.businesses) {
+      if (b.site.kind === 'museum' || b.site.kind === 'hospital') continue;
+      expectedWholesaleCents += Math.round((b.unitsReceived / CONFIG.economy.unitsPerCrate) * CONFIG.economy.crateCostEur[b.commodity] * 100);
+    }
+    expect(sim.economy.accountCreditsCents('wholesale_payable')).toBe(expectedWholesaleCents);
+    const endHotelRev = sim.economy.businesses
+      .filter((b) => b.site.kind === 'hotel')
+      .reduce((s, b) => s + b.revenueCents, 0);
+    expect(sim.people.totalHotelCheckinsLive).toBeGreaterThan(50);
+    expect(sim.people.totalHotelCheckouts).toBeGreaterThan(50);
+    expect(sim.people.totalHotelRollovers).toBeGreaterThan(50);
+    expect(endHotelRev).toBeGreaterThan(t0HotelRev + 200_000);
+    expect(sim.economy.hotelTaxRevenueCents).toBeGreaterThan(t0HotelTax + 10_000);
     expect(sim.economy.hotelTaxRevenueEur).toBeGreaterThan(500);
     expect(sim.economy.totalCityGdpEur()).toBeGreaterThan(80_000);
   });

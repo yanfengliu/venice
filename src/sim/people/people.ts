@@ -56,8 +56,16 @@ export interface Person {
   edgeProgressM: number;
   goal: ActivityGoal;
   targetBizId: string | null;
+  /** Venue ID where this person was actually admitted via `serveCustomer` (1:1 with `currentCustomers`, F35). */
+  checkedInBizId: string | null;
   homeNode: number;
   homeHotelId: string | null;
+  /** Pending Venetian hotel to check into upon arrival (for afternoon overnight arrivals, F12). */
+  pendingCheckinHotelId: string | null;
+  /** Morning checkout hour for departing overnight guests (null if staying multi-night, F12). */
+  checkoutHour: number | null;
+  /** Last simulated day index whose hotel night this guest already paid (F12). */
+  hotelNightPaidDay: number;
   portalNode: number;
   dwellRemainingS: number;
   /** Transit / water-taxi / gondola transfer state */
@@ -68,6 +76,8 @@ export interface Person {
   ridingVesselId: number;
   /** Porter handcart cargo task */
   cartTask: WharfCrateTask | null;
+  /** True ONLY after porter physically reached the wharf and moved crates onto their handcart (F8). */
+  cartPickedUp: boolean;
   assignedWharfId: string | null;
 }
 
@@ -103,6 +113,9 @@ export class PeopleSim {
   totalTaxiRides = 0;
   totalGondolaRides = 0;
   totalHotelBookings = 0;
+  totalHotelCheckinsLive = 0;
+  totalHotelCheckouts = 0;
+  totalHotelRollovers = 0;
   totalPorterDeliveries = 0;
   porterDeliveriesAtDoor = 0;
   porterDeliveriesWrongNode = 0;
@@ -113,6 +126,9 @@ export class PeopleSim {
 
   private nextPersonId = 1;
   private arrivalAccumulator = 0;
+  private hotelArrivalAccumulator = 0;
+  private lastSecondsOfDay = -1;
+  private dayIndex = 0;
   private readonly centroComp: number;
   private readonly mainPiers: readonly Pier[];
   private readonly gondolaStazi: readonly Stazio[];
@@ -132,6 +148,21 @@ export class PeopleSim {
     );
 
     this.seedInitialPopulation(startSecondsOfDay);
+    this.lastSecondsOfDay = startSecondsOfDay;
+  }
+
+  private nearestCentroStreetNode(x: number, y: number): number {
+    let bestNode = this.layout.streets.portals[0].streetNode;
+    let bestD = Infinity;
+    for (let i = 0; i < this.walkNet.nodeCount; i += 1) {
+      if (this.walkNet.component[i] !== this.centroComp) continue;
+      const d = Math.hypot(this.walkNet.x(i) - x, this.walkNet.y(i) - y);
+      if (d < bestD) {
+        bestD = d;
+        bestNode = i;
+      }
+    }
+    return bestNode;
   }
 
   private randomCentroNode(): number {
@@ -159,7 +190,7 @@ export class PeopleSim {
       extra.budgetCents ??
       Math.round(
         (role === 'overnight'
-          ? this.rng.range(380, 740)
+          ? this.rng.range(480, 920)
           : role === 'daytripper'
             ? this.rng.range(65, 240)
             : this.rng.range(35, 120)) * 100,
@@ -187,8 +218,12 @@ export class PeopleSim {
       edgeProgressM: 0,
       goal: 'campo',
       targetBizId: null,
+      checkedInBizId: null,
       homeNode,
       homeHotelId: null,
+      pendingCheckinHotelId: null,
+      checkoutHour: null,
+      hotelNightPaidDay: this.dayIndex,
       portalNode,
       dwellRemainingS: this.rng.range(5, 120),
       pendingMode: 'walk',
@@ -197,6 +232,7 @@ export class PeopleSim {
       waitStazioId: null,
       ridingVesselId: -1,
       cartTask: null,
+      cartPickedUp: false,
       assignedWharfId: null,
       ...extra,
     };
@@ -241,16 +277,22 @@ export class PeopleSim {
     }
 
     // 3. Overnight hotel guests checked into real OSM Venetian hotels (paying room rate + Imposta di Soggiorno!)
+    const centroPortals = this.layout.streets.portals.filter((pt) => this.walkNet.component[pt.streetNode] === this.centroComp);
     for (let i = 0; i < CONFIG.people.overnightGuests; i += 1) {
       const hotel = hotels.length > 0 ? hotels[i % hotels.length] : null;
       const home = hotel && this.walkNet.component[hotel.site.streetNode] === this.centroComp ? hotel.site.streetNode : this.randomCentroNode();
+      const portal = centroPortals.length > 0 ? centroPortals[i % centroPortals.length].streetNode : home;
       const start = hour >= 8.5 && hour <= 21.5 ? this.randomCentroNode() : home;
-      const guest = this.spawnPerson('overnight', start, home, home, {
+      // ~35% of morning overnight guests check out between 08:30 and 11:30; ~65% stay multi-night (F12)
+      const departingToday = i % 3 === 0;
+      const guest = this.spawnPerson('overnight', start, home, portal, {
         homeHotelId: hotel?.site.id ?? null,
+        checkoutHour: departingToday ? this.rng.range(8.5, 11.5) : null,
+        hotelNightPaidDay: 0,
         dwellRemainingS: this.rng.range(5, 110),
       });
       if (hotel) {
-        const booking = this.economy.bookHotelNight(hotel, guest.budgetCents, this.marine);
+        const booking = this.economy.bookHotelNight(hotel, guest.budgetCents, this.marine, true);
         if (booking.ok) {
           this.debitWallet(guest, booking.totalChargedCents);
           this.totalHotelBookings += 1;
@@ -297,6 +339,12 @@ export class PeopleSim {
         const path = this.walkNet.findPath(p.nodeId, targetNode);
         if (path && path.length > 0) {
           p.path = path;
+          p.pathIdx = 0;
+          p.edgeProgressM = 0;
+          p.state = 'walking';
+        } else if (path && path.length === 0) {
+          // Pier shares the destination's streetNode: route through handleWalkArrival on this tick so checkout runs (F35)
+          p.path = [];
           p.pathIdx = 0;
           p.edgeProgressM = 0;
           p.state = 'walking';
@@ -356,25 +404,46 @@ export class PeopleSim {
     p.waitPierId = null;
   }
 
-  /** Called by MarineSim when a water taxi completes dropoff of `personId`. */
-  onTaxiDropoff(_vessel: Vessel, personId: number, _canalNode: number, _fareEur: number): void {
+  /** Called by MarineSim when a water taxi completes or aborts dropoff of `personId`. */
+  onTaxiDropoff(vessel: Vessel, personId: number, canalNode: number, _fareEur: number, completed = true): void {
     const p = this.people.find((item) => item.id === personId);
     if (!p) return;
+    const wasAboard = p.state === 'riding-taxi';
     const destPier = p.destPierId ? this.marine.net.pierById.get(p.destPierId) : null;
     p.ridingVesselId = -1;
     p.pendingMode = 'walk';
     p.waitPierId = null;
     p.destPierId = null;
-    if (destPier && this.walkNet.component[destPier.streetNode] === this.centroComp) {
-      p.nodeId = destPier.streetNode;
+    if (completed) {
+      if (destPier && this.walkNet.component[destPier.streetNode] === this.centroComp) {
+        p.nodeId = destPier.streetNode;
+      } else {
+        const cn = this.marine.net.nodes[canalNode];
+        p.nodeId = this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y);
+      }
+      p.x = this.walkNet.x(p.nodeId);
+      p.y = this.walkNet.y(p.nodeId);
+      p.z = this.walkNet.elev(p.nodeId);
+    } else if (wasAboard) {
+      // Interrupted while aboard: disembark on the bank beside the taxi's ACTUAL canal node, NEVER teleport to destPier (F13)
+      const cn = this.marine.net.nodes[canalNode];
+      p.nodeId = this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y);
       p.x = this.walkNet.x(p.nodeId);
       p.y = this.walkNet.y(p.nodeId);
       p.z = this.walkNet.elev(p.nodeId);
     }
+    // If !completed && !wasAboard (e.g. cancelled while waiting-taxi): leave p.nodeId untouched (0 m jump, F13)!
+
     const targetNode = this.targetNodeFor(p);
     const path = this.walkNet.findPath(p.nodeId, targetNode);
     if (path && path.length > 0) {
       p.path = path;
+      p.pathIdx = 0;
+      p.edgeProgressM = 0;
+      p.state = 'walking';
+    } else if (path && path.length === 0) {
+      // Zero-length walk after disembarking: run handleWalkArrival on this tick so checkout/departure executes (F35)
+      p.path = [];
       p.pathIdx = 0;
       p.edgeProgressM = 0;
       p.state = 'walking';
@@ -384,16 +453,29 @@ export class PeopleSim {
     }
   }
 
-  /** Called by MarineSim when a gondola scenic loop returns to its stazio with `personId`. */
-  onGondolaDropoff(_vessel: Vessel, personId: number, _canalNode: number, _fareEur: number): void {
+  /** Called by MarineSim when a gondola scenic loop returns or aborts with `personId`. */
+  onGondolaDropoff(vessel: Vessel, personId: number, canalNode: number, _fareEur: number, completed = true): void {
     const p = this.people.find((item) => item.id === personId);
     if (!p) return;
+    const wasAboard = p.state === 'riding-gondola';
     const st = p.waitStazioId ? this.marine.net.stazioById.get(p.waitStazioId) : null;
     p.ridingVesselId = -1;
     p.pendingMode = 'walk';
     p.waitStazioId = null;
-    if (st && this.walkNet.component[st.streetNode] === this.centroComp) {
-      p.nodeId = st.streetNode;
+    if (completed) {
+      if (st && this.walkNet.component[st.streetNode] === this.centroComp) {
+        p.nodeId = st.streetNode;
+      } else {
+        const cn = this.marine.net.nodes[canalNode];
+        p.nodeId = this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y);
+      }
+      p.x = this.walkNet.x(p.nodeId);
+      p.y = this.walkNet.y(p.nodeId);
+      p.z = this.walkNet.elev(p.nodeId);
+    } else if (wasAboard) {
+      // Interrupted mid-canal: disembark onto the bank beside the gondola's ACTUAL canal node, NEVER teleport to stazio (F13)
+      const cn = this.marine.net.nodes[canalNode];
+      p.nodeId = this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y);
       p.x = this.walkNet.x(p.nodeId);
       p.y = this.walkNet.y(p.nodeId);
       p.z = this.walkNet.elev(p.nodeId);
@@ -404,6 +486,10 @@ export class PeopleSim {
   }
 
   private targetNodeFor(p: Person): number {
+    if (p.pendingCheckinHotelId) {
+      const h = this.economy.byId.get(p.pendingCheckinHotelId);
+      if (h) return h.site.streetNode;
+    }
     if (p.goal === 'depart') return p.portalNode;
     if (p.goal === 'home') return p.homeNode;
     if (p.targetBizId) {
@@ -502,11 +588,38 @@ export class PeopleSim {
       p.waitStazioId = null;
     }
 
-    // 4. Day-tripper departing Venice via portal (works even for zero-length trip already at portal!)
-    if (p.goal === 'depart' && p.role === 'daytripper' && p.nodeId === p.portalNode) {
+    // 4. Departing visitor (day-tripper OR checked-out overnight guest) leaving Venice via portal
+    if (p.goal === 'depart' && (p.role === 'daytripper' || (p.role === 'overnight' && p.homeHotelId === null)) && p.nodeId === p.portalNode) {
+      if (p.checkedInBizId) {
+        const prev = this.economy.byId.get(p.checkedInBizId);
+        if (prev) prev.currentCustomers = Math.max(0, prev.currentCustomers - 1);
+        p.checkedInBizId = null;
+      }
       this.people.splice(index, 1);
       this.totalDeparted += 1;
       return true;
+    }
+
+    // 4b. Arriving overnight guest checking into their real Venetian hotel (live room revenue + hotel tax, F12)
+    if (p.pendingCheckinHotelId) {
+      const hotel = this.economy.byId.get(p.pendingCheckinHotelId);
+      if (hotel && p.nodeId === hotel.site.streetNode) {
+        const booking = this.economy.bookHotelNight(hotel, p.budgetCents, this.marine, true);
+        p.pendingCheckinHotelId = null;
+        if (booking.ok) {
+          this.debitWallet(p, booking.totalChargedCents);
+          this.totalHotelBookings += 1;
+          this.totalHotelCheckinsLive += 1;
+          p.homeHotelId = hotel.site.id;
+          p.homeNode = hotel.site.streetNode;
+          // Paid for tonight's stay (dayIndex + 1 covers tonight's midnight rollover)
+          p.hotelNightPaidDay = this.dayIndex + 1;
+        }
+        p.stopsDone += 1;
+        p.state = 'visiting';
+        p.dwellRemainingS = this.rng.range(480, 1200);
+        return false;
+      }
     }
 
     // 5. Arrived at a business: execute atomic checkout validating open hours, stock & buyer funds!
@@ -520,9 +633,17 @@ export class PeopleSim {
           if (biz.site.kind === 'restaurant' || biz.site.kind === 'bacaro' || biz.site.kind === 'cafe' || biz.site.kind === 'market') {
             p.hunger = Math.max(0, p.hunger - 0.55);
           }
-          biz.currentCustomers += 1;
+          // Release any stale check-in defensively before admitting to new venue (1:1 occupancy invariant, F35)
+          if (p.checkedInBizId && p.checkedInBizId !== biz.site.id) {
+            const old = this.economy.byId.get(p.checkedInBizId);
+            if (old) old.currentCustomers = Math.max(0, old.currentCustomers - 1);
+            p.checkedInBizId = null;
+          }
+          if (p.checkedInBizId !== biz.site.id) {
+            biz.currentCustomers += 1;
+            p.checkedInBizId = biz.site.id;
+          }
         } else {
-          // Closed, stocked out, or unaffordable: clear targetBizId so occupancy isn't double-released
           p.targetBizId = null;
         }
       }
@@ -541,16 +662,73 @@ export class PeopleSim {
 
   /** Returns true if the person departed Venice immediately (zero-length departure). */
   private planNextGoal(p: Person, index: number, hour: number, tide: TideSim): boolean {
-    // Release occupancy at previous business
-    if (p.targetBizId) {
-      const prev = this.economy.byId.get(p.targetBizId);
+    // Release occupancy ONLY if this person was actually admitted via serveCustomer (F35)
+    if (p.checkedInBizId) {
+      const prev = this.economy.byId.get(p.checkedInBizId);
       if (prev) prev.currentCustomers = Math.max(0, prev.currentCustomers - 1);
-      p.targetBizId = null;
+      p.checkedInBizId = null;
     }
+    p.targetBizId = null;
     p.pendingMode = 'walk';
     p.waitPierId = null;
     p.destPierId = null;
     p.waitStazioId = null;
+
+    // Newly arrived overnight guest heading straight to their hotel for check-in (F12)
+    if (p.pendingCheckinHotelId) {
+      const h = this.economy.byId.get(p.pendingCheckinHotelId);
+      if (h) {
+        p.goal = 'home';
+        const destNode = h.site.streetNode;
+        if (p.nodeId === destNode) return this.handleWalkArrival(p, index, hour, tide);
+        const path = this.walkNet.findPath(p.nodeId, destNode, tide.lagoonLevelM > 0.78, tide.lagoonLevelM, tide.passerelleDeployed);
+        if (path && path.length > 0) {
+          p.path = path;
+          p.pathIdx = 0;
+          p.edgeProgressM = 0;
+          p.state = 'walking';
+          return false;
+        }
+      }
+      p.pendingCheckinHotelId = null;
+    }
+
+    // Morning hotel checkout & departure for departing overnight guests (08:30–11:30, F12)
+    if (p.role === 'overnight' && p.checkoutHour !== null && hour >= p.checkoutHour && p.homeHotelId !== null) {
+      const hotel = this.economy.byId.get(p.homeHotelId);
+      if (hotel) {
+        this.economy.checkoutHotelGuest(hotel);
+        this.totalHotelCheckouts += 1;
+      }
+      p.homeHotelId = null;
+      p.checkoutHour = null;
+      p.goal = 'depart';
+      const destNode = p.portalNode;
+      if (p.nodeId === destNode) return this.handleWalkArrival(p, index, hour, tide);
+      const path = this.walkNet.findPath(p.nodeId, destNode, tide.lagoonLevelM > 0.78, tide.lagoonLevelM, tide.passerelleDeployed);
+      if (path && path.length > 0) {
+        p.path = path;
+        p.pathIdx = 0;
+        p.edgeProgressM = 0;
+        p.state = 'walking';
+        return false;
+      }
+    }
+
+    // Checked-out overnight guest finishing trip to departure portal
+    if (p.role === 'overnight' && p.homeHotelId === null && p.pendingCheckinHotelId === null) {
+      p.goal = 'depart';
+      const destNode = p.portalNode;
+      if (p.nodeId === destNode) return this.handleWalkArrival(p, index, hour, tide);
+      const path = this.walkNet.findPath(p.nodeId, destNode, tide.lagoonLevelM > 0.78, tide.lagoonLevelM, tide.passerelleDeployed);
+      if (path && path.length > 0) {
+        p.path = path;
+        p.pathIdx = 0;
+        p.edgeProgressM = 0;
+        p.state = 'walking';
+        return false;
+      }
+    }
 
     const goal = chooseNextActivity(
       {
@@ -718,25 +896,26 @@ export class PeopleSim {
       }
       const wharf = this.marine.net.wharfById.get(task.wharfId);
       if (!wharf) {
-        this.economy.requeueWharfTask(task);
+        this.economy.requeueWharfTask(task, false);
         p.dwellRemainingS = 12;
         return;
       }
       const path = this.walkNet.findPath(p.nodeId, wharf.streetNode, tide.lagoonLevelM > 0.85, tide.lagoonLevelM, tide.passerelleDeployed);
       if (path === null) {
         // Unreachable route: never pretend arrival — requeue task cleanly!
-        this.economy.requeueWharfTask(task);
+        this.economy.requeueWharfTask(task, false);
         p.dwellRemainingS = 15;
         return;
       }
       p.cartTask = task;
+      p.cartPickedUp = false;
       if (path.length > 0) {
         p.path = path;
         p.pathIdx = 0;
         p.edgeProgressM = 0;
         p.state = 'porter-to-wharf';
       } else {
-        // Confirmed p.nodeId === wharf.streetNode
+        // Confirmed p.nodeId === wharf.streetNode: physically pick up and start delivery
         this.startPorterDeliveryLeg(p, tide);
       }
       return;
@@ -753,13 +932,15 @@ export class PeopleSim {
           this.totalPorterDeliveries += 1;
           this.porterDeliveriesAtDoor += 1;
           p.cartTask = null;
+          p.cartPickedUp = false;
           p.state = 'porter-idle';
           p.dwellRemainingS = 18;
         } else {
           // Never complete away from business door: retain and retry routing!
           this.porterDeliveriesWrongNode += 1;
-          this.economy.requeueWharfTask(p.cartTask);
+          this.economy.requeueWharfTask(p.cartTask, p.cartPickedUp);
           p.cartTask = null;
+          p.cartPickedUp = false;
           p.state = 'porter-idle';
           p.dwellRemainingS = 15;
         }
@@ -772,21 +953,31 @@ export class PeopleSim {
       p.state = 'porter-idle';
       return;
     }
+    const wharf = this.marine.net.wharfById.get(p.cartTask.wharfId);
     const biz = this.economy.byId.get(p.cartTask.businessId);
-    if (!biz) {
-      this.economy.requeueWharfTask(p.cartTask);
+    if (!wharf || !biz || p.nodeId !== wharf.streetNode) {
+      // Never transfer physical custody away from the wharf street node (F8)
+      this.economy.requeueWharfTask(p.cartTask, p.cartPickedUp);
       p.cartTask = null;
+      p.cartPickedUp = false;
       p.state = 'porter-idle';
+      p.dwellRemainingS = 15;
       return;
     }
     const path = this.walkNet.findPath(p.nodeId, biz.site.streetNode, tide.lagoonLevelM > 0.85, tide.lagoonLevelM, tide.passerelleDeployed);
     if (path === null) {
-      // Failed route: NEVER complete remotely — requeue task cleanly!
-      this.economy.requeueWharfTask(p.cartTask);
+      // Failed route: NEVER pick up or complete remotely — requeue task cleanly at wharf!
+      this.economy.requeueWharfTask(p.cartTask, p.cartPickedUp);
       p.cartTask = null;
+      p.cartPickedUp = false;
       p.state = 'porter-idle';
       p.dwellRemainingS = 20;
       return;
+    }
+    // Porter is physically at wharf.streetNode with a valid walking route -> transfer crates onto handcart (F8)!
+    if (!p.cartPickedUp) {
+      this.economy.pickupWharfTask(p.cartTask);
+      p.cartPickedUp = true;
     }
     if (path.length > 0) {
       p.path = path;
@@ -799,11 +990,13 @@ export class PeopleSim {
       this.totalPorterDeliveries += 1;
       this.porterDeliveriesAtDoor += 1;
       p.cartTask = null;
+      p.cartPickedUp = false;
       p.state = 'porter-idle';
       p.dwellRemainingS = 18;
     } else {
-      this.economy.requeueWharfTask(p.cartTask);
+      this.economy.requeueWharfTask(p.cartTask, p.cartPickedUp);
       p.cartTask = null;
+      p.cartPickedUp = false;
       p.state = 'porter-idle';
       p.dwellRemainingS = 15;
     }
@@ -857,12 +1050,57 @@ export class PeopleSim {
   step(secondsOfDay: number, dt: number, tide: TideSim): void {
     const hour = secondsOfDay / 3600;
 
+    // Detect midnight rollover for multi-night hotel billing (F12)
+    if (this.lastSecondsOfDay >= 0 && secondsOfDay < this.lastSecondsOfDay - 3600) {
+      this.dayIndex += 1;
+      // Night audit: bill continuing multi-night guests occupying rooms for the new night (room rate + Imposta di Soggiorno)
+      for (const p of this.people) {
+        if (p.role === 'overnight' && p.homeHotelId && p.checkoutHour === null && p.hotelNightPaidDay < this.dayIndex) {
+          const hotel = this.economy.byId.get(p.homeHotelId);
+          if (hotel) {
+            const rollover = this.economy.bookHotelNight(hotel, p.budgetCents, this.marine, false);
+            if (rollover.ok) {
+              this.debitWallet(p, rollover.totalChargedCents);
+              this.totalHotelBookings += 1;
+              this.totalHotelRollovers += 1;
+              p.hotelNightPaidDay = this.dayIndex;
+            }
+          }
+        }
+      }
+    }
+    this.lastSecondsOfDay = secondsOfDay;
+
     // ---- Pass 1: Build symmetric, array-order-independent crowd occupancy snapshot ----------
     this.walkNet.clearOccupancy();
     for (let i = 0; i < this.people.length; i += 1) {
       const p = this.people[i];
       if ((p.state === 'walking' || p.state === 'porter-to-wharf' || p.state === 'porter-delivering') && p.pathIdx < p.path.length) {
         this.walkNet.addOccupancy(p.path[p.pathIdx]);
+      }
+    }
+
+    // ---- Afternoon/evening overnight hotel guest arrivals (13:30–20:30, live check-ins, F12) -
+    if (hour >= 13.5 && hour <= 20.5 && this.people.length < CONFIG.people.maxAgents) {
+      const centroHotels = (this.economy.byKind.get('hotel') ?? []).filter(
+        (h) => this.walkNet.component[h.site.streetNode] === this.centroComp && h.occupiedRooms < h.site.capacity,
+      );
+      const portals = this.layout.streets.portals.filter((pt) => this.walkNet.component[pt.streetNode] === this.centroComp);
+      if (centroHotels.length > 0 && portals.length > 0) {
+        // ~150 new overnight arrivals across the 7-hour check-in window (balancing morning checkouts)
+        this.hotelArrivalAccumulator += (150 / (7 * 3600)) * dt;
+        while (this.hotelArrivalAccumulator >= 1 && this.people.length < CONFIG.people.maxAgents) {
+          this.hotelArrivalAccumulator -= 1;
+          const portal = this.rng.next() < 0.65 ? portals.find((pt) => pt.id === 'santa-lucia') ?? portals[0] : this.rng.pick(portals);
+          const hotel = this.rng.pick(centroHotels);
+          this.spawnPerson('overnight', portal.streetNode, hotel.site.streetNode, portal.streetNode, {
+            homeHotelId: null,
+            pendingCheckinHotelId: hotel.site.id,
+            checkoutHour: null,
+            hotelNightPaidDay: this.dayIndex,
+            dwellRemainingS: 3,
+          });
+        }
       }
     }
 
@@ -953,6 +1191,11 @@ export class PeopleSim {
             p.pathIdx = 0;
             p.edgeProgressM = 0;
             p.state = 'walking';
+          } else if (path && path.length === 0) {
+            p.path = [];
+            p.pathIdx = 0;
+            p.edgeProgressM = 0;
+            p.state = 'walking';
           } else {
             p.state = 'visiting';
             p.dwellRemainingS = 20;
@@ -988,12 +1231,17 @@ export class PeopleSim {
     ) >>> 0;
     for (let i = 0; i < this.people.length; i += 1) {
       const p = this.people[i];
+      let ph = Math.imul(p.path.length, 2654435761);
+      for (let k = 0; k < p.path.length; k += 1) {
+        ph = Math.imul(ph ^ (p.path[k] + k * 7), 16777619);
+      }
       h = (
         Math.imul(
           h ^
+            ph ^
             Math.imul(Math.round(p.x * 10), 19349663) ^
             Math.imul(Math.round(p.y * 10), 83492791) ^
-            (p.budgetCents + p.nodeId * 31 + p.pathIdx * 13 + STATE_CODES[p.state] * 97),
+            (p.budgetCents + p.nodeId * 31 + p.pathIdx * 13 + STATE_CODES[p.state] * 97 + (p.checkedInBizId ? 5 : 0)),
           2654435761,
         )
       ) >>> 0;

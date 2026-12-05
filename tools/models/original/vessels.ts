@@ -141,15 +141,15 @@ function makeVaporetto(): AuthoredModel {
   b.box(0, 1.85, -3.4, 3.65, 1.7, 13.0, cabinWhite);
   // Panoramic passenger windows (glows warm amber at dusk/night)
   b.box(0, 1.98, -3.4, 3.74, 0.85, 11.4, windowGlow);
-  // Cabin roof & raised forward wheelhouse
-  b.box(0, 2.75, -3.4, 3.8, 0.16, 13.4, roofDark);
-  b.box(0, 2.25, 4.6, 2.7, 1.75, 3.2, cabinWhite);
-  b.box(0, 2.48, 4.9, 2.78, 0.75, 2.2, windowGlow);
-  // Open bow boarding rail + navigation mast
+  // Cabin roof & raised forward wheelhouse (max vertex Y = 3.05 m <= 3.10 m airDraftM, F2)
+  b.box(0, 2.55, -3.4, 3.8, 0.16, 13.4, roofDark);
+  b.box(0, 2.08, 4.6, 2.7, 1.5, 3.2, cabinWhite);
+  b.box(0, 2.28, 4.9, 2.78, 0.68, 2.2, windowGlow);
+  // Open bow boarding rail + compact navigation mast & beacon
   b.box(-1.8, 1.35, 8.2, 0.14, 0.75, 4.6, cabinWhite);
   b.box(1.8, 1.35, 8.2, 0.14, 0.75, 4.6, cabinWhite);
-  b.box(0, 3.45, 4.4, 0.18, 0.9, 0.18, roofDark);
-  b.box(0, 3.9, 4.4, 0.36, 0.24, 0.36, redLight);
+  b.box(0, 2.86, 4.4, 0.16, 0.24, 0.16, roofDark);
+  b.box(0, 2.98, 4.4, 0.3, 0.14, 0.3, redLight);
 
   return b.finish('venice-vaporetto', 'ACTV Vaporetto', 'vessel', [windowGlow, redLight]);
 }
@@ -177,20 +177,20 @@ function makeGondola(): AuthoredModel {
     black,
     black,
   );
-  // Iconic silver ferro prow comb at +z bow
-  b.box(0, 1.28, 5.25, 0.1, 0.72, 0.42, silver);
-  b.box(0, 1.48, 5.45, 0.08, 0.22, 0.55, silver);
+  // Iconic silver ferro prow comb at +z bow (max Y <= 1.50 m <= 1.55 m airDraftM, F2)
+  b.box(0, 1.18, 5.25, 0.1, 0.54, 0.42, silver);
+  b.box(0, 1.34, 5.45, 0.08, 0.18, 0.55, silver);
   // Velvet crimson passenger bench & brass armrests
   b.box(0, 0.52, -0.3, 1.1, 0.38, 2.2, crimson);
   b.box(0, 0.85, -1.25, 1.12, 0.45, 0.3, crimson);
   b.box(-0.58, 0.68, -0.3, 0.08, 0.24, 1.8, gold);
   b.box(0.58, 0.68, -0.3, 0.08, 0.24, 1.8, gold);
-  // Standing gondolier at stern with striped shirt, boater hat & wooden oar
-  b.box(0.12, 0.88, -3.4, 0.36, 0.72, 0.26, black);
-  b.box(0.12, 1.48, -3.4, 0.44, 0.56, 0.28, shirt);
-  b.box(0.12, 1.92, -3.4, 0.26, 0.28, 0.26, skin);
-  b.box(0.12, 2.1, -3.4, 0.44, 0.1, 0.44, hat);
-  b.box(0.65, 0.9, -2.5, 0.08, 0.08, 3.6, wood);
+  // Rowing gondolier at stern (leaning forward under bridges, max Y = 1.50 m)
+  b.box(0.12, 0.62, -3.4, 0.34, 0.48, 0.26, black);
+  b.box(0.12, 1.04, -3.4, 0.42, 0.42, 0.28, shirt);
+  b.box(0.12, 1.34, -3.4, 0.24, 0.22, 0.24, skin);
+  b.box(0.12, 1.46, -3.4, 0.42, 0.08, 0.42, hat);
+  b.box(0.65, 0.82, -2.5, 0.08, 0.08, 3.6, wood);
 
   return b.finish('venice-gondola', 'Venetian Gondola', 'vessel');
 }
@@ -218,8 +218,8 @@ function makeTraghetto(): AuthoredModel {
   b.box(-0.58, 0.62, 0, 0.28, 0.26, 4.4, wood);
   b.box(0.58, 0.62, 0, 0.28, 0.26, 4.4, wood);
   for (const z of [-3.9, 3.7]) {
-    b.box(0, 1.15, z, 0.42, 0.95, 0.3, shirt);
-    b.box(0, 1.78, z, 0.26, 0.28, 0.26, skin);
+    b.box(0, 0.96, z, 0.42, 0.72, 0.3, shirt);
+    b.box(0, 1.46, z, 0.24, 0.24, 0.24, skin);
   }
 
   return b.finish('venice-traghetto', 'Grand Canal Traghetto', 'vessel');
@@ -244,11 +244,11 @@ function makeWaterTaxi(): AuthoredModel {
     hullWhite,
     mahogany,
   );
-  // Glossy varnished mahogany foredeck + cream passenger limousine cabin
+  // Glossy varnished mahogany foredeck + cream passenger limousine cabin (max Y = 1.80 m <= 1.85 m airDraftM)
   b.box(0, 0.85, 2.2, 1.85, 0.18, 3.2, mahogany);
-  b.box(0, 1.38, -0.8, 1.92, 0.98, 4.4, creamCabin);
-  b.box(0, 1.48, -0.6, 1.98, 0.52, 3.6, glass);
-  b.box(0, 1.88, -0.8, 1.85, 0.12, 4.2, chrome);
+  b.box(0, 1.32, -0.8, 1.92, 0.86, 4.4, creamCabin);
+  b.box(0, 1.42, -0.6, 1.98, 0.46, 3.6, glass);
+  b.box(0, 1.75, -0.8, 1.85, 0.1, 4.2, chrome);
 
   return b.finish('venice-water-taxi', 'Venetian Water Taxi', 'vessel', [glass]);
 }
@@ -274,12 +274,12 @@ function makeCargoBarge(): AuthoredModel {
     hullBlue,
     deckRust,
   );
-  // Stern wheelhouse
-  b.box(0, 1.82, -5.2, 2.45, 1.85, 2.8, cabWhite);
-  b.box(0, 2.08, -4.7, 2.52, 0.68, 1.9, glass);
-  // Yellow hydraulic bow crane
-  b.box(0.85, 1.95, 4.4, 0.38, 2.1, 0.38, craneYellow);
-  b.box(0.85, 2.85, 3.0, 0.3, 0.3, 3.2, craneYellow);
+  // Stern wheelhouse & stowed bow crane (max Y = 2.30 m <= 2.35 m airDraftM, F2)
+  b.box(0, 1.56, -5.2, 2.45, 1.46, 2.8, cabWhite);
+  b.box(0, 1.78, -4.7, 2.52, 0.58, 1.9, glass);
+  // Yellow hydraulic bow crane (stowed low for Venetian bridge clearance)
+  b.box(0.85, 1.54, 4.4, 0.38, 1.28, 0.38, craneYellow);
+  b.box(0.85, 2.15, 3.0, 0.3, 0.28, 3.2, craneYellow);
   // Stacked cargo pallets (fresh produce, wine & retail crates)
   b.box(-0.7, 1.48, 1.8, 1.2, 1.1, 2.0, crateWood);
   b.box(0.65, 1.45, 0.6, 1.15, 1.05, 1.8, crateGreen);
@@ -307,11 +307,11 @@ function makeWasteBarge(): AuthoredModel {
     teal,
     binGrey,
   );
-  b.box(0, 1.78, -4.8, 2.35, 1.75, 2.6, white);
-  b.box(0, 2.0, -4.3, 2.42, 0.64, 1.8, glass);
+  b.box(0, 1.54, -4.8, 2.35, 1.38, 2.6, white);
+  b.box(0, 1.74, -4.3, 2.42, 0.56, 1.8, glass);
   // Compactor refuse containers
-  b.box(0, 1.62, 0.6, 2.5, 1.45, 5.2, binGreen);
-  b.box(0, 1.48, 4.2, 2.2, 1.15, 1.6, binGrey);
+  b.box(0, 1.52, 0.6, 2.5, 1.28, 5.2, binGreen);
+  b.box(0, 1.42, 4.2, 2.2, 1.04, 1.6, binGrey);
 
   return b.finish('venice-waste-barge', 'Veritas Waste Collection Barge', 'vessel', [glass]);
 }
@@ -335,9 +335,9 @@ function makeEmergencyLaunch(): AuthoredModel {
     white,
   );
   b.box(0, 0.74, 0.2, 2.46, 0.24, 7.6, orange);
-  b.box(0, 1.55, -0.7, 2.0, 1.25, 4.4, white);
-  b.box(0, 1.68, -0.4, 2.08, 0.56, 3.4, glass);
-  b.box(0, 2.32, -0.2, 0.52, 0.28, 0.35, beacon);
+  b.box(0, 1.34, -0.7, 2.0, 1.0, 4.4, white);
+  b.box(0, 1.46, -0.4, 2.08, 0.48, 3.4, glass);
+  b.box(0, 1.94, -0.2, 0.52, 0.22, 0.35, beacon);
 
   return b.finish('venice-emergency', 'Polizia & 118 Emergency Launch', 'vessel', [beacon, glass]);
 }

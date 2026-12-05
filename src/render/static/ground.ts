@@ -98,8 +98,8 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
       vertexColors: true,
       map: pavingMap,
       polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -2,
+      polygonOffsetFactor: -0.25,
+      polygonOffsetUnits: -0.5,
     }),
   );
   const coverMesh = new THREE.Mesh(coverBuilder.build(), coverMat);

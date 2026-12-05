@@ -7,12 +7,17 @@ import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pickEntity, screenOf } from '../src/app/inspect.ts';
-import { decodeModel, type ModelInfo } from '../src/render/models/library.ts';
+import { presetById } from '../src/app/presets.ts';
+import { VesselLayer } from '../src/render/dynamic/vessel-layer.ts';
+import { assertRequiredModels, decodeModel, type Model, type ModelInfo } from '../src/render/models/library.ts';
 import { buildBridgesAndRails } from '../src/render/static/bridges.ts';
 import { buildBuildings } from '../src/render/static/buildings.ts';
 import { buildGround } from '../src/render/static/ground.ts';
 import { createWaterLayer } from '../src/render/static/water.ts';
 import { pointInFlatRing, project } from '../src/shared/geo.ts';
+import { elevationAt } from '../src/shared/sestieri.ts';
+import { WalkNet } from '../src/sim/city/walk-net.ts';
+import { CONFIG } from '../src/sim/config.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
 
@@ -122,14 +127,76 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     }
     mat.dispose();
 
-    // F23: corrupt/truncated binary buffers must throw explicitly instead of producing silent broken geometry
+    // F23: corrupt, truncated, zero-filled degenerate buffers and partial manifests must throw explicitly
     const sampleInfo = vessels[0];
     expect(() => decodeModel(sampleInfo, new ArrayBuffer(12))).toThrow(/Truncated model binary/);
     expect(() => decodeModel({ ...sampleInfo, vertices: 0 }, new ArrayBuffer(1024))).toThrow(/Invalid model header/);
     const offset = Math.ceil((sampleInfo.vertices * 6 + sampleInfo.vertices) / 4) * 4;
+    const zeroBuf = new ArrayBuffer(offset + sampleInfo.triangles * 6);
+    expect(() => decodeModel(sampleInfo, zeroBuf)).toThrow(/Degenerate model geometry/);
     const corrupt = new ArrayBuffer(offset + sampleInfo.triangles * 6);
     new Uint16Array(corrupt, offset, 3).set([0, 1, sampleInfo.vertices + 5]);
     expect(() => decodeModel(sampleInfo, corrupt)).toThrow(/Corrupt index/);
+
+    const handcartInfo = index.models.find((m) => m.id === 'venice-handcart')!;
+    const hcBuf = readFileSync(join(repoRoot, 'public/models', handcartInfo.file));
+    const hcModel = decodeModel(handcartInfo, hcBuf.buffer.slice(hcBuf.byteOffset, hcBuf.byteOffset + hcBuf.byteLength));
+    expect(() => assertRequiredModels(new Map<string, Model>([[handcartInfo.id, hcModel]]))).toThrow(/Missing required 3D models/);
+    hcModel.geometry.dispose();
+
+    // F2: every shipped vessel 3D model fits within its configured airDraftM so no rendered mast clips a permitted bridge
+    const idToClass = {
+      'venice-vaporetto': 'vaporetto',
+      'venice-gondola': 'gondola',
+      'venice-traghetto': 'traghetto',
+      'venice-water-taxi': 'waterTaxi',
+      'venice-cargo-barge': 'cargoBarge',
+      'venice-waste-barge': 'wasteBarge',
+      'venice-emergency': 'emergency',
+    } as const;
+    for (const info of vessels) {
+      const cls = idToClass[info.id as keyof typeof idToClass];
+      const maxY = info.box[1] + info.box[4];
+      expect(maxY, `${info.id} rendered topY <= airDraftM`).toBeLessThanOrEqual(CONFIG.marine.classes[cls].airDraftM + 1e-3);
+    }
+  });
+
+  it('aligns 100% of passerella street edges with rendered timber planks and matches Rialto bridge subedge heights (F20)', () => {
+    const ground = buildGround(layout.land, layout.canals);
+    const bridges = buildBridgesAndRails(layout.streets);
+    ground.group.updateMatrixWorld(true);
+    bridges.updateMatrixWorld(true);
+    const walk = new WalkNet(layout.streets);
+
+    // Every single passerella-tagged street edge midpoint must hit the rendered wooden passerelle plank at ~1.48 m
+    const passEdges = layout.streets.edges.filter((e) => e.passerella);
+    expect(passEdges.length).toBeGreaterThanOrEqual(12);
+    for (const e of passEdges) {
+      const mx = (walk.x(e.a) + walk.x(e.b)) * 0.5;
+      const my = (walk.y(e.a) + walk.y(e.b)) * 0.5;
+      const rc = new THREE.Raycaster(new THREE.Vector3(mx, 10, -my), new THREE.Vector3(0, -1, 0));
+      const h = rc.intersectObject(ground.passerelleMesh, true);
+      expect(h.length, `passerella edge ${e.a}-${e.b} hits rendered plank`).toBeGreaterThan(0);
+      expect(Math.abs(h[0].point.y - 1.48)).toBeLessThan(0.05);
+    }
+
+    // Every bridge subedge near Ponte di Rialto must match a rendered deck/ground hit within 1.1 m (no 7 m floating approaches!)
+    const rialtoBr = layout.streets.bridges.find((b) => b.style === 'rialto')!;
+    const rmx = (rialtoBr.x0 + rialtoBr.x1) * 0.5;
+    const rmy = (rialtoBr.y0 + rialtoBr.y1) * 0.5;
+    for (let i = 0; i < layout.streets.edges.length; i += 1) {
+      const e = layout.streets.edges[i];
+      if (e.kind !== 'bridge') continue;
+      const mx = (walk.x(e.a) + walk.x(e.b)) * 0.5;
+      const my = (walk.y(e.a) + walk.y(e.b)) * 0.5;
+      if (Math.hypot(mx - rmx, my - rmy) > 35) continue;
+      const simZ = walk.elevationOnEdge(i, 0.5, false);
+      const rc = new THREE.Raycaster(new THREE.Vector3(mx, 30, -my), new THREE.Vector3(0, -1, 0));
+      const hits = rc.intersectObjects([bridges, ground.group], true);
+      expect(hits.length).toBeGreaterThan(0);
+      const minErr = Math.min(...hits.map((hit) => Math.abs(hit.point.y - simZ)));
+      expect(minErr, `Rialto bridge edge ${i} simZ=${simZ.toFixed(2)}`).toBeLessThan(1.1);
+    }
   });
 
   it('triangulates concave L/U-shaped building roofs strictly inside footprints with upward normals (F21)', () => {
@@ -182,6 +249,73 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const inside = pointInFlatRing(cx, cy, concaveBuildings[0].poly) || pointInFlatRing(cx, cy, concaveBuildings[1].poly);
       expect(inside).toBe(true);
     }
+
+    // F21 & F36: audit ALL 6,224 real Venetian buildings — 0 downward roof triangles, 0 outside footprints, and 0 gap above walls!
+    const allWorld = buildBuildings(layout.buildings);
+    const allRoofs = allWorld.group.children.find((c) => c.name === 'venice-roofs') as THREE.Mesh;
+    const allPos = allRoofs.geometry.getAttribute('position');
+    const allIdx = allRoofs.geometry.getIndex();
+    const allTriCount = allIdx ? allIdx.count / 3 : allPos.count / 3;
+    const bboxes = layout.buildings.map((bl) => {
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      for (let i = 0; i < bl.poly.length; i += 2) {
+        const x = bl.poly[i];
+        const y = bl.poly[i + 1];
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+      return { poly: bl.poly, x0, y0, x1, y1 };
+    });
+    let down = 0;
+    let outside = 0;
+    for (let t = 0; t < allTriCount; t += 1) {
+      const i0 = allIdx ? allIdx.getX(t * 3) : t * 3;
+      const i1 = allIdx ? allIdx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = allIdx ? allIdx.getX(t * 3 + 2) : t * 3 + 2;
+      a.fromBufferAttribute(allPos, i0);
+      b.fromBufferAttribute(allPos, i1);
+      c.fromBufferAttribute(allPos, i2);
+      e1.subVectors(b, a);
+      e2.subVectors(c, a);
+      n.crossVectors(e1, e2);
+      if (n.y < -1e-6) down += 1;
+      const cx = (a.x + b.x + c.x) / 3;
+      const cy = -(a.z + b.z + c.z) / 3;
+      let hit = false;
+      for (const bb of bboxes) {
+        if (cx < bb.x0 - 0.01 || cx > bb.x1 + 0.01 || cy < bb.y0 - 0.01 || cy > bb.y1 + 0.01) continue;
+        if (pointInFlatRing(cx, cy, bb.poly)) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) outside += 1;
+    }
+    expect(down).toBe(0);
+    expect(outside).toBe(0);
+
+    // Concave fallback roof on Palazzo Zane sits flush at topZ (0.000 m gap above walls, F36)
+    const zane = layout.buildings.find((bl) => bl.name && /Zane/i.test(bl.name))!;
+    expect(zane).toBeDefined();
+    let zsx = 0;
+    let zsy = 0;
+    for (let i = 0; i < zane.poly.length; i += 2) {
+      zsx += zane.poly[i];
+      zsy += zane.poly[i + 1];
+    }
+    const zcx = zsx / (zane.poly.length / 2);
+    const zcy = zsy / (zane.poly.length / 2);
+    const zTop = elevationAt(zcx, zcy) + zane.h;
+    allWorld.group.updateMatrixWorld(true);
+    const zRay = new THREE.Raycaster(new THREE.Vector3(zcx, zTop + 10, -zcy), new THREE.Vector3(0, -1, 0));
+    const zHits = zRay.intersectObject(allRoofs, true);
+    expect(zHits.length).toBeGreaterThan(0);
+    expect(Math.abs(zHits[0].point.y - zTop)).toBeLessThan(0.02);
   });
 
   it('rejects vessels occluded behind buildings during screen-space picking (F22)', () => {
@@ -211,9 +345,46 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(occluded?.kind === 'vessel' && occluded.id === target.id).toBe(false);
     wall.geometry.dispose();
     (wall.material as THREE.Material).dispose();
+
+    // F22: vessel occluded just ~2 m behind a REAL rendered Venetian bridge MUST be rejected (tests tight 0.35 m occlusion tolerance)!
+    const bWorld = buildBuildings(layout.buildings);
+    const brGroup = buildBridgesAndRails(layout.streets);
+    bWorld.group.updateMatrixWorld(true);
+    brGroup.updateMatrixWorld(true);
+    const rialto = layout.streets.bridges.find((b) => b.style === 'rialto')!;
+    const brMx = (rialto.x0 + rialto.x1) * 0.5;
+    const brMy = (rialto.y0 + rialto.y1) * 0.5;
+    // Direction perpendicular to Rialto's span (along the Grand Canal)
+    const spanLen = Math.hypot(rialto.x1 - rialto.x0, rialto.y1 - rialto.y0);
+    const perpX = -(rialto.y1 - rialto.y0) / spanLen;
+    const perpY = (rialto.x1 - rialto.x0) / spanLen;
+    // Find a vessel and place camera on the opposite side of Rialto looking straight through the bridge deck at the vessel ~2 m past the bridge
+    const testVessel = sim.marine.vessels.find((v) => v.kind === 'gondola')!;
+    const origX = testVessel.x;
+    const origY = testVessel.y;
+    const halfDeck = rialto.width * 0.5;
+    testVessel.x = brMx + perpX * (halfDeck + 2.0);
+    testVessel.y = brMy + perpY * (halfDeck + 2.0);
+    const brCam = new THREE.PerspectiveCamera(45, 1920 / 1080, 1, 20_000);
+    const gh = sim.tide.lagoonLevelM + 1.0;
+    // Look down through Rialto's solid bridge deck/arcade at the vessel ~2 m behind the deck
+    brCam.position.set(brMx - perpX * 14, gh + 16, -(brMy - perpY * 14));
+    brCam.lookAt(testVessel.x, gh, -testVessel.y);
+    brCam.updateMatrixWorld(true);
+    // Confirm the real bridge geometry actually intersects the center ray ahead of the vessel
+    const rc = new THREE.Raycaster();
+    rc.setFromCamera(new THREE.Vector2(0, 0), brCam);
+    const brHits = rc.intersectObjects([brGroup], true);
+    const vDist = brCam.position.distanceTo(new THREE.Vector3(testVessel.x, gh, -testVessel.y));
+    expect(brHits.length).toBeGreaterThan(0);
+    expect(brHits[0].distance).toBeLessThan(vDist - 1.0);
+    const brPick = pickEntity(sim, brCam, 960, 540, 1920, 1080, [bWorld.group, brGroup]);
+    expect(brPick?.kind === 'vessel' && brPick.id === testVessel.id).toBe(false);
+    testVessel.x = origX;
+    testVessel.y = origY;
   });
 
-  it('configures directional Kelvin V-wake uniforms on the lagoon water shader (F24)', () => {
+  it('configures directional Kelvin V-wake uniforms and prioritizes 100% of in-frustum craft (F24)', () => {
     const water = createWaterLayer();
     const mat = water.mesh.material as THREE.ShaderMaterial;
     expect(mat.uniforms.uWakes).toBeDefined();
@@ -221,5 +392,50 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(mat.fragmentShader).toContain('uWakeDirs');
     water.mesh.geometry.dispose();
     mat.dispose();
+
+    // Verify frustum-first wake allocation at default San Marco view omits ZERO visible moving craft
+    const indexPath = join(repoRoot, 'public/models/index.json');
+    const index = JSON.parse(readFileSync(indexPath, 'utf8')) as { models: ModelInfo[] };
+    const models = new Map<string, Model>();
+    for (const info of index.models) {
+      const buf = readFileSync(join(repoRoot, 'public/models', info.file));
+      models.set(info.id, decodeModel(info, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)));
+    }
+    expect(() => assertRequiredModels(models)).not.toThrow();
+    const sim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - 720 });
+    sim.warmUp(720);
+    const smView = presetById('rialto').view;
+    const smCam = new THREE.PerspectiveCamera(45, 1920 / 1080, 1, 20_000);
+    const st = (smView.tilt * Math.PI) / 180;
+    const sb = (smView.bearing * Math.PI) / 180;
+    const smH = smView.h ?? 0;
+    smCam.position.set(
+      smView.x - Math.sin(sb) * smView.distance * Math.sin(st),
+      smH + smView.distance * Math.cos(st),
+      -smView.y + Math.cos(sb) * smView.distance * Math.sin(st),
+    );
+    smCam.lookAt(smView.x, smH, -smView.y);
+    smCam.updateMatrixWorld(true);
+    const vLayer = new VesselLayer(models);
+    const wakes = vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 10, smView.x, smView.y, smCam);
+    const frustum = new THREE.Frustum().setFromProjectionMatrix(
+      new THREE.Matrix4().multiplyMatrices(smCam.projectionMatrix, smCam.matrixWorldInverse),
+    );
+    const inFrustumMoving = sim.marine.vessels.filter((v) => {
+      if (v.groundSpeedMs <= 0.8) return false;
+      const dx = Math.cos(v.heading);
+      const dy = Math.sin(v.heading);
+      const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
+      const r = v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9;
+      const wx = v.x - dx * back;
+      const wy = v.y - dy * back;
+      return frustum.intersectsSphere(new THREE.Sphere(new THREE.Vector3(wx - dx * r, sim.tide.lagoonLevelM, -(wy - dy * r)), r * 2.6));
+    });
+    const inFrustumWakes = wakes.filter((w) =>
+      frustum.intersectsSphere(new THREE.Sphere(new THREE.Vector3(w.x - w.dx * w.radius, sim.tide.lagoonLevelM, -(w.y - w.dy * w.radius)), w.radius * 2.6)),
+    );
+    expect(inFrustumMoving.length).toBeGreaterThan(0);
+    expect(inFrustumWakes.length).toBe(Math.min(48, inFrustumMoving.length));
+    for (const m of models.values()) m.geometry.dispose();
   });
 });

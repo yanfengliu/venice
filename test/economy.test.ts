@@ -4,15 +4,32 @@
 import { describe, expect, it } from 'vitest';
 import { project } from '../src/shared/geo.ts';
 import { WalkNet } from '../src/sim/city/walk-net.ts';
+import { CONFIG } from '../src/sim/config.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
 
 describe('Venice economy, logistics and human behavior', async () => {
   const layout = await loadDiskLayout();
 
-  it('conserves every cargo crate, inventory unit and waste bin end-to-end with verified origin/destination handoffs (F6-F9)', () => {
+  it('conserves every cargo crate, inventory unit and waste bin end-to-end with verified origin/destination handoffs and physical porter custody (F6-F9, F11)', () => {
     const sim = new Sim(layout, { seed: 7, startTime: 7 * 3600 });
-    sim.run(12 * 3600);
+    let maxCustodyDiff = 0;
+    let sawPorterWalkingToWharf = false;
+    for (let s = 0; s < 12 * 3600; s += 1) {
+      sim.step();
+      if (s % 120 === 0) {
+        // F8: cratesOnHandcarts MUST equal ONLY crates on porters who physically picked up at the wharf (porter-delivering)
+        const onCartsPhysical = sim.people.people
+          .filter((p) => p.state === 'porter-delivering' && p.cartTask)
+          .reduce((acc, p) => acc + p.cartTask!.crates, 0);
+        if (sim.people.people.some((p) => p.state === 'porter-to-wharf' && p.cartTask)) {
+          sawPorterWalkingToWharf = true;
+        }
+        maxCustodyDiff = Math.max(maxCustodyDiff, Math.abs(onCartsPhysical - sim.economy.cratesOnHandcarts));
+      }
+    }
+    expect(maxCustodyDiff).toBe(0);
+    expect(sawPorterWalkingToWharf).toBe(true);
 
     const crates = sim.economy.crateConservationAudit(sim.marine);
     expect(crates.ordered).toBeGreaterThan(20);
@@ -21,11 +38,21 @@ describe('Venice economy, logistics and human behavior', async () => {
     expect(crates.marineDiscrepancy).toBe(0);
     expect(sim.marine.cargoLoadsAtOrigin).toBeGreaterThan(0);
     expect(sim.marine.cargoLoadsAwayFromOrigin).toBe(0);
+    expect(sim.marine.unberthedCargoLoads).toBe(0);
     expect(sim.marine.cargoUnloadsAtDest).toBeGreaterThan(0);
     expect(sim.marine.cargoUnloadsAwayFromDest).toBe(0);
     expect(sim.people.totalPorterDeliveries).toBeGreaterThan(0);
     expect(sim.people.porterDeliveriesAtDoor).toBeGreaterThan(0);
     expect(sim.people.porterDeliveriesWrongNode).toBe(0);
+
+    // F11: wholesale_payable matches exact configured crate costs to 0 cents (zero unit-cost rounding shortfall!)
+    let expectedWholesaleCents = 0;
+    for (const b of sim.economy.businesses) {
+      if (b.site.kind === 'museum' || b.site.kind === 'hospital') continue;
+      const deliveredCrates = b.unitsReceived / CONFIG.economy.unitsPerCrate;
+      expectedWholesaleCents += Math.round(deliveredCrates * CONFIG.economy.crateCostEur[b.commodity] * 100);
+    }
+    expect(sim.economy.accountCreditsCents('wholesale_payable')).toBe(expectedWholesaleCents);
 
     const units = sim.economy.unitConservationAudit();
     expect(units.received).toBeGreaterThan(0);
@@ -75,9 +102,13 @@ describe('Venice economy, logistics and human behavior', async () => {
     expect(sim.economy.ledgerAudit().trialBalanceDiscrepancyCents).toBe(0);
     expect(sim.economy.ledgerAudit().inventoryDiscrepancyCents).toBe(0);
 
-    // Run 10 hours and verify integrated ledger, buyer-spend reconciliation, hotels, taxis and gondolas (F10-F13)
+    // Run 12 hours (07:30 -> 19:30) and verify integrated ledger, live hotel check-ins/check-outs, buyer-spend, taxis and gondolas (F10-F13)
     const runSim = new Sim(layout, { seed: 11, startTime: 7.5 * 3600 });
-    runSim.run(10 * 3600);
+    const t0HotelRev = runSim.economy.businesses
+      .filter((b) => b.site.kind === 'hotel')
+      .reduce((s, b) => s + b.revenueCents, 0);
+    const t0HotelTax = runSim.economy.hotelTaxRevenueCents;
+    runSim.run(12 * 3600);
 
     const ledger = runSim.economy.ledgerAudit();
     expect(ledger.totalDebitsCents).toBeGreaterThan(0);
@@ -93,6 +124,11 @@ describe('Venice economy, logistics and human behavior', async () => {
       .filter((b) => b.site.kind === 'hotel')
       .reduce((s, b) => s + b.revenueCents, 0);
     expect(hotelRev).toBeGreaterThan(500_000);
+    // F12: hotel bookings, check-outs, room revenue and hotel tax actively accrue DURING the simulated day (not only at t=0!)
+    expect(runSim.people.totalHotelCheckouts).toBeGreaterThan(20);
+    expect(runSim.people.totalHotelCheckinsLive).toBeGreaterThan(20);
+    expect(hotelRev).toBeGreaterThan(t0HotelRev + 100_000);
+    expect(runSim.economy.hotelTaxRevenueCents).toBeGreaterThan(t0HotelTax + 5_000);
     expect(runSim.economy.totalCityGdpEur()).toBeGreaterThan(20_000);
 
     // Exact person conservation & active real water-taxi / gondola rides
@@ -101,6 +137,72 @@ describe('Venice economy, logistics and human behavior', async () => {
     expect(runSim.people.totalVaporettoBoardings).toBeGreaterThan(20);
     expect(runSim.people.totalTaxiRides).toBeGreaterThan(5);
     expect(runSim.people.totalGondolaRides).toBeGreaterThan(5);
+  });
+
+  it('never teleports riders on interrupted taxi/gondola trips and keeps venue occupancy 1:1 with checked-in patrons (F13, F35)', () => {
+    const sim = new Sim(layout, { seed: 7, startTime: 10 * 3600 });
+    const orig = layout.canals.piers.find((p) => p.id === 'riva-di-biasio')!;
+    const dest = layout.canals.piers.find((p) => p.id === 'rialto')!;
+    const rider = sim.people.people.find((p) => p.role === 'overnight')!;
+    rider.nodeId = orig.streetNode;
+    rider.x = sim.people.walkNet.x(orig.streetNode);
+    rider.y = sim.people.walkNet.y(orig.streetNode);
+    rider.state = 'waiting-taxi';
+    rider.pendingMode = 'waterTaxi';
+    rider.waitPierId = orig.id;
+    rider.destPierId = dest.id;
+    const taxi = sim.marine.requestTrackedWaterTaxi(rider.id, orig.canalNode, dest.canalNode, 65, sim.tide.lagoonLevelM);
+    expect(taxi).not.toBeNull();
+    rider.ridingVesselId = taxi!.id;
+
+    // Close Regatta before pickup: unboarded rider MUST NOT teleport to Rialto (0 m jump on abort!)
+    sim.setRegattaClosure(true);
+    sim.run(240);
+    // If taxi aborted before pickup, rider started walking from orig.streetNode (not teleported 866 m to Rialto!)
+    expect(Math.hypot(rider.x - sim.people.walkNet.x(dest.streetNode), rider.y - sim.people.walkNet.y(dest.streetNode))).toBeGreaterThan(200);
+
+    // Interrupted gondola dropoff places rider on the bank beside the gondola's actual canalNode, NEVER teleporting 587 m to stazio!
+    const gondola = sim.marine.vessels.find((v) => v.kind === 'gondola')!;
+    const st = layout.canals.stazi.find((s) => s.id === gondola.homeId)!;
+    const farNode = layout.canals.nodes.find((n) => Math.hypot(n.x - st.x, n.y - st.y) > 450)!;
+    const gRider = sim.people.people.find((p) => p.role === 'daytripper' && p.id !== rider.id)!;
+    gRider.state = 'riding-gondola';
+    gRider.ridingVesselId = gondola.id;
+    gRider.waitStazioId = st.id;
+    sim.people.onGondolaDropoff(gondola, gRider.id, farNode.id, 0, false);
+    expect(Math.hypot(gRider.x - farNode.x, gRider.y - farNode.y)).toBeLessThan(120);
+    expect(Math.hypot(gRider.x - st.x, gRider.y - st.y)).toBeGreaterThan(300);
+
+    // F35: alighting onto a pier that shares a café's streetNode never decrements another paying customer's occupancy
+    const f35Sim = new Sim(layout, { seed: 7, startTime: 11 * 3600 });
+    const sharedPier = layout.canals.piers.find((p) =>
+      f35Sim.economy.businesses.some((b) => b.site.streetNode === p.streetNode && b.site.kind !== 'hotel'),
+    )!;
+    const sharedBiz = f35Sim.economy.businesses.find((b) => b.site.streetNode === sharedPier.streetNode && b.site.kind !== 'hotel')!;
+    const patron = f35Sim.people.people.find((p) => p.role === 'overnight')!;
+    const transitRider = f35Sim.people.people.find((p) => p.role === 'daytripper' && p.id !== patron.id)!;
+    // Patron checks in legitimately
+    sharedBiz.currentCustomers = 1;
+    patron.checkedInBizId = sharedBiz.site.id;
+    patron.targetBizId = sharedBiz.site.id;
+    patron.state = 'visiting';
+    patron.dwellRemainingS = 9999;
+    // Transit rider targets sharedBiz with €0 budget (cannot be admitted), alights at sharedPier, then expires dwell
+    transitRider.budgetCents = 0;
+    transitRider.budgetEur = 0;
+    transitRider.targetBizId = sharedBiz.site.id;
+    transitRider.checkedInBizId = null;
+    transitRider.destPierId = sharedPier.id;
+    const vap = f35Sim.marine.vessels.find((v) => v.kind === 'vaporetto')!;
+    f35Sim.marine.boardTrackedPassenger(vap, transitRider.id);
+    transitRider.state = 'riding-vaporetto';
+    transitRider.ridingVesselId = vap.id;
+    f35Sim.people.onVaporettoDocked(vap, sharedPier.id);
+    // Run 30 ticks so zero-length walk arrival fails checkout (insufficient funds) and dwell expires
+    transitRider.dwellRemainingS = 1;
+    f35Sim.run(30);
+    // Original patron MUST STILL be counted in sharedBiz.currentCustomers (never decremented to 0 by un-admitted rider!)
+    expect(sharedBiz.currentCustomers).toBeGreaterThanOrEqual(1);
   });
 
   it('resolves full-island walks, invalidates tide-band path cache on flood, lifts bridges/passerelle, and runs symmetric crowds & zero-length portal exits (F7, F17-F20)', () => {
@@ -135,6 +237,13 @@ describe('Venice economy, logistics and human behavior', async () => {
     // Flood-avoiding path must have fewer or equal unprotected flooded edges than the cached dry route
     const countFlood = (p: readonly number[]) => p.filter((e) => walk.isEdgeUnprotectedFlood(e, 1.35, false)).length;
     expect(countFlood(floodPath!)).toBeLessThanOrEqual(countFlood(dryPath!));
+
+    // F17 (2 cm tide-band cache resolution): querying 1606->1611 at 0.91 m then 0.99 m MUST NOT return stale 0.91 m route!
+    const p91 = walk.findPath(1606, 1611, true, 0.91, true);
+    const p99 = walk.findPath(1606, 1611, true, 0.99, true);
+    expect(p91).not.toBeNull();
+    expect(p99).not.toBeNull();
+    expect(p99).not.toEqual(p91);
 
     // F20: Ponte di Rialto walking elevation matches rendered arch (> 6.5 m) and deployed passerelle lifts to 1.48 m
     const rialtoBr = layout.streets.bridges.find((b) => b.style === 'rialto')!;
@@ -242,5 +351,25 @@ describe('Venice economy, logistics and human behavior', async () => {
 
     a.setMoseMode('raised');
     expect(a.checksum()).not.toBe(base);
+    a.setMoseMode('auto');
+
+    // F27: weather presets sharing length & first letter ('clear' vs 'caigo'), reversed person path & reversed vessel route MUST change checksum!
+    a.setWeather('caigo');
+    expect(a.checksum()).not.toBe(base);
+    a.setWeather('clear');
+
+    const walker = a.people.people.find((p) => p.path.length >= 3)!;
+    expect(walker).toBeDefined();
+    const baseWalk = a.checksum();
+    walker.path.reverse();
+    expect(a.checksum()).not.toBe(baseWalk);
+    walker.path.reverse();
+
+    const boat = a.marine.vessels.find((v) => v.route.length >= 3)!;
+    expect(boat).toBeDefined();
+    const baseBoat = a.checksum();
+    boat.route.reverse();
+    expect(a.checksum()).not.toBe(baseBoat);
+    boat.route.reverse();
   });
 });

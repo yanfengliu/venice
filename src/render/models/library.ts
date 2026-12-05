@@ -23,10 +23,34 @@ export interface Model {
 
 export type Models = ReadonlyMap<string, Model>;
 
+export const REQUIRED_MODEL_IDS = [
+  'venice-vaporetto',
+  'venice-gondola',
+  'venice-traghetto',
+  'venice-water-taxi',
+  'venice-cargo-barge',
+  'venice-waste-barge',
+  'venice-emergency',
+  'venice-person',
+  'venice-handcart',
+  'venice-cafe-set',
+  'venice-market-stall',
+] as const;
+
+export function assertRequiredModels(models: Models): void {
+  const missing = REQUIRED_MODEL_IDS.filter((id) => !models.has(id));
+  if (missing.length > 0) {
+    throw new Error(`Missing required 3D models: ${missing.join(', ')}`);
+  }
+}
+
 export function decodeModel(info: ModelInfo, data: ArrayBuffer): Model {
   const n = info.vertices;
   if (!Number.isInteger(n) || n <= 0 || !Number.isInteger(info.triangles) || info.triangles <= 0) {
     throw new Error(`Invalid model header for ${info.id}: vertices=${n}, triangles=${info.triangles}`);
+  }
+  if (!(info.box[3] > 0) || !(info.box[4] > 0) || !(info.box[5] > 0)) {
+    throw new Error(`Invalid model bounding box for ${info.id}: [${info.box.join(', ')}]`);
   }
   const offset = Math.ceil((n * 6 + n) / 4) * 4;
   const requiredBytes = offset + info.triangles * 6;
@@ -56,6 +80,28 @@ export function decodeModel(info: ModelInfo, data: ArrayBuffer): Model {
     color[i * 3 + 2] = info.palette[s * 3 + 2] ?? 0.8;
   }
 
+  let nonDegenerateTris = 0;
+  let totalArea = 0;
+  for (let t = 0; t < info.triangles; t += 1) {
+    const i0 = index[t * 3] * 3;
+    const i1 = index[t * 3 + 1] * 3;
+    const i2 = index[t * 3 + 2] * 3;
+    const ux = position[i1] - position[i0];
+    const uy = position[i1 + 1] - position[i0 + 1];
+    const uz = position[i1 + 2] - position[i0 + 2];
+    const vx = position[i2] - position[i0];
+    const vy = position[i2 + 1] - position[i0 + 1];
+    const vz = position[i2 + 2] - position[i0 + 2];
+    const cx = uy * vz - uz * vy;
+    const cy = uz * vx - ux * vz;
+    const cz = ux * vy - uy * vx;
+    const area2 = Math.hypot(cx, cy, cz);
+    if (area2 > 1e-6) {
+      nonDegenerateTris += 1;
+      totalArea += area2 * 0.5;
+    }
+  }
+
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(position, 3));
   geometry.setAttribute('slot', new THREE.BufferAttribute(Float32Array.from(slots), 1));
@@ -63,6 +109,17 @@ export function decodeModel(info: ModelInfo, data: ArrayBuffer): Model {
   geometry.setIndex(new THREE.BufferAttribute(index, 1));
   geometry.computeVertexNormals();
   geometry.computeBoundingSphere();
+
+  if (
+    !geometry.boundingSphere ||
+    !Number.isFinite(geometry.boundingSphere.radius) ||
+    geometry.boundingSphere.radius <= 1e-3 ||
+    nonDegenerateTris === 0 ||
+    totalArea <= 1e-4
+  ) {
+    geometry.dispose();
+    throw new Error(`Degenerate model geometry in ${info.file}: radius=${geometry.boundingSphere?.radius ?? 0}, area=${totalArea}`);
+  }
 
   return { info, geometry };
 }
@@ -78,7 +135,9 @@ export async function loadModels(base = `${import.meta.env.BASE_URL}models/`): P
       return [info.id, decodeModel(info, await binRes.arrayBuffer())] as const;
     }),
   );
-  return new Map(loaded);
+  const map = new Map(loaded);
+  assertRequiredModels(map);
+  return map;
 }
 
 export function flatModelMaterial(): THREE.MeshLambertMaterial {

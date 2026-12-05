@@ -166,8 +166,15 @@ try {
     console.log(
       `  perf peak workload: ${workload.activePeople} people (${workload.rendered.people} drawn), ${workload.vesselsUnderway} boats underway (${workload.rendered.vessels} drawn)`,
     );
-    if (workload.activePeople < 1500) {
-      errors.push(`perf workload below peak target: ${workload.activePeople} people (< 1500)`);
+    if (
+      workload.activePeople < 1500 ||
+      workload.rendered.people < 800 ||
+      workload.rendered.vessels < 75 ||
+      workload.vesselsUnderway < 35
+    ) {
+      errors.push(
+        `perf workload below peak floor: people=${workload.activePeople} (drawn=${workload.rendered.people}), vesselsUnderway=${workload.vesselsUnderway} (drawn=${workload.rendered.vessels})`,
+      );
     }
     const LIMITS = { 1: 45, 60: 20 };
     for (const id of ['overview', 'san-marco', 'rialto', 'salute']) {
@@ -188,17 +195,48 @@ try {
                 longest = Math.max(longest, now - last);
                 last = now;
                 if (now - start < ms) requestAnimationFrame(tick);
-                else done({ fps: ((frames - 1) * 1000) / (now - start), longest });
+                else {
+                  const st = JSON.parse(window.render_game_to_text());
+                  done({
+                    fps: ((frames - 1) * 1000) / (now - start),
+                    longest,
+                    activePeople: st.activePeople,
+                    vesselsUnderway: st.vesselsUnderway,
+                    rendered: window.__venice.renderedInstances(),
+                  });
+                }
               };
               requestAnimationFrame(tick);
             }),
           3000,
         );
         const fps = Math.round(measured.fps * 10) / 10;
-        const pass = fps >= LIMITS[speed];
-        perf.push({ view: id, speed, fps, longestMs: Math.round(measured.longest), activePeople: workload.activePeople, pass });
-        console.log(`  perf ${id} @ ${speed}×: ${fps} fps (longest ${Math.round(measured.longest)} ms)${pass ? '' : ' BELOW LIMIT'}`);
-        if (!pass) errors.push(`slow: ${id} at ${speed}× drew ${fps} fps (< ${LIMITS[speed]})`);
+        const workloadOk =
+          measured.activePeople >= 1500 &&
+          measured.rendered.people >= 800 &&
+          measured.rendered.vessels >= 75 &&
+          measured.vesselsUnderway >= 35;
+        const pass = fps >= LIMITS[speed] && workloadOk;
+        perf.push({
+          view: id,
+          speed,
+          fps,
+          longestMs: Math.round(measured.longest),
+          activePeople: measured.activePeople,
+          renderedPeople: measured.rendered.people,
+          renderedVessels: measured.rendered.vessels,
+          vesselsUnderway: measured.vesselsUnderway,
+          pass,
+        });
+        console.log(
+          `  perf ${id} @ ${speed}×: ${fps} fps (longest ${Math.round(measured.longest)} ms, ${measured.activePeople} people/${measured.rendered.people} drawn, ${measured.vesselsUnderway}/${measured.rendered.vessels} boats)${pass ? '' : ' FAILED'}`,
+        );
+        if (fps < LIMITS[speed]) errors.push(`slow: ${id} at ${speed}× drew ${fps} fps (< ${LIMITS[speed]})`);
+        if (!workloadOk) {
+          errors.push(
+            `perf workload dropped at ${id} ${speed}×: people=${measured.activePeople} (drawn=${measured.rendered.people}), underway=${measured.vesselsUnderway} (drawn=${measured.rendered.vessels})`,
+          );
+        }
       }
       await perfPage.click('[data-speed="0"]');
     }

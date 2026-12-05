@@ -31,9 +31,9 @@ function classifyBridge(name: string | undefined, len: number): { style: BridgeS
   if (lower.includes('accademia')) return { style: 'accademia', arch: 4.8, width: 7.5 };
   if (lower.includes('scalzi')) return { style: 'scalzi', arch: 4.8, width: 8.5 };
   if (lower.includes('costituzione') || lower.includes('calatrava')) return { style: 'costituzione', arch: 4.6, width: 9.0 };
-  if (lower.includes('guglie') || lower.includes('tre archi')) return { style: 'stone', arch: 3.1, width: 5.4 };
+  if (lower.includes('guglie') || lower.includes('tre archi')) return { style: 'stone', arch: 4.5, width: 5.4 };
   if (lower.includes('sospiri')) return { style: 'stone', arch: 6.2, width: 2.8 };
-  if (len > 30) return { style: 'stone', arch: 3.2, width: 4.8 };
+  if (len > 30) return { style: 'stone', arch: 5.2, width: 5.6 };
   if (lower.includes('ferro') || lower.includes('acciaio')) return { style: 'iron', arch: 2.1, width: 3.0 };
   return { style: 'stone', arch: Math.min(2.6, Math.max(1.4, len * 0.14)), width: Math.min(4.2, Math.max(2.4, len * 0.22)) };
 }
@@ -86,10 +86,12 @@ export function buildStreets(
   // Ensure the 4 iconic Grand Canal bridges always have crisp canonical entries
   const p = (lat: number, lon: number): Vec2 => project(lat, lon);
   const canonicalBridges: { name: string; a: Vec2; b: Vec2; style: BridgeStyle; arch: number; width: number }[] = [
-    { name: 'Ponte di Rialto', a: p(45.43813, 12.33560), b: p(45.43782, 12.33616), style: 'rialto', arch: 5.8, width: 18.0 },
-    { name: "Ponte dell'Accademia", a: p(45.43146, 12.32872), b: p(45.43195, 12.32914), style: 'accademia', arch: 5.2, width: 7.5 },
-    { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44110, 12.32305), style: 'scalzi', arch: 5.0, width: 8.5 },
-    { name: 'Ponte della Costituzione', a: p(45.43839, 12.31868), b: p(45.43912, 12.31954), style: 'costituzione', arch: 4.8, width: 9.0 },
+    { name: 'Ponte di Rialto', a: p(45.43813, 12.33560), b: p(45.43782, 12.33616), style: 'rialto', arch: 6.2, width: 18.0 },
+    { name: "Ponte dell'Accademia", a: p(45.43146, 12.32872), b: p(45.43195, 12.32914), style: 'accademia', arch: 5.8, width: 7.5 },
+    { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44110, 12.32305), style: 'scalzi', arch: 6.2, width: 8.5 },
+    { name: 'Ponte della Costituzione', a: p(45.43839, 12.31868), b: p(45.43912, 12.31954), style: 'costituzione', arch: 6.0, width: 9.0 },
+    { name: 'Ponte delle Guglie', a: p(45.44406, 12.32436), b: p(45.44434, 12.32476), style: 'stone', arch: 4.6, width: 5.6 },
+    { name: 'Ponte dei Tre Archi', a: p(45.44530, 12.32074), b: p(45.44558, 12.32114), style: 'stone', arch: 4.5, width: 5.4 },
   ];
   for (const cb of canonicalBridges) {
     const cx = (cb.a[0] + cb.b[0]) / 2;
@@ -119,6 +121,8 @@ export function buildStreets(
     if (len < 3.5 || len > 85) continue;
     const cx = (a[0] + b[0]) / 2;
     const cy = (a[1] + b[1]) / 2;
+    // Skip unnamed Ponte della Libertà multi-way highway viaduct split fragments that drop piers mid-channel
+    if (cx < -1240 && cy > 420 && !w.tags.name && len > 25) continue;
     // Deduplicate parallel ways on the same footbridge deck (28 m around the 4 major Grand Canal spans, 9 m elsewhere)
     let dup = false;
     for (let bi = 0; bi < bridgeCenters.length; bi += 1) {
@@ -131,8 +135,16 @@ export function buildStreets(
     }
     if (dup) continue;
     const spec = classifyBridge(w.tags.name, len);
-    // The 4 iconic Grand Canal spans are emitted cleanly above as canonicalBridges; skip duplicate OSM ways for them.
-    if (spec.style === 'rialto' || spec.style === 'accademia' || spec.style === 'scalzi' || spec.style === 'costituzione') {
+    // Skip secondary OSM fragments for the canonical Grand Canal & Cannaregio spans emitted above
+    const lowerBr = (w.tags.name ?? '').toLowerCase();
+    if (
+      spec.style === 'rialto' ||
+      spec.style === 'accademia' ||
+      spec.style === 'scalzi' ||
+      spec.style === 'costituzione' ||
+      lowerBr.includes('guglie') ||
+      lowerBr.includes('tre archi')
+    ) {
       continue;
     }
     bridgeCenters.push([cx, cy]);
