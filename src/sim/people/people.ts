@@ -2,10 +2,13 @@
 //
 // Invariants:
 // - Strict person conservation: totalSpawned === people.length + totalDeparted.
-// - Discrete-choice behavior from src/sim/behaviour/ governs activity, venue and transport mode.
-// - Handcart porters physically carry real cargo crates from rive di carico over stepped bridges to businesses.
+// - Discrete-choice behavior from src/sim/behaviour/ governs activity, venue and transport mode
+//   (walk, ACTV vaporetto, water taxi, gondola) with real vessel boarding and atomic cent payments.
+// - Two-pass crowd occupancy gives symmetric order-independent walking speeds on every edge.
+// - Handcart porters physically travel to exact wharf and business street nodes (0 remote completions).
+// - Zero-length trips (such as departing from one's arrival portal) run through the same arrival handler.
 
-import type { Layout, Pier } from '../../shared/layout.ts';
+import type { Layout, Pier, Stazio } from '../../shared/layout.ts';
 import { chooseNextActivity, chooseTravelMode, chooseVenueIndex, type ActivityGoal } from '../behaviour/choice.ts';
 import { clamp } from '../behaviour/geometry.ts';
 import { WalkNet } from '../city/walk-net.ts';
@@ -17,6 +20,18 @@ import type { TideSim } from '../water/tide.ts';
 
 export type PersonRole = 'resident' | 'overnight' | 'daytripper' | 'worker' | 'porter';
 
+export type PersonState =
+  | 'walking'
+  | 'visiting'
+  | 'waiting-vaporetto'
+  | 'riding-vaporetto'
+  | 'waiting-taxi'
+  | 'riding-taxi'
+  | 'riding-gondola'
+  | 'porter-idle'
+  | 'porter-to-wharf'
+  | 'porter-delivering';
+
 export interface Person {
   id: number;
   name: string;
@@ -27,13 +42,14 @@ export interface Person {
   z: number;
   heading: number;
   speedMs: number;
-  /** Physiological & economic traits */
+  /** Authoritative wallet in exact integer euro-cents (budgetEur kept synchronized). */
+  budgetCents: number;
   budgetEur: number;
   hunger: number; // 0..1
   fatigue: number; // 0..1
   stopsDone: number;
   /** Navigation & activity state */
-  state: 'walking' | 'visiting' | 'waiting-vaporetto' | 'riding-vaporetto' | 'porter-idle' | 'porter-to-wharf' | 'porter-delivering';
+  state: PersonState;
   nodeId: number;
   path: number[];
   pathIdx: number;
@@ -41,11 +57,14 @@ export interface Person {
   goal: ActivityGoal;
   targetBizId: string | null;
   homeNode: number;
+  homeHotelId: string | null;
   portalNode: number;
   dwellRemainingS: number;
-  /** Vaporetto transit transfer */
+  /** Transit / water-taxi / gondola transfer state */
+  pendingMode: 'walk' | 'vaporetto' | 'waterTaxi' | 'gondola';
   waitPierId: string | null;
   destPierId: string | null;
+  waitStazioId: string | null;
   ridingVesselId: number;
   /** Porter handcart cargo task */
   cartTask: WharfCrateTask | null;
@@ -56,6 +75,19 @@ const FIRST_NAMES = [
   'Marco', 'Giulia', 'Matteo', 'Sofia', 'Luca', 'Chiara', 'Lorenzo', 'Elena', 'Alessandro', 'Francesca',
   'Emma', 'Noah', 'Liam', 'Olivia', 'Hiro', 'Yuki', 'Claire', 'Pierre', 'Hannah', 'Lukas', 'Mei', 'Wei',
 ];
+
+const STATE_CODES: Record<PersonState, number> = {
+  walking: 1,
+  visiting: 2,
+  'waiting-vaporetto': 3,
+  'riding-vaporetto': 4,
+  'waiting-taxi': 5,
+  'riding-taxi': 6,
+  'riding-gondola': 7,
+  'porter-idle': 8,
+  'porter-to-wharf': 9,
+  'porter-delivering': 10,
+};
 
 export class PeopleSim {
   readonly walkNet: WalkNet;
@@ -68,14 +100,22 @@ export class PeopleSim {
   totalSpawned = 0;
   totalDeparted = 0;
   totalVaporettoBoardings = 0;
+  totalTaxiRides = 0;
+  totalGondolaRides = 0;
+  totalHotelBookings = 0;
   totalPorterDeliveries = 0;
+  porterDeliveriesAtDoor = 0;
+  porterDeliveriesWrongNode = 0;
   totalBusinessVisits = 0;
+  /** Exact sum of integer cents debited from all people's wallets (including departed visitors). */
+  totalBuyerSpendCents = 0;
   peakActivePeople = 0;
 
   private nextPersonId = 1;
   private arrivalAccumulator = 0;
   private readonly centroComp: number;
   private readonly mainPiers: readonly Pier[];
+  private readonly gondolaStazi: readonly Stazio[];
 
   constructor(layout: Layout, rng: Rng, economy: EconomySim, marine: MarineSim, startSecondsOfDay: number) {
     this.layout = layout;
@@ -87,6 +127,9 @@ export class PeopleSim {
     const santaLucia = layout.streets.portals.find((p) => p.id === 'santa-lucia') ?? layout.streets.portals[0];
     this.centroComp = this.walkNet.component[santaLucia.streetNode];
     this.mainPiers = layout.canals.piers.filter((p) => this.walkNet.component[p.streetNode] === this.centroComp);
+    this.gondolaStazi = layout.canals.stazi.filter(
+      (s) => s.kind === 'gondola' && this.walkNet.component[s.streetNode] === this.centroComp,
+    );
 
     this.seedInitialPopulation(startSecondsOfDay);
   }
@@ -99,18 +142,28 @@ export class PeopleSim {
     return this.layout.streets.portals[0].streetNode;
   }
 
+  private debitWallet(p: Person, cents: number): void {
+    const c = Math.max(0, Math.round(cents));
+    p.budgetCents = Math.max(0, p.budgetCents - c);
+    p.budgetEur = p.budgetCents / 100;
+    this.totalBuyerSpendCents += c;
+  }
+
   private spawnPerson(role: PersonRole, startNode: number, homeNode: number, portalNode: number, extra: Partial<Person> = {}): Person {
     const id = this.nextPersonId++;
     const x = this.walkNet.x(startNode);
     const y = this.walkNet.y(startNode);
     const z = this.walkNet.elev(startNode);
     const isResident = role === 'resident' || role === 'worker' || role === 'porter';
-    const budgetEur =
-      role === 'overnight'
-        ? this.rng.range(140, 420)
-        : role === 'daytripper'
-          ? this.rng.range(45, 190)
-          : this.rng.range(25, 95);
+    const budgetCents =
+      extra.budgetCents ??
+      Math.round(
+        (role === 'overnight'
+          ? this.rng.range(380, 740)
+          : role === 'daytripper'
+            ? this.rng.range(65, 240)
+            : this.rng.range(35, 120)) * 100,
+      );
 
     const p: Person = {
       id,
@@ -122,7 +175,8 @@ export class PeopleSim {
       z,
       heading: this.rng.range(0, Math.PI * 2),
       speedMs: 0,
-      budgetEur,
+      budgetCents,
+      budgetEur: budgetCents / 100,
       hunger: this.rng.range(0.15, 0.55),
       fatigue: this.rng.range(0.05, 0.35),
       stopsDone: 0,
@@ -134,15 +188,19 @@ export class PeopleSim {
       goal: 'campo',
       targetBizId: null,
       homeNode,
+      homeHotelId: null,
       portalNode,
       dwellRemainingS: this.rng.range(5, 120),
+      pendingMode: 'walk',
       waitPierId: null,
       destPierId: null,
+      waitStazioId: null,
       ridingVesselId: -1,
       cartTask: null,
       assignedWharfId: null,
       ...extra,
     };
+    p.budgetEur = p.budgetCents / 100;
     this.people.push(p);
     this.totalSpawned += 1;
     if (this.people.length > this.peakActivePeople) this.peakActivePeople = this.people.length;
@@ -151,14 +209,20 @@ export class PeopleSim {
 
   private seedInitialPopulation(startSecondsOfDay: number): void {
     const hour = startSecondsOfDay / 3600;
-    const hotels = (this.economy.byKind.get('hotel') ?? []).filter((b) => this.walkNet.component[b.site.streetNode] === this.centroComp);
-    const wharves = this.layout.canals.wharves.filter(
+    const allHotels = this.economy.byKind.get('hotel') ?? [];
+    const centroHotels = allHotels.filter((b) => this.walkNet.component[b.site.streetNode] === this.centroComp);
+    const hotels = centroHotels.length > 0 ? centroHotels : allHotels;
+
+    const centroWharves = this.layout.canals.wharves.filter(
       (w) => (w.kind === 'wharf' || w.kind === 'market') && this.walkNet.component[w.streetNode] === this.centroComp,
     );
+    const giudeccaWharf = this.layout.canals.wharves.find((w) => w.id === 'wharf-giudecca');
 
-    // 1. Dedicated Venetian handcart porters (Facchini) stationed at rive di carico
+    // 1. Dedicated Venetian handcart porters (Facchini): 44 in Centro Storico + 4 on Giudecca
+    const giudeccaCount = giudeccaWharf ? 4 : 0;
     for (let i = 0; i < CONFIG.people.porters; i += 1) {
-      const w = wharves[i % Math.max(1, wharves.length)];
+      const useGiudecca = i < giudeccaCount && giudeccaWharf;
+      const w = useGiudecca ? giudeccaWharf : centroWharves[(i - giudeccaCount) % Math.max(1, centroWharves.length)];
       const node = w ? w.streetNode : this.randomCentroNode();
       this.spawnPerson('porter', node, node, node, {
         assignedWharfId: w?.id ?? null,
@@ -176,14 +240,22 @@ export class PeopleSim {
       });
     }
 
-    // 3. Overnight hotel guests checked into real OSM Venetian hotels
+    // 3. Overnight hotel guests checked into real OSM Venetian hotels (paying room rate + Imposta di Soggiorno!)
     for (let i = 0; i < CONFIG.people.overnightGuests; i += 1) {
       const hotel = hotels.length > 0 ? hotels[i % hotels.length] : null;
-      const home = hotel ? hotel.site.streetNode : this.randomCentroNode();
+      const home = hotel && this.walkNet.component[hotel.site.streetNode] === this.centroComp ? hotel.site.streetNode : this.randomCentroNode();
       const start = hour >= 8.5 && hour <= 21.5 ? this.randomCentroNode() : home;
-      this.spawnPerson('overnight', start, home, home, {
+      const guest = this.spawnPerson('overnight', start, home, home, {
+        homeHotelId: hotel?.site.id ?? null,
         dwellRemainingS: this.rng.range(5, 110),
       });
+      if (hotel) {
+        const booking = this.economy.bookHotelNight(hotel, guest.budgetCents, this.marine);
+        if (booking.ok) {
+          this.debitWallet(guest, booking.totalChargedCents);
+          this.totalHotelBookings += 1;
+        }
+      }
     }
 
     // 4. Seed initial daytime tourists if starting mid-day so Piazza San Marco & Rialto bustle immediately
@@ -194,10 +266,12 @@ export class PeopleSim {
         const portal = portals[i % Math.max(1, portals.length)];
         const campo = this.rng.pick(this.layout.places.campi);
         const start = this.walkNet.component[campo.streetNode] === this.centroComp ? campo.streetNode : this.randomCentroNode();
-        this.spawnPerson('daytripper', start, portal.streetNode, portal.streetNode, {
+        const tripper = this.spawnPerson('daytripper', start, portal.streetNode, portal.streetNode, {
           stopsDone: this.rng.int(0, 2),
           dwellRemainingS: this.rng.range(3, 60),
         });
+        const feeCents = this.economy.recordAccessFee(tripper.budgetCents);
+        if (feeCents > 0) this.debitWallet(tripper, feeCents);
       }
     }
   }
@@ -207,9 +281,10 @@ export class PeopleSim {
     const pier = this.marine.net.pierById.get(pierId);
     if (!pier) return;
 
-    // 1. Alight passengers whose destination pier is here
+    // 1. Alight tracked passengers whose destination pier is here
     for (const p of this.people) {
       if (p.state === 'riding-vaporetto' && p.ridingVesselId === vessel.id && p.destPierId === pierId) {
+        this.marine.alightTrackedPassenger(vessel, p.id);
         p.ridingVesselId = -1;
         p.nodeId = pier.streetNode;
         p.x = this.walkNet.x(p.nodeId);
@@ -217,8 +292,7 @@ export class PeopleSim {
         p.z = this.walkNet.elev(p.nodeId);
         p.destPierId = null;
         p.waitPierId = null;
-        vessel.passengers = Math.max(0, vessel.passengers - 1);
-        // Walk the last stretch from destination pier to target business/campo
+        p.pendingMode = 'walk';
         const targetNode = this.targetNodeFor(p);
         const path = this.walkNet.findPath(p.nodeId, targetNode);
         if (path && path.length > 0) {
@@ -228,26 +302,105 @@ export class PeopleSim {
           p.state = 'walking';
         } else {
           p.state = 'visiting';
-          p.dwellRemainingS = 20;
+          p.dwellRemainingS = 15;
         }
       }
     }
 
-    // 2. Board passengers waiting at this pier whose destination pier is served by this line
+    // 2. Board waiting passengers using authoritative vessel passenger manifest & atomic fare payment
     for (const p of this.people) {
       if (p.state !== 'waiting-vaporetto' || p.waitPierId !== pierId) continue;
-      if (vessel.passengers >= vessel.maxPassengers) break;
+      if (vessel.trackedPassengerIds.size >= vessel.maxPassengers) break;
       if (p.destPierId && vessel.stopIds.includes(p.destPierId)) {
         const isRes = p.role === 'resident' || p.role === 'worker' || p.role === 'porter';
-        const fare = this.economy.recordTransitFare(isRes);
-        p.budgetEur = Math.max(0, p.budgetEur - fare);
-        p.state = 'riding-vaporetto';
-        p.ridingVesselId = vessel.id;
-        p.waitPierId = null;
-        vessel.passengers += 1;
-        this.totalVaporettoBoardings += 1;
+        const chargedCents = this.economy.recordTransitFare(isRes, p.budgetCents);
+        if (chargedCents <= 0) {
+          // Cannot afford vaporetto fare: cancel pier wait and walk cleanly
+          p.waitPierId = null;
+          p.destPierId = null;
+          p.pendingMode = 'walk';
+          p.state = 'visiting';
+          p.dwellRemainingS = 5;
+          continue;
+        }
+        if (this.marine.boardTrackedPassenger(vessel, p.id)) {
+          this.debitWallet(p, chargedCents);
+          p.state = 'riding-vaporetto';
+          p.ridingVesselId = vessel.id;
+          p.waitPierId = null;
+          this.totalVaporettoBoardings += 1;
+        }
       }
     }
+  }
+
+  /** Called by MarineSim when a hailed water taxi arrives at the pickup pier for `personId`. */
+  onTaxiPickup(vessel: Vessel, personId: number): void {
+    const p = this.people.find((item) => item.id === personId);
+    const validWait =
+      p &&
+      ((p.state === 'waiting-taxi' && p.ridingVesselId === vessel.id) ||
+        (p.pendingMode === 'waterTaxi' && p.ridingVesselId === -1));
+    if (!validWait) {
+      // Rider already abandoned wait or boarded another vessel: keep manifests clean!
+      this.marine.alightTrackedPassenger(vessel, personId);
+      return;
+    }
+    const charged = this.economy.recordTaxiFare(vessel.activeFareEur, p.budgetCents);
+    if (charged > 0) {
+      this.debitWallet(p, charged);
+      this.totalTaxiRides += 1;
+    }
+    p.state = 'riding-taxi';
+    p.ridingVesselId = vessel.id;
+    p.waitPierId = null;
+  }
+
+  /** Called by MarineSim when a water taxi completes dropoff of `personId`. */
+  onTaxiDropoff(_vessel: Vessel, personId: number, _canalNode: number, _fareEur: number): void {
+    const p = this.people.find((item) => item.id === personId);
+    if (!p) return;
+    const destPier = p.destPierId ? this.marine.net.pierById.get(p.destPierId) : null;
+    p.ridingVesselId = -1;
+    p.pendingMode = 'walk';
+    p.waitPierId = null;
+    p.destPierId = null;
+    if (destPier && this.walkNet.component[destPier.streetNode] === this.centroComp) {
+      p.nodeId = destPier.streetNode;
+      p.x = this.walkNet.x(p.nodeId);
+      p.y = this.walkNet.y(p.nodeId);
+      p.z = this.walkNet.elev(p.nodeId);
+    }
+    const targetNode = this.targetNodeFor(p);
+    const path = this.walkNet.findPath(p.nodeId, targetNode);
+    if (path && path.length > 0) {
+      p.path = path;
+      p.pathIdx = 0;
+      p.edgeProgressM = 0;
+      p.state = 'walking';
+    } else {
+      p.state = 'visiting';
+      p.dwellRemainingS = 15;
+    }
+  }
+
+  /** Called by MarineSim when a gondola scenic loop returns to its stazio with `personId`. */
+  onGondolaDropoff(_vessel: Vessel, personId: number, _canalNode: number, _fareEur: number): void {
+    const p = this.people.find((item) => item.id === personId);
+    if (!p) return;
+    const st = p.waitStazioId ? this.marine.net.stazioById.get(p.waitStazioId) : null;
+    p.ridingVesselId = -1;
+    p.pendingMode = 'walk';
+    p.waitStazioId = null;
+    if (st && this.walkNet.component[st.streetNode] === this.centroComp) {
+      p.nodeId = st.streetNode;
+      p.x = this.walkNet.x(p.nodeId);
+      p.y = this.walkNet.y(p.nodeId);
+      p.z = this.walkNet.elev(p.nodeId);
+    }
+    p.stopsDone += 1;
+    p.state = 'visiting';
+    p.dwellRemainingS = this.rng.range(180, 480);
   }
 
   private targetNodeFor(p: Person): number {
@@ -275,13 +428,129 @@ export class PeopleSim {
     return best;
   }
 
-  private planNextGoal(p: Person, hour: number, tide: TideSim): void {
+  private nearestGondolaStazio(x: number, y: number): Stazio | null {
+    if (this.gondolaStazi.length === 0) return null;
+    let best: Stazio | null = null;
+    let bestD = 360;
+    for (const st of this.gondolaStazi) {
+      const d = Math.hypot(st.x - x, st.y - y);
+      if (d < bestD) {
+        bestD = d;
+        best = st;
+      }
+    }
+    return best;
+  }
+
+  /** Shared arrival handler for both completed walks and zero-length trips (e.g. already at departure portal).
+   *  Returns true if the person departed Venice and was removed from `this.people`. */
+  private handleWalkArrival(p: Person, index: number, hour: number, tide: TideSim): boolean {
+    // 1. Arrived at boarding pier for vaporetto
+    if (p.pendingMode === 'vaporetto' && p.waitPierId && p.destPierId) {
+      p.state = 'waiting-vaporetto';
+      p.dwellRemainingS = 0;
+      return false;
+    }
+
+    // 2. Arrived at boarding pier to hail real water taxi
+    if (p.pendingMode === 'waterTaxi' && p.waitPierId && p.destPierId) {
+      const orig = this.marine.net.pierById.get(p.waitPierId);
+      const dest = this.marine.net.pierById.get(p.destPierId);
+      const fareEur = CONFIG.marine.classes.waterTaxi.baseFareEur;
+      if (orig && dest && p.budgetCents >= Math.round(fareEur * 100)) {
+        const taxi = this.marine.requestTrackedWaterTaxi(p.id, orig.canalNode, dest.canalNode, fareEur, tide.lagoonLevelM);
+        if (taxi) {
+          if (p.state !== 'riding-taxi') {
+            p.state = 'waiting-taxi';
+            p.ridingVesselId = taxi.id;
+            p.dwellRemainingS = 0;
+          }
+          return false;
+        }
+      }
+      // No idle taxi available right now: gracefully walk to final destination instead
+      p.pendingMode = 'walk';
+      p.waitPierId = null;
+      p.destPierId = null;
+      const walkPath = this.walkNet.findPath(p.nodeId, this.targetNodeFor(p), tide.lagoonLevelM > 0.80, tide.lagoonLevelM, tide.passerelleDeployed);
+      if (walkPath && walkPath.length > 0) {
+        p.path = walkPath;
+        p.pathIdx = 0;
+        p.edgeProgressM = 0;
+        p.state = 'walking';
+        return false;
+      }
+    }
+
+    // 3. Arrived at gondola stazio to board a real gondola scenic loop
+    if (p.pendingMode === 'gondola' && p.waitStazioId) {
+      const fareEur = hour >= 19 || hour < 8 ? CONFIG.marine.classes.gondola.nightFareEur : CONFIG.marine.classes.gondola.dayFareEur;
+      if (p.budgetCents >= Math.round(fareEur * 100)) {
+        const gondola = this.marine.boardGondolaAtStazio(p.id, p.waitStazioId, fareEur, tide.lagoonLevelM);
+        if (gondola) {
+          const charged = this.economy.recordGondolaFare(fareEur, p.budgetCents);
+          if (charged > 0) {
+            this.debitWallet(p, charged);
+            this.totalGondolaRides += 1;
+          }
+          p.state = 'riding-gondola';
+          p.ridingVesselId = gondola.id;
+          return false;
+        }
+      }
+      p.pendingMode = 'walk';
+      p.waitStazioId = null;
+    }
+
+    // 4. Day-tripper departing Venice via portal (works even for zero-length trip already at portal!)
+    if (p.goal === 'depart' && p.role === 'daytripper' && p.nodeId === p.portalNode) {
+      this.people.splice(index, 1);
+      this.totalDeparted += 1;
+      return true;
+    }
+
+    // 5. Arrived at a business: execute atomic checkout validating open hours, stock & buyer funds!
+    if (p.targetBizId) {
+      const biz = this.economy.byId.get(p.targetBizId);
+      if (biz && p.nodeId === biz.site.streetNode) {
+        const res = this.economy.serveCustomer(biz, hour, p.budgetCents, this.marine);
+        if (res.ok) {
+          if (res.totalChargedCents > 0) this.debitWallet(p, res.totalChargedCents);
+          this.totalBusinessVisits += 1;
+          if (biz.site.kind === 'restaurant' || biz.site.kind === 'bacaro' || biz.site.kind === 'cafe' || biz.site.kind === 'market') {
+            p.hunger = Math.max(0, p.hunger - 0.55);
+          }
+          biz.currentCustomers += 1;
+        } else {
+          // Closed, stocked out, or unaffordable: clear targetBizId so occupancy isn't double-released
+          p.targetBizId = null;
+        }
+      }
+    }
+
+    p.stopsDone += 1;
+    p.state = 'visiting';
+    p.dwellRemainingS =
+      p.goal === 'home'
+        ? this.rng.range(900, 2400)
+        : p.goal === 'restaurant' || p.goal === 'museum'
+          ? this.rng.range(900, 2100)
+          : this.rng.range(360, 1080);
+    return false;
+  }
+
+  /** Returns true if the person departed Venice immediately (zero-length departure). */
+  private planNextGoal(p: Person, index: number, hour: number, tide: TideSim): boolean {
     // Release occupancy at previous business
     if (p.targetBizId) {
       const prev = this.economy.byId.get(p.targetBizId);
       if (prev) prev.currentCustomers = Math.max(0, prev.currentCustomers - 1);
       p.targetBizId = null;
     }
+    p.pendingMode = 'walk';
+    p.waitPierId = null;
+    p.destPierId = null;
+    p.waitStazioId = null;
 
     const goal = chooseNextActivity(
       {
@@ -307,12 +576,14 @@ export class PeopleSim {
       const c = this.rng.pick(this.layout.places.campi);
       destNode = this.walkNet.component[c.streetNode] === this.centroComp ? c.streetNode : this.randomCentroNode();
     } else {
-      // Discrete-choice venue selection across open businesses of that kind
+      // Discrete-choice venue selection across open, affordable businesses of that kind
       const pool = (this.economy.byKind.get(goal) ?? []).filter(
-        (b) => this.economy.isOpen(b, hour) && this.walkNet.component[b.site.streetNode] === this.centroComp,
+        (b) =>
+          this.economy.isOpen(b, hour) &&
+          this.walkNet.component[b.site.streetNode] === this.centroComp &&
+          p.budgetCents >= Math.round(b.currentPriceEur * 100),
       );
       if (pool.length > 0) {
-        // Sample up to 6 candidates for fast realistic bounded-rationality choice
         const sample: BusinessState[] = [];
         for (let k = 0; k < Math.min(6, pool.length); k += 1) sample.push(this.rng.pick(pool));
         const idx = chooseVenueIndex(
@@ -335,6 +606,12 @@ export class PeopleSim {
       }
     }
 
+    // Valid zero-length trip (e.g. broke day-tripper already at departure portal): route through arrival handler!
+    if (p.nodeId === destNode) {
+      return this.handleWalkArrival(p, index, hour, tide);
+    }
+
+    const walkPath = this.walkNet.findPath(p.nodeId, destNode, tide.lagoonLevelM > 0.78, tide.lagoonLevelM, tide.passerelleDeployed);
     const straightDist = Math.hypot(this.walkNet.x(destNode) - p.x, this.walkNet.y(destNode) - p.y);
     const origPier = this.nearestMainPier(p.x, p.y);
     const destPier = this.nearestMainPier(this.walkNet.x(destNode), this.walkNet.y(destNode));
@@ -343,47 +620,83 @@ export class PeopleSim {
       Math.hypot(origPier!.x - p.x, origPier!.y - p.y) < 420;
 
     const isResident = p.role === 'resident' || p.role === 'worker';
+    const nearStazio =
+      !isResident && hour >= 8.5 && hour <= 22.5 && (goal === 'campo' || goal === 'museum' || goal === 'artisan')
+        ? this.nearestGondolaStazio(p.x, p.y)
+        : null;
+    const gondolaFare = hour >= 19 || hour < 8 ? CONFIG.marine.classes.gondola.nightFareEur : CONFIG.marine.classes.gondola.dayFareEur;
+    const hasUnprotectedFlood = walkPath ? this.walkNet.pathHasUnprotectedFlood(walkPath, tide.lagoonLevelM, tide.passerelleDeployed) : false;
+
     const mode = chooseTravelMode(
       {
         walkDistM: straightDist,
         vaporettoFareEur: isResident ? CONFIG.marine.classes.vaporetto.residentFareEur : CONFIG.marine.classes.vaporetto.fareEur,
         taxiFareEur: CONFIG.marine.classes.waterTaxi.baseFareEur,
-        gondolaFareEur: CONFIG.marine.classes.gondola.dayFareEur,
+        gondolaFareEur: gondolaFare,
         budgetEur: p.budgetEur,
         fatigue: p.fatigue,
         outdoorAppeal: tide.weather.outdoorAppeal,
         isTourist: !isResident,
         hasVaporettoOption: canVap,
-        hasGondolaOption: false,
-        floodedRoute: tide.lagoonLevelM > 0.92 && !tide.passerelleDeployed,
+        hasGondolaOption: Boolean(nearStazio),
+        floodedRoute: hasUnprotectedFlood,
       },
       this.rng.next(),
     );
 
-    if (mode === 'vaporetto' && origPier && destPier) {
-      const toPier = this.walkNet.findPath(p.nodeId, origPier.streetNode, true, tide.lagoonLevelM);
+    if (mode === 'gondola' && nearStazio) {
+      const toStazio = this.walkNet.findPath(p.nodeId, nearStazio.streetNode, true, tide.lagoonLevelM, tide.passerelleDeployed);
+      if (toStazio) {
+        p.pendingMode = 'gondola';
+        p.waitStazioId = nearStazio.id;
+        if (toStazio.length === 0) return this.handleWalkArrival(p, index, hour, tide);
+        p.path = toStazio;
+        p.pathIdx = 0;
+        p.edgeProgressM = 0;
+        p.state = 'walking';
+        return false;
+      }
+    }
+
+    if (mode === 'waterTaxi' && origPier && destPier && origPier.id !== destPier.id) {
+      const toPier = this.walkNet.findPath(p.nodeId, origPier.streetNode, true, tide.lagoonLevelM, tide.passerelleDeployed);
       if (toPier) {
+        p.pendingMode = 'waterTaxi';
+        p.waitPierId = origPier.id;
+        p.destPierId = destPier.id;
+        if (toPier.length === 0) return this.handleWalkArrival(p, index, hour, tide);
+        p.path = toPier;
+        p.pathIdx = 0;
+        p.edgeProgressM = 0;
+        p.state = 'walking';
+        return false;
+      }
+    }
+
+    if (mode === 'vaporetto' && origPier && destPier && origPier.id !== destPier.id) {
+      const toPier = this.walkNet.findPath(p.nodeId, origPier.streetNode, true, tide.lagoonLevelM, tide.passerelleDeployed);
+      if (toPier) {
+        p.pendingMode = 'vaporetto';
         p.waitPierId = origPier.id;
         p.destPierId = destPier.id;
         p.path = toPier;
         p.pathIdx = 0;
         p.edgeProgressM = 0;
         p.state = toPier.length === 0 ? 'waiting-vaporetto' : 'walking';
-        return;
+        return false;
       }
     }
 
-    const path = this.walkNet.findPath(p.nodeId, destNode, tide.lagoonLevelM > 0.85, tide.lagoonLevelM);
-    if (path && path.length > 0) {
-      p.path = path;
+    if (walkPath && walkPath.length > 0) {
+      p.path = walkPath;
       p.pathIdx = 0;
       p.edgeProgressM = 0;
       p.state = 'walking';
     } else {
-      // Already at destination or unreachable fallback
       p.state = 'visiting';
       p.dwellRemainingS = this.rng.range(45, 160);
     }
+    return false;
   }
 
   private stepPorter(p: Person, dt: number, tide: TideSim): void {
@@ -391,22 +704,39 @@ export class PeopleSim {
       p.speedMs = 0;
       p.dwellRemainingS -= dt;
       if (p.dwellRemainingS > 0) return;
-      const task = this.economy.claimWharfTask(p.assignedWharfId ?? undefined);
+
+      // Only claim tasks whose wharf AND target business lie on the porter's walkable island component!
+      const task = this.economy.claimWharfTask(p.assignedWharfId ?? undefined, (t) => {
+        const w = this.marine.net.wharfById.get(t.wharfId);
+        const b = this.economy.byId.get(t.businessId);
+        if (!w || !b) return false;
+        return this.walkNet.sameIsland(p.nodeId, w.streetNode) && this.walkNet.sameIsland(w.streetNode, b.site.streetNode);
+      });
       if (!task) {
         p.dwellRemainingS = 12;
         return;
       }
-      p.cartTask = task;
       const wharf = this.marine.net.wharfById.get(task.wharfId);
-      const wharfNode = wharf && this.walkNet.component[wharf.streetNode] === this.centroComp ? wharf.streetNode : p.nodeId;
-      const path = this.walkNet.findPath(p.nodeId, wharfNode, tide.lagoonLevelM > 0.9, tide.lagoonLevelM);
-      if (path && path.length > 0) {
+      if (!wharf) {
+        this.economy.requeueWharfTask(task);
+        p.dwellRemainingS = 12;
+        return;
+      }
+      const path = this.walkNet.findPath(p.nodeId, wharf.streetNode, tide.lagoonLevelM > 0.85, tide.lagoonLevelM, tide.passerelleDeployed);
+      if (path === null) {
+        // Unreachable route: never pretend arrival — requeue task cleanly!
+        this.economy.requeueWharfTask(task);
+        p.dwellRemainingS = 15;
+        return;
+      }
+      p.cartTask = task;
+      if (path.length > 0) {
         p.path = path;
         p.pathIdx = 0;
         p.edgeProgressM = 0;
         p.state = 'porter-to-wharf';
       } else {
-        // Already standing at wharf: start pushing handcart to business!
+        // Confirmed p.nodeId === wharf.streetNode
         this.startPorterDeliveryLeg(p, tide);
       }
       return;
@@ -417,11 +747,22 @@ export class PeopleSim {
       if (p.state === 'porter-to-wharf') {
         this.startPorterDeliveryLeg(p, tide);
       } else if (p.state === 'porter-delivering' && p.cartTask) {
-        this.economy.completePorterDelivery(p.cartTask);
-        this.totalPorterDeliveries += 1;
-        p.cartTask = null;
-        p.state = 'porter-idle';
-        p.dwellRemainingS = 18;
+        const biz = this.economy.byId.get(p.cartTask.businessId);
+        if (biz && p.nodeId === biz.site.streetNode) {
+          this.economy.completePorterDelivery(p.cartTask);
+          this.totalPorterDeliveries += 1;
+          this.porterDeliveriesAtDoor += 1;
+          p.cartTask = null;
+          p.state = 'porter-idle';
+          p.dwellRemainingS = 18;
+        } else {
+          // Never complete away from business door: retain and retry routing!
+          this.porterDeliveriesWrongNode += 1;
+          this.economy.requeueWharfTask(p.cartTask);
+          p.cartTask = null;
+          p.state = 'porter-idle';
+          p.dwellRemainingS = 15;
+        }
       }
     }
   }
@@ -432,20 +773,39 @@ export class PeopleSim {
       return;
     }
     const biz = this.economy.byId.get(p.cartTask.businessId);
-    const destNode = biz && this.walkNet.component[biz.site.streetNode] === this.centroComp ? biz.site.streetNode : p.nodeId;
-    const path = this.walkNet.findPath(p.nodeId, destNode, tide.lagoonLevelM > 0.9, tide.lagoonLevelM);
-    if (path && path.length > 0) {
+    if (!biz) {
+      this.economy.requeueWharfTask(p.cartTask);
+      p.cartTask = null;
+      p.state = 'porter-idle';
+      return;
+    }
+    const path = this.walkNet.findPath(p.nodeId, biz.site.streetNode, tide.lagoonLevelM > 0.85, tide.lagoonLevelM, tide.passerelleDeployed);
+    if (path === null) {
+      // Failed route: NEVER complete remotely — requeue task cleanly!
+      this.economy.requeueWharfTask(p.cartTask);
+      p.cartTask = null;
+      p.state = 'porter-idle';
+      p.dwellRemainingS = 20;
+      return;
+    }
+    if (path.length > 0) {
       p.path = path;
       p.pathIdx = 0;
       p.edgeProgressM = 0;
       p.state = 'porter-delivering';
-    } else {
-      // Business right on wharf edge (e.g. Rialto Mercato!)
+    } else if (p.nodeId === biz.site.streetNode) {
+      // Literally standing at the exact business streetNode (e.g. Rialto Mercato directly on Rialto wharf!)
       this.economy.completePorterDelivery(p.cartTask);
       this.totalPorterDeliveries += 1;
+      this.porterDeliveriesAtDoor += 1;
       p.cartTask = null;
       p.state = 'porter-idle';
       p.dwellRemainingS = 18;
+    } else {
+      this.economy.requeueWharfTask(p.cartTask);
+      p.cartTask = null;
+      p.state = 'porter-idle';
+      p.dwellRemainingS = 15;
     }
   }
 
@@ -461,7 +821,7 @@ export class PeopleSim {
         : CONFIG.people.walkSpeedTouristMs;
 
     const edgeIdx = p.path[p.pathIdx];
-    const edge = this.walkNet.streets.edges[edgeIdx];
+    // Reads the symmetric Pass-1 edgeOccupancy snapshot (order-independent across all walkers on edge!)
     const mult = this.walkNet.speedMultiplier(edgeIdx, tide.lagoonLevelM, tide.passerelleDeployed, isPorter);
     p.speedMs = baseSpeed * mult;
     p.edgeProgressM += p.speedMs * dt;
@@ -485,34 +845,37 @@ export class PeopleSim {
       const by = this.walkNet.y(to);
       p.x = ax + (bx - ax) * t;
       p.y = ay + (by - ay) * t;
-      p.z = this.walkNet.elevationOnEdge(curIdx, curEdge.a === from ? t : 1 - t);
+      p.z = this.walkNet.elevationOnEdge(curIdx, curEdge.a === from ? t : 1 - t, tide.passerelleDeployed);
       p.heading = Math.atan2(by - ay, bx - ax);
-      this.walkNet.addOccupancy(curIdx);
     } else {
       p.x = this.walkNet.x(p.nodeId);
       p.y = this.walkNet.y(p.nodeId);
       p.z = this.walkNet.elev(p.nodeId);
-      // Use edge variable so unused check stays clean
-      void edge;
     }
   }
 
   step(secondsOfDay: number, dt: number, tide: TideSim): void {
     const hour = secondsOfDay / 3600;
+
+    // ---- Pass 1: Build symmetric, array-order-independent crowd occupancy snapshot ----------
     this.walkNet.clearOccupancy();
+    for (let i = 0; i < this.people.length; i += 1) {
+      const p = this.people[i];
+      if ((p.state === 'walking' || p.state === 'porter-to-wharf' || p.state === 'porter-delivering') && p.pathIdx < p.path.length) {
+        this.walkNet.addOccupancy(p.path[p.pathIdx]);
+      }
+    }
 
     // ---- Arrival waves of day-trippers through Santa Lucia, Piazzale Roma & Ferries --------
-    // Peaks between 08:30 and 13:30, responsive to weather & Venetian Access Fee!
     if (hour >= 7.0 && hour <= 16.5 && this.people.length < CONFIG.people.maxAgents) {
       const peakShape = Math.exp(-Math.pow((hour - 10.6) / 2.6, 2));
-      const dailyTarget = CONFIG.people.dailyDayTrippers * this.economy.dayTripperDemandMultiplier() * (0.55 + 0.45 * tide.weather.outdoorAppeal);
-      // Gaussian integral over 7..16.5h is ~4.6 hours (~16,560 s)
+      const dailyTarget =
+        CONFIG.people.dailyDayTrippers * this.economy.dayTripperDemandMultiplier() * (0.55 + 0.45 * tide.weather.outdoorAppeal);
       const ratePerS = (dailyTarget / 16_560) * peakShape;
       this.arrivalAccumulator += ratePerS * dt;
       const portals = this.layout.streets.portals.filter((pt) => this.walkNet.component[pt.streetNode] === this.centroComp);
       while (this.arrivalAccumulator >= 1 && this.people.length < CONFIG.people.maxAgents && portals.length > 0) {
         this.arrivalAccumulator -= 1;
-        // 55% rail (Santa Lucia), 25% bus (Piazzale Roma), 20% lagoon ferries
         const r = this.rng.next();
         const portal =
           r < 0.55
@@ -520,15 +883,15 @@ export class PeopleSim {
             : r < 0.8
               ? portals.find((pt) => pt.id === 'piazzale-roma') ?? portals[0]
               : this.rng.pick(portals);
-        const fee = this.economy.recordAccessFee();
         const tripper = this.spawnPerson('daytripper', portal.streetNode, portal.streetNode, portal.streetNode, {
           dwellRemainingS: 3,
         });
-        tripper.budgetEur = Math.max(10, tripper.budgetEur - fee);
+        const feeCents = this.economy.recordAccessFee(tripper.budgetCents);
+        if (feeCents > 0) this.debitWallet(tripper, feeCents);
       }
     }
 
-    // ---- Advance all people -----------------------------------------------------------------
+    // ---- Pass 2: Advance all people reading the frozen occupancy snapshot -------------------
     const vesselById = new Map<number, Vessel>();
     for (const v of this.marine.vessels) vesselById.set(v.id, v);
 
@@ -540,11 +903,10 @@ export class PeopleSim {
         continue;
       }
 
-      // Hunger & fatigue evolution
       p.hunger = clamp(p.hunger + dt * 0.000085, 0, 1);
       p.fatigue = clamp(p.fatigue + dt * (p.state === 'walking' ? 0.00009 : -0.00005), 0, 1);
 
-      if (p.state === 'riding-vaporetto') {
+      if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') {
         const boat = vesselById.get(p.ridingVesselId);
         if (boat) {
           p.x = boat.x;
@@ -559,15 +921,33 @@ export class PeopleSim {
         continue;
       }
 
+      if (p.state === 'waiting-taxi') {
+        p.speedMs = 0;
+        p.dwellRemainingS += dt;
+        const boat = vesselById.get(p.ridingVesselId);
+        if (!boat || boat.bookedPersonId !== p.id || p.dwellRemainingS > 600) {
+          if (boat && boat.bookedPersonId === p.id) {
+            this.marine.cancelTaxiBooking(boat, p.id);
+          }
+          p.ridingVesselId = -1;
+          p.pendingMode = 'walk';
+          p.waitPierId = null;
+          p.destPierId = null;
+          p.state = 'visiting';
+          p.dwellRemainingS = 10;
+        }
+        continue;
+      }
+
       if (p.state === 'waiting-vaporetto') {
         p.speedMs = 0;
         p.dwellRemainingS += dt;
-        // If waiting > 12 min (e.g. strike/reduced headway), walk instead
         if (p.dwellRemainingS > 720) {
           p.waitPierId = null;
           p.destPierId = null;
+          p.pendingMode = 'walk';
           p.dwellRemainingS = 0;
-          const path = this.walkNet.findPath(p.nodeId, this.targetNodeFor(p), tide.lagoonLevelM > 0.85, tide.lagoonLevelM);
+          const path = this.walkNet.findPath(p.nodeId, this.targetNodeFor(p), tide.lagoonLevelM > 0.78, tide.lagoonLevelM, tide.passerelleDeployed);
           if (path && path.length > 0) {
             p.path = path;
             p.pathIdx = 0;
@@ -585,7 +965,7 @@ export class PeopleSim {
         p.speedMs = 0;
         p.dwellRemainingS -= dt;
         if (p.dwellRemainingS <= 0) {
-          this.planNextGoal(p, hour, tide);
+          this.planNextGoal(p, i, hour, tide);
         }
         continue;
       }
@@ -593,53 +973,30 @@ export class PeopleSim {
       // Walking along street/bridge path
       this.advanceWalker(p, dt, tide, false);
       if (p.pathIdx >= p.path.length) {
-        // Arrived at intermediate pier to catch vaporetto?
-        if (p.waitPierId && p.destPierId) {
-          p.state = 'waiting-vaporetto';
-          p.dwellRemainingS = 0;
-          continue;
-        }
-
-        // Day-tripper departing Venice via portal?
-        if (p.goal === 'depart' && p.role === 'daytripper') {
-          this.people.splice(i, 1);
-          this.totalDeparted += 1;
-          continue;
-        }
-
-        // Arrived at a business! Execute real economic purchase
-        if (p.targetBizId) {
-          const biz = this.economy.byId.get(p.targetBizId);
-          if (biz) {
-            const paid = this.economy.serveCustomer(biz, this.marine);
-            if (paid > 0) {
-              p.budgetEur = Math.max(0, p.budgetEur - paid);
-              this.totalBusinessVisits += 1;
-              if (biz.site.kind === 'restaurant' || biz.site.kind === 'bacaro' || biz.site.kind === 'cafe' || biz.site.kind === 'market') {
-                p.hunger = Math.max(0, p.hunger - 0.55);
-              }
-            }
-            biz.currentCustomers += 1;
-          }
-        }
-
-        p.stopsDone += 1;
-        p.state = 'visiting';
-        p.dwellRemainingS =
-          p.goal === 'home'
-            ? this.rng.range(900, 2400)
-            : p.goal === 'restaurant' || p.goal === 'museum'
-              ? this.rng.range(900, 2100)
-              : this.rng.range(360, 1080);
+        this.handleWalkArrival(p, i, hour, tide);
       }
     }
   }
 
   checksum(): number {
-    let h = (Math.imul(this.totalSpawned, 2654435761) ^ Math.imul(this.totalDeparted, 1597334677) ^ Math.imul(this.totalPorterDeliveries, 73856093)) >>> 0;
-    for (let i = 0; i < this.people.length; i += 7) {
+    let h = (
+      Math.imul(this.totalSpawned, 2654435761) ^
+      Math.imul(this.totalDeparted, 1597334677) ^
+      Math.imul(this.totalPorterDeliveries, 73856093) ^
+      Math.imul(this.totalBuyerSpendCents, 2246822519) ^
+      this.rng.checksum()
+    ) >>> 0;
+    for (let i = 0; i < this.people.length; i += 1) {
       const p = this.people[i];
-      h = (h ^ Math.imul(Math.round(p.x * 10), 19349663) ^ Math.imul(Math.round(p.y * 10), 83492791)) >>> 0;
+      h = (
+        Math.imul(
+          h ^
+            Math.imul(Math.round(p.x * 10), 19349663) ^
+            Math.imul(Math.round(p.y * 10), 83492791) ^
+            (p.budgetCents + p.nodeId * 31 + p.pathIdx * 13 + STATE_CODES[p.state] * 97),
+          2654435761,
+        )
+      ) >>> 0;
     }
     return h >>> 0;
   }

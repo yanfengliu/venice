@@ -25,6 +25,14 @@ export type Models = ReadonlyMap<string, Model>;
 
 export function decodeModel(info: ModelInfo, data: ArrayBuffer): Model {
   const n = info.vertices;
+  if (!Number.isInteger(n) || n <= 0 || !Number.isInteger(info.triangles) || info.triangles <= 0) {
+    throw new Error(`Invalid model header for ${info.id}: vertices=${n}, triangles=${info.triangles}`);
+  }
+  const offset = Math.ceil((n * 6 + n) / 4) * 4;
+  const requiredBytes = offset + info.triangles * 6;
+  if (data.byteLength < requiredBytes) {
+    throw new Error(`Truncated model binary ${info.file}: expected >=${requiredBytes} bytes, got ${data.byteLength}`);
+  }
   const q = new Int16Array(data, 0, n * 3);
   const position = new Float32Array(n * 3);
   for (let i = 0; i < n; i += 1) {
@@ -33,8 +41,12 @@ export function decodeModel(info: ModelInfo, data: ArrayBuffer): Model {
     }
   }
   const slots = new Uint8Array(data, n * 6, n);
-  const offset = Math.ceil((n * 6 + n) / 4) * 4;
   const index = new Uint16Array(data.slice(offset, offset + info.triangles * 6));
+  for (let i = 0; i < index.length; i += 1) {
+    if (index[i] >= n) {
+      throw new Error(`Corrupt index in ${info.file}: index ${index[i]} >= vertex count ${n}`);
+    }
+  }
 
   const color = new Float32Array(n * 3);
   for (let i = 0; i < n; i += 1) {

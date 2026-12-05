@@ -45,9 +45,9 @@ const writeSection = (section: string, data: unknown): void => {
 };
 
 const land = buildLand(osm, manifest.bbox, log('land'));
-const streets = buildStreets(osm, land.bounds, log('streets'));
-const canals = buildCanals(osm, streets, land.bounds, log('canals'));
+const streets = buildStreets(osm, land.bounds, land.passerelle, log('streets'));
 const { west, east } = buildBuildings(osm, land.bounds, log('buildings'));
+const canals = buildCanals(osm, land, [...west, ...east], streets, log('canals'));
 const places = buildPlaces(osm, land, canals, streets, log('places'));
 
 writeSection('land', land);

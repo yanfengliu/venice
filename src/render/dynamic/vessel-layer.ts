@@ -54,7 +54,20 @@ export class VesselLayer {
     }
   }
 
-  update(vessels: readonly Vessel[], lagoonLevelM: number, nightStrength: number, animSeconds: number): readonly WakeEmitter[] {
+  renderedCount(): number {
+    let total = 0;
+    for (const mesh of this.meshes.values()) total += mesh.count;
+    return total;
+  }
+
+  update(
+    vessels: readonly Vessel[],
+    lagoonLevelM: number,
+    nightStrength: number,
+    animSeconds: number,
+    camX = 0,
+    camY = 0,
+  ): readonly WakeEmitter[] {
     const counts = new Map<VesselClass, number>();
     for (const k of this.meshes.keys()) counts.set(k, 0);
 
@@ -67,7 +80,7 @@ export class VesselLayer {
       }
     }
 
-    this.wakes.length = 0;
+    const candidates: { score: number; emitter: WakeEmitter }[] = [];
 
     for (const v of vessels) {
       const mesh = this.meshes.get(v.kind);
@@ -85,18 +98,31 @@ export class VesselLayer {
       mesh.setMatrixAt(idx, mat4);
       counts.set(v.kind, idx + 1);
 
-      // Emit live water shader wakes behind moving powered craft
-      if (v.groundSpeedMs > 0.8 && this.wakes.length < MAX_WAKES) {
-        const back = v.kind === 'vaporetto' ? 11 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 7 : 4.5;
+      // Collect directional Kelvin V-wake candidates and prioritize closest/strongest emitters to camera
+      if (v.groundSpeedMs > 0.8) {
+        const dx = Math.cos(v.heading);
+        const dy = Math.sin(v.heading);
+        const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
         const intensity = Math.min(1, v.wakeIntensity * 0.9 + (v.groundSpeedMs / 5.5) * 0.45);
-        this.wakes.push({
-          x: v.x - Math.cos(v.heading) * back,
-          y: v.y - Math.sin(v.heading) * back,
-          radius: v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9,
-          intensity,
+        const camDist = Math.hypot(v.x - camX, v.y - camY);
+        candidates.push({
+          score: intensity / (1 + camDist / 320),
+          emitter: {
+            x: v.x - dx * back,
+            y: v.y - dy * back,
+            dx,
+            dy,
+            radius: v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9,
+            intensity,
+          },
         });
       }
     }
+
+    candidates.sort((a, b) => b.score - a.score);
+    this.wakes.length = 0;
+    const limit = Math.min(MAX_WAKES, candidates.length);
+    for (let i = 0; i < limit; i += 1) this.wakes.push(candidates[i].emitter);
 
     for (const [kind, mesh] of this.meshes.entries()) {
       mesh.count = counts.get(kind) ?? 0;

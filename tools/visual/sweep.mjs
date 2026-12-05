@@ -154,8 +154,21 @@ try {
   if (!argv.includes('--no-perf')) {
     const perfPage = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
     perfPage.on('pageerror', (e) => errors.push(`pageerror (perf): ${e.message}`));
-    await perfPage.goto(`http://127.0.0.1:${port}/?t=11:30`);
+    // Build realistic peak midday tourism workload (08:30 -> 13:30) before measuring peak GPU FPS!
+    await perfPage.goto(`http://127.0.0.1:${port}/?t=08:30`);
     await perfPage.waitForFunction(() => window.__venice?.ready === true, null, { timeout: 120_000 });
+    await perfPage.evaluate(() => window.advanceTime(5 * 3600 * 1000));
+    await perfPage.waitForTimeout(250);
+    const workload = await perfPage.evaluate(() => {
+      const st = JSON.parse(window.render_game_to_text());
+      return { activePeople: st.activePeople, vesselsUnderway: st.vesselsUnderway, rendered: window.__venice.renderedInstances() };
+    });
+    console.log(
+      `  perf peak workload: ${workload.activePeople} people (${workload.rendered.people} drawn), ${workload.vesselsUnderway} boats underway (${workload.rendered.vessels} drawn)`,
+    );
+    if (workload.activePeople < 1500) {
+      errors.push(`perf workload below peak target: ${workload.activePeople} people (< 1500)`);
+    }
     const LIMITS = { 1: 45, 60: 20 };
     for (const id of ['overview', 'san-marco', 'rialto', 'salute']) {
       await perfPage.click(`[data-preset="${id}"]`);
@@ -183,7 +196,7 @@ try {
         );
         const fps = Math.round(measured.fps * 10) / 10;
         const pass = fps >= LIMITS[speed];
-        perf.push({ view: id, speed, fps, longestMs: Math.round(measured.longest), pass });
+        perf.push({ view: id, speed, fps, longestMs: Math.round(measured.longest), activePeople: workload.activePeople, pass });
         console.log(`  perf ${id} @ ${speed}×: ${fps} fps (longest ${Math.round(measured.longest)} ms)${pass ? '' : ' BELOW LIMIT'}`);
         if (!pass) errors.push(`slow: ${id} at ${speed}× drew ${fps} fps (< ${LIMITS[speed]})`);
       }

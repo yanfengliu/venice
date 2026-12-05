@@ -56,13 +56,23 @@ async function start(): Promise<void> {
   const stage = new Stage({ canvas, preserveDrawingBuffer: params.has('capture') });
   const camera = new MapCamera(stage.camera, canvas);
 
-  const modelsPromise: Promise<Models> = loadModels().catch((err: unknown) => {
-    console.warn(`Models failed to load: ${err instanceof Error ? err.message : String(err)}`);
-    return new Map();
-  });
-
-  const { layout, provenance } = await loadLayout((done, total) => setProgress((done / total) * 0.5, 'Loading Venice OSM geometry…'));
-  const models = await modelsPromise;
+  let layout;
+  let provenance;
+  let models: Models;
+  try {
+    const modelsPromise = loadModels();
+    const loaded = await loadLayout((done, total) => setProgress((done / total) * 0.5, 'Loading Venice OSM geometry…'));
+    layout = loaded.layout;
+    provenance = loaded.provenance;
+    models = await modelsPromise;
+    if (models.size === 0) throw new Error('No 3D models loaded from public/models/index.json');
+  } catch (err: unknown) {
+    stage.dispose();
+    const msg = err instanceof Error ? err.message : String(err);
+    setProgress(0, `Failed to load Venice assets: ${msg}`);
+    loading.classList.remove('is-hidden');
+    throw err;
+  }
   setProgress(0.68, 'Building palazzi, canals, bridges & lagoon water…');
   await nextFrame();
 
@@ -187,7 +197,7 @@ async function start(): Promise<void> {
   setPanel(activePanel);
 
   camera.onClick = (clientX, clientY) => {
-    const picked = pickEntity(sim, stage.camera, clientX, clientY, canvas.clientWidth, canvas.clientHeight);
+    const picked = pickEntity(sim, stage.camera, clientX, clientY, canvas.clientWidth, canvas.clientHeight, world.occluders);
     selectAndFrame(picked, false);
   };
 
@@ -288,6 +298,12 @@ async function start(): Promise<void> {
       calls: stage.renderer.info.render.calls,
       triangles: stage.renderer.info.render.triangles,
     }),
+    renderedInstances: () => ({
+      vessels: vesselLayer.renderedCount(),
+      ...peopleLayer.renderedCount(),
+    }),
+    pickAt: (clientX: number, clientY: number) =>
+      pickEntity(sim, stage.camera, clientX, clientY, canvas.clientWidth, canvas.clientHeight, world.occluders),
   };
 
   setProgress(1, 'Ready');
@@ -318,7 +334,7 @@ async function start(): Promise<void> {
     const v = camera.view();
     stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, dt);
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
-    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds);
+    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y);
     peopleLayer.update(sim.people.people, animSeconds);
     world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
     stage.renderer.render(stage.scene, stage.camera);

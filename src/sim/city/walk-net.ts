@@ -1,5 +1,6 @@
-// Walkable Venetian street & bridge network: indexed adjacency, fast A* with route caching,
-// per-edge live pedestrian density tracking and Acqua Alta flooding speed/cost penalties.
+// Walkable Venetian street & bridge network: indexed adjacency, tide-keyed A* route caching,
+// order-independent per-edge pedestrian density tracking, shared bridge/passerelle elevations
+// and Acqua Alta flooding speed/cost penalties.
 
 import type { StreetEdge, Streets } from '../../shared/layout.ts';
 import { crowdSpeedFactor } from '../behaviour/crowd.ts';
@@ -11,14 +12,19 @@ export interface WalkAdjEdge {
   edge: StreetEdge;
 }
 
+/** Raised timber passerelle walkway elevation (must match src/render/static/ground.ts DECK_H). */
+export const PASSERELLE_DECK_M = 1.48;
+
 export class WalkNet {
   readonly streets: Streets;
   readonly nodeCount: number;
   readonly adj: readonly (readonly WalkAdjEdge[])[];
-  /** Number of active walkers currently occupying each edge (updated every sim tick). */
+  /** Number of active walkers currently occupying each edge (snapshotted before movement each tick). */
   readonly edgeOccupancy: Int32Array;
-  /** Connected component ID per node so we know instantly if a destination needs a vaporetto (e.g. Giudecca). */
+  /** Connected component ID per node so we know instantly if a destination needs a boat. */
   readonly component: Int32Array;
+  /** Real rendered bridge arch height matched to each street bridge edge (0 for non-bridges). */
+  readonly edgeBridgeArch: Float32Array;
   private readonly routeCache = new Map<string, number[] | null>();
 
   constructor(streets: Streets) {
@@ -31,6 +37,27 @@ export class WalkNet {
     });
     this.adj = adj;
     this.edgeOccupancy = new Int32Array(streets.edges.length);
+
+    // Match every street bridge edge to its rendered BridgeData arch height so pedestrians walk on the exact deck!
+    this.edgeBridgeArch = new Float32Array(streets.edges.length);
+    for (let i = 0; i < streets.edges.length; i += 1) {
+      const e = streets.edges[i];
+      if (e.kind !== 'bridge') continue;
+      const mx = (this.x(e.a) + this.x(e.b)) * 0.5;
+      const my = (this.y(e.a) + this.y(e.b)) * 0.5;
+      let bestArch = 2.0;
+      let bestD = 32;
+      for (const br of streets.bridges) {
+        const bx = (br.x0 + br.x1) * 0.5;
+        const by = (br.y0 + br.y1) * 0.5;
+        const d = Math.hypot(mx - bx, my - by);
+        if (d < bestD) {
+          bestD = d;
+          bestArch = br.arch;
+        }
+      }
+      this.edgeBridgeArch[i] = bestArch;
+    }
 
     // Precompute connected components for instant reachability checks
     this.component = new Int32Array(this.nodeCount).fill(-1);
@@ -75,6 +102,22 @@ export class WalkNet {
     if (edgeIdx >= 0 && edgeIdx < this.edgeOccupancy.length) this.edgeOccupancy[edgeIdx] += 1;
   }
 
+  /** Whether edge `edgeIdx` has unprotected standing Acqua Alta water at current tide. */
+  isEdgeUnprotectedFlood(edgeIdx: number, lagoonLevelM: number, passerelleDeployed: boolean): boolean {
+    const edge = this.streets.edges[edgeIdx];
+    if (edge.kind === 'bridge') return false;
+    if (lagoonLevelM <= edge.elevation + 0.04) return false;
+    return !(passerelleDeployed && edge.passerella);
+  }
+
+  /** Whether any link along `path` has unprotected standing water at current tide. */
+  pathHasUnprotectedFlood(path: readonly number[], lagoonLevelM: number, passerelleDeployed: boolean): boolean {
+    for (let i = 0; i < path.length; i += 1) {
+      if (this.isEdgeUnprotectedFlood(path[i], lagoonLevelM, passerelleDeployed)) return true;
+    }
+    return false;
+  }
+
   /** Effective speed multiplier along an edge given crowding, Acqua Alta, passerelle and handcart load. */
   speedMultiplier(edgeIdx: number, lagoonLevelM: number, passerelleDeployed: boolean, isPorter: boolean): number {
     const edge = this.streets.edges[edgeIdx];
@@ -93,21 +136,28 @@ export class WalkNet {
     }
 
     // Acqua Alta flooding: wading slows walkers unless raised passerelle are deployed on this link
-    if (lagoonLevelM > edge.elevation + 0.04) {
-      if (!(passerelleDeployed && edge.passerella)) {
-        mult *= CONFIG.people.floodWadeFactor;
-      }
+    if (this.isEdgeUnprotectedFlood(edgeIdx, lagoonLevelM, passerelleDeployed)) {
+      mult *= CONFIG.people.floodWadeFactor;
     }
 
     return mult;
   }
 
-  /** Fast A* path returning sequence of edge indices from startNode to endNode (or null if disconnected). */
-  findPath(startNode: number, endNode: number, avoidFlood = false, lagoonLevelM = 0.35): number[] | null {
+  /** Fast complete A* path returning sequence of edge indices from startNode to endNode (or null if disconnected).
+   *  Cache key includes discretized 10 cm tide band and passerelle state so Acqua Alta costs never go stale. */
+  findPath(
+    startNode: number,
+    endNode: number,
+    avoidFlood = false,
+    lagoonLevelM = 0.35,
+    passerelleDeployed = false,
+  ): number[] | null {
     if (startNode === endNode) return [];
     if (!this.sameIsland(startNode, endNode)) return null;
 
-    const cacheKey = avoidFlood && lagoonLevelM > 0.85 ? `f:${startNode}:${endNode}` : `${startNode}:${endNode}`;
+    const tideBand = avoidFlood && lagoonLevelM > 0.78 ? Math.floor(lagoonLevelM * 10) : 0;
+    const passBit = tideBand > 0 && passerelleDeployed ? 1 : 0;
+    const cacheKey = `${tideBand}:${passBit}:${startNode}:${endNode}`;
     const cached = this.routeCache.get(cacheKey);
     if (cached !== undefined) return cached;
 
@@ -160,8 +210,9 @@ export class WalkNet {
       return top;
     };
 
+    // Budget exceeds total Venice street node count (8,387) so valid same-island routes ALWAYS resolve!
     let expanded = 0;
-    const MAX_EXPAND = 2600;
+    const MAX_EXPAND = n + 64;
     while (heapN.length > 0 && expanded < MAX_EXPAND) {
       const u = pop();
       if (visited[u]) continue;
@@ -172,7 +223,9 @@ export class WalkNet {
       for (const a of this.adj[u]) {
         if (visited[a.to]) continue;
         let cost = a.edge.length;
-        if (avoidFlood && lagoonLevelM > a.edge.elevation + 0.04 && !a.edge.passerella) cost *= 2.8;
+        if (tideBand > 0 && this.isEdgeUnprotectedFlood(a.edgeIdx, lagoonLevelM, passerelleDeployed)) {
+          cost *= 2.8;
+        }
         const nd = du + cost;
         if (nd < dist[a.to]) {
           dist[a.to] = nd;
@@ -195,16 +248,22 @@ export class WalkNet {
       path.reverse();
     }
 
-    if (this.routeCache.size > 4500) this.routeCache.clear();
+    if (this.routeCache.size > 6000) this.routeCache.clear();
     this.routeCache.set(cacheKey, path);
     return path;
   }
 
-  /** Edge bridge arch lift at interpolation t in [0, 1] for 3D pedestrian elevation. */
-  elevationOnEdge(edgeIdx: number, t: number): number {
+  /** Shared 3D walking surface elevation matching rendered bridge arches and deployed Acqua Alta passerelle. */
+  elevationOnEdge(edgeIdx: number, t: number, passerelleDeployed = false): number {
     const e = this.streets.edges[edgeIdx];
     const base = this.elev(e.a) * (1 - t) + this.elev(e.b) * t;
-    if (e.kind === 'bridge') return base + 4 * t * (1 - t) * 2.0;
+    if (e.kind === 'bridge') {
+      const arch = this.edgeBridgeArch[edgeIdx] || 2.0;
+      return base + 0.25 + 4 * t * (1 - t) * arch;
+    }
+    if (passerelleDeployed && e.passerella) {
+      return Math.max(base, PASSERELLE_DECK_M);
+    }
     return base;
   }
 }

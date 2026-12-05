@@ -63,4 +63,32 @@ describe('Venice tide, MOSE and Acqua Alta physics', () => {
     expect(highClear).toBeLessThan(lowClear - 0.4);
     expect(high.availableClearance(99)).toBe(99);
   });
+
+  it('freezes lagoon exchange and tidal current when MOSE barriers are manually raised even on a non-flood Bora day (F16)', () => {
+    const lowered = new TideSim(0, 'bora', 'lowered');
+    const raised = new TideSim(0, 'bora', 'raised');
+    let maxDiff = 0;
+    let raisedMaxCurrent = 0;
+    let loweredMaxCurrent = 0;
+    const startRaisedLevel = raised.lagoonLevelM;
+    let maxRaisedDrift = 0;
+
+    for (let t = 1; t <= 12 * 3600; t += 60) {
+      lowered.step(t, 60);
+      raised.step(t, 60);
+      maxDiff = Math.max(maxDiff, Math.abs(lowered.lagoonLevelM - raised.lagoonLevelM));
+      if (t > 2400) {
+        // After the 22-minute barrier raise completes, lagoon stays sealed and inlet current vanishes
+        raisedMaxCurrent = Math.max(raisedMaxCurrent, Math.abs(raised.currentSpeedMs));
+      }
+      loweredMaxCurrent = Math.max(loweredMaxCurrent, Math.abs(lowered.currentSpeedMs));
+      maxRaisedDrift = Math.max(maxRaisedDrift, Math.abs(raised.lagoonLevelM - startRaisedLevel));
+    }
+
+    expect(raised.moseElevation).toBeCloseTo(1, 3);
+    expect(maxDiff).toBeGreaterThan(0.25);
+    expect(maxRaisedDrift).toBeLessThan(0.15);
+    expect(loweredMaxCurrent).toBeGreaterThan(0.2);
+    expect(raisedMaxCurrent).toBeLessThan(0.02);
+  });
 });

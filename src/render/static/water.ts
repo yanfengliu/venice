@@ -10,7 +10,10 @@ export const MAX_WAKES = 48;
 export interface WakeEmitter {
   x: number;
   y: number;
-  /** Wake radius/spread in metres. */
+  /** Unit forward heading in map coords (+x east, +y north). */
+  dx: number;
+  dy: number;
+  /** Wake trail length/spread scale in metres. */
   radius: number;
   /** Normalized intensity 0..1 from vessel wake energy. */
   intensity: number;
@@ -54,6 +57,7 @@ const FRAG = /* glsl */ `
   uniform vec3 uFogColor;
   uniform float uFogDensity;
   uniform vec4 uWakes[${MAX_WAKES}];
+  uniform vec2 uWakeDirs[${MAX_WAKES}];
 
   varying vec3 vWorldPos;
 
@@ -89,21 +93,31 @@ const FRAG = /* glsl */ `
     vec2 mapPos = vec2(vWorldPos.x, -vWorldPos.z);
     vec3 N = waveNormal(mapPos, uTime, uCurrent, uWind, uWaveHeight);
 
-    // Dynamic boat wakes (white foam ring + wave normal kick)
+    // Dynamic directional Kelvin V-wakes (diverging ~19.5° V-arms + turbulent stern wash)
     float foam = 0.0;
     for (int i = 0; i < ${MAX_WAKES}; i += 1) {
       vec4 wk = uWakes[i];
       if (wk.w <= 0.001) continue;
       vec2 d = mapPos - wk.xy;
-      float r = length(d);
-      if (r < wk.z + 10.0) {
-        float ring = exp(-pow((r - wk.z * 0.55) / max(2.2, wk.z * 0.32), 2.0));
-        float wave = sin(r * 1.5 - uTime * 5.2) * ring * wk.w;
-        foam += ring * wk.w * 0.52;
-        if (r > 0.2) {
-          vec2 dir = d / r;
-          N = normalize(N + vec3(dir.x * wave * 0.35, 0.0, -dir.y * wave * 0.35));
-        }
+      float trailLen = wk.z * 3.4;
+      if (dot(d, d) > trailLen * trailLen) continue;
+      vec2 fwd = uWakeDirs[i];
+      vec2 side = vec2(fwd.y, -fwd.x);
+      float along = -dot(d, fwd); // positive astern behind vessel
+      if (along < -2.0 || along > trailLen) continue;
+      float across = abs(dot(d, side));
+      float decay = exp(-max(0.0, along) / max(5.0, wk.z * 1.45)) * smoothstep(-2.0, 2.0, along);
+      // Diverging Kelvin V-arms at half-angle arctan(0.355) ~= 19.5 deg
+      float armOffset = 1.2 + max(0.0, along) * 0.355;
+      float armBand = exp(-pow((across - armOffset) / max(1.3, 1.0 + along * 0.055), 2.0));
+      // Turbulent propeller stern wash directly astern
+      float sternWash = exp(-pow(across / max(1.4, wk.z * 0.16), 2.0)) * exp(-max(0.0, along) / max(4.0, wk.z * 0.9));
+      float pattern = (armBand * 0.85 + sternWash * 0.65) * decay * wk.w;
+      foam += pattern * 0.56;
+      if (pattern > 0.01) {
+        float wave = sin(along * 1.15 - across * 1.8 - uTime * 5.2) * pattern;
+        vec2 outDir = side * sign(dot(d, side));
+        N = normalize(N + vec3(outDir.x * wave * 0.42, 0.0, -outDir.y * wave * 0.42));
       }
     }
 
@@ -158,15 +172,14 @@ const FRAG = /* glsl */ `
 
 export function createWaterLayer(): WaterLayer {
   const wakesData: THREE.Vector4[] = Array.from({ length: MAX_WAKES }, () => new THREE.Vector4(0, 0, 1, 0));
+  const wakeDirsData: THREE.Vector2[] = Array.from({ length: MAX_WAKES }, () => new THREE.Vector2(1, 0));
 
   const material = new THREE.ShaderMaterial({
     vertexShader: VERT,
     fragmentShader: FRAG,
     transparent: false,
     depthWrite: true,
-    polygonOffset: true,
-    polygonOffsetFactor: 2,
-    polygonOffsetUnits: 6,
+    polygonOffset: false,
     uniforms: {
       uTime: { value: 0 },
       uCurrent: { value: new THREE.Vector2(0, 0) },
@@ -179,6 +192,7 @@ export function createWaterLayer(): WaterLayer {
       uFogColor: { value: new THREE.Color(0xb8cde0) },
       uFogDensity: { value: 0.00005 },
       uWakes: { value: wakesData },
+      uWakeDirs: { value: wakeDirsData },
     },
   });
 
@@ -211,9 +225,11 @@ export function createWaterLayer(): WaterLayer {
       for (let i = 0; i < count; i += 1) {
         const w = wakes![i];
         wakesData[i].set(w.x, w.y, w.radius, w.intensity);
+        wakeDirsData[i].set(w.dx, w.dy);
       }
       for (let i = count; i < MAX_WAKES; i += 1) {
         wakesData[i].set(0, 0, 1, 0);
+        wakeDirsData[i].set(1, 0);
       }
     },
   };

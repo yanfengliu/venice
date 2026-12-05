@@ -114,8 +114,9 @@ export function buildBuildings(
     if (area < 18 || area > 55_000) return;
     const [cx, cy] = ringCentroid(ring);
     if (cx < bounds[0] - 40 || cx > bounds[2] + 40 || cy < bounds[1] - 40 || cy > bounds[3] + 40) return;
-    // Skip raw OSM shop polygons sitting directly on Ponte di Rialto (rendered as part of our bespoke Rialto bridge)
-    if (Math.hypot(cx - rialtoCenter[0], cy - rialtoCenter[1]) < 24 && area < 350) return;
+    // Skip bridge-mounted buildings (e.g. Ponte di Rialto arcade shops drawn as part of our bespoke Rialto bridge)
+    if (tags.building === 'bridge' || tags.bridge === 'yes') return;
+    if (Math.hypot(cx - rialtoCenter[0], cy - rialtoCenter[1]) < 28 && area < 1500) return;
 
     const tol = area > 400 ? 0.7 : 0.45;
     const simple = simplifyRing(ring, tol);

@@ -148,13 +148,19 @@ export class CanalNet {
     return route;
   }
 
-  /** Sample position and heading along a directed canal edge with optional starboard lane offset. */
+  /** Sample position and smooth chord-averaged heading along a directed canal edge with starboard lane offset.
+   *  Using a smooth chord tangent over ±10 m eliminates discontinuous lateral jumps at polyline corners. */
   sampleDirected(de: DirectedEdge, sAlong: number, starboardOffsetM: number): { x: number; y: number; heading: number } {
     const pts = de.edge.pts;
     const len = de.edge.length;
     const rawS = de.reversed ? Math.max(0, len - sAlong) : Math.min(len, sAlong);
     const sample = alongFlatPolyline(pts, rawS);
-    const heading = de.reversed ? Math.atan2(-Math.sin(sample.heading), -Math.cos(sample.heading)) : sample.heading;
+    const pBack = alongFlatPolyline(pts, Math.max(0, rawS - 10));
+    const pFwd = alongFlatPolyline(pts, Math.min(len, rawS + 10));
+    const dx = pFwd.x - pBack.x;
+    const dy = pFwd.y - pBack.y;
+    const rawH = dx * dx + dy * dy > 1e-4 ? Math.atan2(dy, dx) : sample.heading;
+    const heading = de.reversed ? Math.atan2(-Math.sin(rawH), -Math.cos(rawH)) : rawH;
     // Starboard (right-hand side of vessel travel) in map coordinates (+x east, +y north): (sin(h), -cos(h))
     const sx = Math.sin(heading);
     const sy = -Math.cos(heading);

@@ -4,6 +4,7 @@
 
 import * as THREE from 'three';
 import { ringCentroid, type Vec2 } from '../../shared/geo.ts';
+import { pointInFlatRing } from '../../shared/geo.ts';
 import type { BuildingData } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import { MeshBuilder, fillFlatPolygon, mixRgb, rgb, tint, type RGB } from '../builder.ts';
@@ -249,7 +250,19 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
       const ridgeLift = Math.min(3.4, Math.max(1.2, Math.min(rx, ry) * 0.28));
       const poly = b.poly;
       const n = poly.length;
-      if (n <= 24) {
+      // Only fan to centroid if footprint is strictly star-shaped from (cx, cy) (zero inverted/outside triangles)
+      let starShaped = n <= 24 && pointInFlatRing(cx, cy, poly);
+      if (starShaped) {
+        for (let i = 0; i < n; i += 2) {
+          const j = (i + 2) % n;
+          const cross = (poly[j] - poly[i]) * (cy - poly[i + 1]) - (poly[j + 1] - poly[i + 1]) * (cx - poly[i]);
+          if (cross <= 1e-4) {
+            starShaped = false;
+            break;
+          }
+        }
+      }
+      if (starShaped) {
         // Fan triangles to centroid for crisp pitched terracotta roof
         for (let i = 0; i < n; i += 2) {
           const j = (i + 2) % n;

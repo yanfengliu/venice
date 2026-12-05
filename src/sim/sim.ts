@@ -52,10 +52,12 @@ export class Sim {
     let peopleRef: PeopleSim | null = null;
     const marineCb: MarineCallbacks = {
       onVaporettoDock: (vessel, pierId) => peopleRef?.onVaporettoDocked(vessel, pierId),
-      onCargoDelivered: (_vessel, wharfId, orders) => this.economy.onBargeDeliveredToWharf(wharfId, orders),
+      onCargoLoaded: (_vessel, _originWharfId, orders) => this.economy.onBargeLoadedAtOrigin(orders),
+      onCargoDelivered: (_vessel, destWharfId, orders) => this.economy.onBargeDeliveredToWharf(destWharfId, orders),
       onWasteCollected: (_vessel, _wharfId, bins) => this.economy.recordWasteHauled(bins),
-      onGondolaRideComplete: (_vessel, fare) => this.economy.recordGondolaFare(fare),
-      onTaxiRideComplete: (_vessel, fare) => this.economy.recordTaxiFare(fare),
+      onTaxiPickup: (vessel, personId) => peopleRef?.onTaxiPickup(vessel, personId),
+      onTaxiDropoff: (vessel, personId, nodeId, fare) => peopleRef?.onTaxiDropoff(vessel, personId, nodeId, fare),
+      onGondolaDropoff: (vessel, personId, nodeId, fare) => peopleRef?.onGondolaDropoff(vessel, personId, nodeId, fare),
       onSpeedFine: (_vessel, fine) => this.economy.recordSpeedFine(fine),
       onWakeErosion: (cost) => this.economy.recordWakeErosion(cost),
       onLog: (text) => this.log(text),
@@ -126,12 +128,12 @@ export class Sim {
 
   checksum(): number {
     return (
-      this.tide.checksum() ^
-      this.marine.checksum() ^
-      this.people.checksum() ^
-      this.economy.checksum() ^
-      this.rng.checksum() ^
-      Math.imul(this.steps, 2654435761)
+      Math.imul(this.tide.checksum(), 2654435761) ^
+      Math.imul(this.marine.checksum(), 1597334677) ^
+      Math.imul(this.people.checksum(), 2246822519) ^
+      Math.imul(this.economy.checksum(), 3266489917) ^
+      Math.imul(this.rng.checksum(), 668265263) ^
+      Math.imul(this.steps, 73856093)
     ) >>> 0;
   }
 }

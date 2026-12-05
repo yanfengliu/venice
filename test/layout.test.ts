@@ -2,6 +2,8 @@
 // footbridges, iconic landmarks, businesses and OpenStreetMap ODbL provenance.
 
 import { describe, expect, it } from 'vitest';
+import { alongFlatPolyline, closestOnSegment, pointInFlatRing } from '../src/shared/geo.ts';
+import { CONFIG } from '../src/sim/config.ts';
 import { MeshBuilder, ribbonPolyline, rgb } from '../src/render/builder.ts';
 import { loadDiskLayout, loadProvenance } from './helpers/layout.ts';
 
@@ -104,6 +106,84 @@ describe('Venice OSM layout', async () => {
     const kinds = new Set(businesses.map((b) => b.kind));
     for (const req of ['hotel', 'restaurant', 'bacaro', 'cafe', 'market', 'artisan', 'grocery', 'museum', 'hospital'] as const) {
       expect(kinds.has(req)).toBe(true);
+    }
+
+    // F29: stratified coverage across ALL 7 historic Venetian sestieri (no west-to-east truncation)
+    for (const sestiere of ['san-marco', 'san-polo', 'santa-croce', 'dorsoduro', 'cannaregio', 'castello', 'giudecca'] as const) {
+      const inSest = businesses.filter((b) => b.sestiere === sestiere);
+      expect(inSest.filter((b) => b.kind === 'restaurant').length).toBeGreaterThanOrEqual(3);
+      expect(inSest.filter((b) => b.kind === 'cafe' || b.kind === 'bacaro').length).toBeGreaterThanOrEqual(3);
+      expect(inSest.filter((b) => b.kind === 'hotel').length).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it('keeps every canal centerline and starboard/port travel lane clear of all building footprints (F0)', () => {
+    const bBoxes = layout.buildings.map((b) => {
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      for (let i = 0; i < b.poly.length; i += 2) {
+        const x = b.poly[i];
+        const y = b.poly[i + 1];
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+      return { poly: b.poly, x0, y0, x1, y1 };
+    });
+    const hitsBuilding = (x: number, y: number): boolean => {
+      for (const bb of bBoxes) {
+        if (x < bb.x0 || x > bb.x1 || y < bb.y0 || y > bb.y1) continue;
+        if (pointInFlatRing(x, y, bb.poly)) return true;
+      }
+      return false;
+    };
+
+    let hits = 0;
+    let narrowSpines = 0;
+    for (const e of layout.canals.edges) {
+      if ((e.kind === 'grand' || e.kind === 'giudecca' || e.kind === 'main') && e.width < 18.5) {
+        narrowSpines += 1;
+      }
+      const off = e.kind === 'rio' || e.width < 18.5 ? 0 : Math.min(8.5, e.width * 0.5 * CONFIG.marine.laneOffsetFraction);
+      const steps = Math.max(4, Math.ceil(e.length / 4));
+      for (let s = 0; s <= steps; s += 1) {
+        const distS = (s / steps) * e.length;
+        const sample = alongFlatPolyline(e.pts, distS);
+        const pB = alongFlatPolyline(e.pts, Math.max(0, distS - 10));
+        const pF = alongFlatPolyline(e.pts, Math.min(e.length, distS + 10));
+        const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
+        const sx = Math.sin(h);
+        const sy = -Math.cos(h);
+        if (
+          hitsBuilding(sample.x, sample.y) ||
+          (off > 0 && (hitsBuilding(sample.x + sx * off, sample.y + sy * off) || hitsBuilding(sample.x - sx * off, sample.y - sy * off)))
+        ) {
+          hits += 1;
+        }
+      }
+    }
+    expect(hits).toBe(0);
+    expect(narrowSpines).toBe(0);
+  });
+
+  it('aligns every passerella-tagged street edge with a rendered land.passerelle corridor (F20)', () => {
+    const passEdges = layout.streets.edges.filter((e) => e.passerella);
+    expect(passEdges.length).toBeGreaterThanOrEqual(12);
+    const { nodes } = layout.streets;
+    for (const e of passEdges) {
+      const mx = (nodes[e.a * 3] + nodes[e.b * 3]) * 0.5;
+      const my = (nodes[e.a * 3 + 1] + nodes[e.b * 3 + 1]) * 0.5;
+      let best = Infinity;
+      for (const route of layout.land.passerelle) {
+        for (let i = 2; i < route.length; i += 2) {
+          const d = closestOnSegment([mx, my], [route[i - 2], route[i - 1]], [route[i], route[i + 1]]).distance;
+          if (d < best) best = d;
+        }
+      }
+      expect(best).toBeLessThanOrEqual(9.0);
     }
   });
 

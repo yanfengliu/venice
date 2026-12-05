@@ -2,9 +2,10 @@
 // Cannaregio Canal, Bacino di San Marco, Lagoon channels and internal rii), ACTV vaporetto piers,
 // gondola stazi, traghetti, logistics wharves, bricole and Grand Canal mooring poles.
 
-import { closestOnSegment, dist, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
-import type { BridgeData, CanalEdge, CanalKind, CanalNode, Canals, Pier, Stazio, Streets, Wharf } from '../../src/shared/layout.ts';
+import { alongFlatPolyline, closestOnSegment, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
+import type { BridgeData, BuildingData, CanalEdge, CanalKind, CanalNode, Canals, Land, Pier, Stazio, Streets, Wharf } from '../../src/shared/layout.ts';
 import { sestiereAt } from '../../src/shared/sestieri.ts';
+import { CONFIG } from '../../src/sim/config.ts';
 import type { OsmData } from './lib/osm.ts';
 import { flat } from './land.ts';
 
@@ -17,7 +18,7 @@ function classifyCanal(name: string | undefined, isFerry: boolean, pts: readonly
   if (lower.includes('canal grande') || lower.includes('canale grande')) {
     return { kind: 'grand', width: 46, depth: 5.0, speedLimit: 1.95 }; // 7 km/h real Venice Grand Canal limit
   }
-  if (lower.includes('giudecca') || lower.includes('bacino') || lower.includes('san marco')) {
+  if (lower.includes('giudecca') || lower.includes('bacino di san marco') || lower.includes('bacino san marco')) {
     return { kind: 'giudecca', width: 150, depth: 11.0, speedLimit: 3.1 }; // 11 km/h
   }
   if (lower.includes('cannaregio') || lower.includes('rio nuovo') || lower.includes('scomenzera')) {
@@ -58,7 +59,437 @@ function nearestStreetNode(streets: Streets, x: number, y: number): number {
   return best;
 }
 
-export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, number, number, number], log: (line: string) => void): Canals {
+interface BBoxPoly {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  ring: readonly number[];
+}
+
+function makeBBoxPoly(ring: readonly number[]): BBoxPoly {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < ring.length; i += 2) {
+    if (ring[i] < minX) minX = ring[i];
+    if (ring[i] > maxX) maxX = ring[i];
+    if (ring[i + 1] < minY) minY = ring[i + 1];
+    if (ring[i + 1] > maxY) maxY = ring[i + 1];
+  }
+  return { minX, maxX, minY, maxY, ring };
+}
+
+function pointNearRing(x: number, y: number, poly: BBoxPoly, pad: number): boolean {
+  if (x < poly.minX - pad || x > poly.maxX + pad || y < poly.minY - pad || y > poly.maxY + pad) return false;
+  if (pointInFlatRing(x, y, poly.ring)) return true;
+  if (pad <= 0) return false;
+  const r = poly.ring;
+  const padSq = pad * pad;
+  for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+    const ax = r[j];
+    const ay = r[j + 1];
+    const bx = r[i];
+    const by = r[i + 1];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const l2 = dx * dx + dy * dy;
+    const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+    const px = ax + dx * t - x;
+    const py = ay + dy * t - y;
+    if (px * px + py * py <= padSq) return true;
+  }
+  return false;
+}
+
+export function buildCanals(
+  osm: OsmData,
+  land: Land,
+  buildings: readonly BuildingData[],
+  streets: Streets,
+  log: (line: string) => void,
+): Canals {
+  const bounds = land.bounds;
+
+  // ---- Spatial acceleration over all 6,224 building footprints and land/water polygons ----
+  const CELL = 80;
+  const bGrid = new Map<string, BBoxPoly[]>();
+  const addBBoxToGrid = (grid: Map<string, BBoxPoly[]>, bp: BBoxPoly): void => {
+    const x0 = Math.floor((bp.minX - 6) / CELL);
+    const x1 = Math.floor((bp.maxX + 6) / CELL);
+    const y0 = Math.floor((bp.minY - 6) / CELL);
+    const y1 = Math.floor((bp.maxY + 6) / CELL);
+    for (let gx = x0; gx <= x1; gx += 1) {
+      for (let gy = y0; gy <= y1; gy += 1) {
+        const k = `${gx},${gy}`;
+        let arr = grid.get(k);
+        if (!arr) {
+          arr = [];
+          grid.set(k, arr);
+        }
+        arr.push(bp);
+      }
+    }
+  };
+  for (const b of buildings) addBBoxToGrid(bGrid, makeBBoxPoly(b.poly));
+
+  const islands = land.islands.map((isl) => makeBBoxPoly(isl.poly.outer));
+  const cutouts = land.canalCutouts.map((c) => makeBBoxPoly(c.outer));
+
+  const hitsBuilding = (x: number, y: number, pad = 0): boolean => {
+    const arr = bGrid.get(`${Math.floor(x / CELL)},${Math.floor(y / CELL)}`);
+    if (!arr) return false;
+    for (let i = 0; i < arr.length; i += 1) {
+      if (pointNearRing(x, y, arr[i], pad)) return true;
+    }
+    return false;
+  };
+
+  const isOpenWater = (x: number, y: number, bldgPad = 1.5): boolean => {
+    if (hitsBuilding(x, y, bldgPad)) return false;
+    let inIsland = false;
+    for (let i = 0; i < islands.length; i += 1) {
+      const isl = islands[i];
+      if (x >= isl.minX && x <= isl.maxX && y >= isl.minY && y <= isl.maxY && pointInFlatRing(x, y, isl.ring)) {
+        inIsland = true;
+        break;
+      }
+    }
+    if (!inIsland) return true;
+    for (let i = 0; i < cutouts.length; i += 1) {
+      const cut = cutouts[i];
+      if (x >= cut.minX && x <= cut.maxX && y >= cut.minY && y <= cut.maxY && pointInFlatRing(x, y, cut.ring)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // ---- Fast 5 m rasterized water + Chamfer medial-axis clearance field ---------------------
+  // Guarantees every Grand Canal, Giudecca, Cannaregio & lagoon corridor follows true open water
+  // dead-center down the channel without ever clipping an island corner or palazzo footprint.
+  const GRID = 5;
+  const gMinX = Math.floor((bounds[0] - 120) / GRID) * GRID;
+  const gMinY = Math.floor((bounds[1] - 120) / GRID) * GRID;
+  const gW = Math.ceil((bounds[2] + 120 - gMinX) / GRID) + 1;
+  const gH = Math.ceil((bounds[3] + 120 - gMinY) / GRID) + 1;
+  const waterMask = new Uint8Array(gW * gH).fill(1); // default open lagoon water
+
+  const rasterizePoly = (bp: BBoxPoly, val: number): void => {
+    const r = bp.ring;
+    const n = r.length;
+    if (n < 6) return;
+    const iy0 = Math.max(0, Math.floor((bp.minY - gMinY) / GRID));
+    const iy1 = Math.min(gH - 1, Math.ceil((bp.maxY - gMinY) / GRID));
+    const xs: number[] = [];
+    for (let iy = iy0; iy <= iy1; iy += 1) {
+      const y = gMinY + (iy + 0.5) * GRID;
+      xs.length = 0;
+      for (let i = 0, j = n - 2; i < n; j = i, i += 2) {
+        const y0 = r[j + 1];
+        const y1 = r[i + 1];
+        if ((y0 <= y && y1 > y) || (y1 <= y && y0 > y)) {
+          xs.push(r[j] + ((y - y0) / (y1 - y0)) * (r[i] - r[j]));
+        }
+      }
+      if (xs.length < 2) continue;
+      xs.sort((a, b) => a - b);
+      const row = iy * gW;
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        const ix0 = Math.max(0, Math.floor((xs[k] - gMinX) / GRID));
+        const ix1 = Math.min(gW - 1, Math.floor((xs[k + 1] - gMinX) / GRID));
+        for (let ix = ix0; ix <= ix1; ix += 1) waterMask[row + ix] = val;
+      }
+    }
+  };
+
+  for (const isl of islands) rasterizePoly(isl, 0);
+  for (const cut of cutouts) rasterizePoly(cut, 1);
+  for (const b of buildings) rasterizePoly(makeBBoxPoly(b.poly), 0);
+
+  // Two-pass Chamfer distance transform (10/14 weights -> exact metres from shore/building)
+  const INF_D = 100_000;
+  const distGrid = new Int32Array(gW * gH);
+  for (let i = 0; i < waterMask.length; i += 1) distGrid[i] = waterMask[i] ? INF_D : 0;
+  for (let y = 0; y < gH; y += 1) {
+    const row = y * gW;
+    for (let x = 0; x < gW; x += 1) {
+      const i = row + x;
+      let d = distGrid[i];
+      if (d === 0) continue;
+      if (x > 0) d = Math.min(d, distGrid[i - 1] + 10);
+      if (y > 0) {
+        d = Math.min(d, distGrid[i - gW] + 10);
+        if (x > 0) d = Math.min(d, distGrid[i - gW - 1] + 14);
+        if (x + 1 < gW) d = Math.min(d, distGrid[i - gW + 1] + 14);
+      }
+      distGrid[i] = d;
+    }
+  }
+  for (let y = gH - 1; y >= 0; y -= 1) {
+    const row = y * gW;
+    for (let x = gW - 1; x >= 0; x -= 1) {
+      const i = row + x;
+      let d = distGrid[i];
+      if (d === 0) continue;
+      if (x + 1 < gW) d = Math.min(d, distGrid[i + 1] + 10);
+      if (y + 1 < gH) {
+        d = Math.min(d, distGrid[i + gW] + 10);
+        if (x + 1 < gW) d = Math.min(d, distGrid[i + gW + 1] + 14);
+        if (x > 0) d = Math.min(d, distGrid[i + gW - 1] + 14);
+      }
+      distGrid[i] = d;
+    }
+  }
+  const clearanceAtCell = (ix: number, iy: number): number => {
+    if (ix < 0 || iy < 0 || ix >= gW || iy >= gH) return 0;
+    return (distGrid[iy * gW + ix] / 10) * GRID;
+  };
+  const cellOf = (x: number, y: number): [number, number] => [
+    Math.max(0, Math.min(gW - 1, Math.floor((x - gMinX) / GRID))),
+    Math.max(0, Math.min(gH - 1, Math.floor((y - gMinY) / GRID))),
+  ];
+  const worldOfCell = (ix: number, iy: number): Vec2 => [gMinX + (ix + 0.5) * GRID, gMinY + (iy + 0.5) * GRID];
+
+  /** Snap a world point to the nearest open-water grid cell maximizing wall clearance. */
+  const snapToSafeWater = (pt: Vec2, minClear = 4.0, maxRadius = 85): Vec2 => {
+    const [cx0, cy0] = cellOf(pt[0], pt[1]);
+    if (clearanceAtCell(cx0, cy0) >= minClear && !hitsBuilding(pt[0], pt[1], 1.5)) return pt;
+    const maxR = Math.ceil(maxRadius / GRID);
+    for (let r = 1; r <= maxR; r += 1) {
+      let best: Vec2 | null = null;
+      let bestC = -1;
+      for (let dy = -r; dy <= r; dy += 1) {
+        for (let dx = -r; dx <= r; dx += 1) {
+          if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+          const ix = cx0 + dx;
+          const iy = cy0 + dy;
+          const c = clearanceAtCell(ix, iy);
+          if (c < minClear) continue;
+          const w = worldOfCell(ix, iy);
+          if (hitsBuilding(w[0], w[1], 1.5)) continue;
+          if (c > bestC) {
+            bestC = c;
+            best = w;
+          }
+        }
+      }
+      if (best) return best;
+    }
+    return pt;
+  };
+
+  /** Climb the water-clearance distance field from a snapped point to the channel medial axis. */
+  const centerInChannel = (pt: Vec2, minClear = 5.0, maxRadius = 26): Vec2 => {
+    const base = snapToSafeWater(pt, minClear, 85);
+    let [cx, cy] = cellOf(base[0], base[1]);
+    let bestC = clearanceAtCell(cx, cy);
+    for (let step = 0; step < 6; step += 1) {
+      let nx = cx;
+      let ny = cy;
+      let nc = bestC;
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          if (dx === 0 && dy === 0) continue;
+          const tx = cx + dx;
+          const ty = cy + dy;
+          const tw = worldOfCell(tx, ty);
+          if (Math.hypot(tw[0] - base[0], tw[1] - base[1]) > maxRadius) continue;
+          const c = clearanceAtCell(tx, ty);
+          if (c > nc && !hitsBuilding(tw[0], tw[1], 1.5)) {
+            nc = c;
+            nx = tx;
+            ny = ty;
+          }
+        }
+      }
+      if (nx === cx && ny === cy) break;
+      cx = nx;
+      cy = ny;
+      bestC = nc;
+    }
+    return worldOfCell(cx, cy);
+  };
+
+  /** Medial-axis A* on the 5 m water clearance field from A to B (stays centered in open canals). */
+  const routeWaterGrid = (a: Vec2, b: Vec2): Vec2[] | null => {
+    const sa = snapToSafeWater(a, 2.5, 70);
+    const sb = snapToSafeWater(b, 2.5, 70);
+    const [sx, sy] = cellOf(sa[0], sa[1]);
+    const [ex, ey] = cellOf(sb[0], sb[1]);
+    const start = sy * gW + sx;
+    const goal = ey * gW + ex;
+    if (start === goal) return [a, b];
+
+    // Bounded local A* box around segment endpoints with generous detour margin
+    const padCells = 160;
+    const bx0 = Math.max(0, Math.min(sx, ex) - padCells);
+    const bx1 = Math.min(gW - 1, Math.max(sx, ex) + padCells);
+    const by0 = Math.max(0, Math.min(sy, ey) - padCells);
+    const by1 = Math.min(gH - 1, Math.max(sy, ey) + padCells);
+
+    const gCost = new Map<number, number>();
+    const parent = new Map<number, number>();
+    const closed = new Set<number>();
+    const heapN: number[] = [start];
+    const heapF: number[] = [Math.hypot(ex - sx, ey - sy)];
+    gCost.set(start, 0);
+
+    const push = (n: number, f: number): void => {
+      heapN.push(n);
+      heapF.push(f);
+      let i = heapN.length - 1;
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (heapF[p] <= heapF[i]) break;
+        [heapN[p], heapN[i]] = [heapN[i], heapN[p]];
+        [heapF[p], heapF[i]] = [heapF[i], heapF[p]];
+        i = p;
+      }
+    };
+    const pop = (): number => {
+      const top = heapN[0];
+      const ln = heapN.pop()!;
+      const lf = heapF.pop()!;
+      if (heapN.length > 0) {
+        heapN[0] = ln;
+        heapF[0] = lf;
+        let i = 0;
+        const len = heapN.length;
+        for (;;) {
+          let best = i;
+          const l = i * 2 + 1;
+          const r = l + 1;
+          if (l < len && heapF[l] < heapF[best]) best = l;
+          if (r < len && heapF[r] < heapF[best]) best = r;
+          if (best === i) break;
+          [heapN[i], heapN[best]] = [heapN[best], heapN[i]];
+          [heapF[i], heapF[best]] = [heapF[best], heapF[i]];
+          i = best;
+        }
+      }
+      return top;
+    };
+
+    const DIRS: [number, number, number][] = [
+      [1, 0, 1],
+      [-1, 0, 1],
+      [0, 1, 1],
+      [0, -1, 1],
+      [1, 1, 1.4142],
+      [1, -1, 1.4142],
+      [-1, 1, 1.4142],
+      [-1, -1, 1.4142],
+    ];
+
+    let found = false;
+    let iters = 0;
+    while (heapN.length > 0 && iters < 200_000) {
+      iters += 1;
+      const u = pop();
+      if (closed.has(u)) continue;
+      closed.add(u);
+      if (u === goal) {
+        found = true;
+        break;
+      }
+      const ux = u % gW;
+      const uy = (u - ux) / gW;
+      const ug = gCost.get(u)!;
+      for (const [dx, dy, stepLen] of DIRS) {
+        const vx = ux + dx;
+        const vy = uy + dy;
+        if (vx < bx0 || vx > bx1 || vy < by0 || vy > by1) continue;
+        const v = vy * gW + vx;
+        if (closed.has(v) || !waterMask[v]) continue;
+        const clr = (distGrid[v] / 10) * GRID;
+        // Smoothly prefer medial axis (maximum clearance from both banks & buildings)
+        const wallPenalty = 1.0 + 18.0 / Math.max(2.5, clr);
+        const ng = ug + stepLen * wallPenalty;
+        const prevG = gCost.get(v);
+        if (prevG === undefined || ng < prevG) {
+          gCost.set(v, ng);
+          parent.set(v, u);
+          push(v, ng + Math.hypot(ex - vx, ey - vy));
+        }
+      }
+    }
+    if (!found) return null;
+
+    const raw: Vec2[] = [];
+    let cur: number | undefined = goal;
+    while (cur !== undefined) {
+      const cx = cur % gW;
+      const cy = (cur - cx) / gW;
+      raw.push(worldOfCell(cx, cy));
+      cur = parent.get(cur);
+    }
+    raw.reverse();
+    raw[0] = a;
+    raw[raw.length - 1] = b;
+    // Light Laplacian smoothing keeping every interior point strictly in clear water
+    for (let pass = 0; pass < 3; pass += 1) {
+      for (let i = 1; i < raw.length - 1; i += 1) {
+        const sx2 = raw[i - 1][0] * 0.25 + raw[i][0] * 0.5 + raw[i + 1][0] * 0.25;
+        const sy2 = raw[i - 1][1] * 0.25 + raw[i][1] * 0.5 + raw[i + 1][1] * 0.25;
+        const [cx, cy] = cellOf(sx2, sy2);
+        if (waterMask[cy * gW + cx] && clearanceAtCell(cx, cy) >= 5.0 && !hitsBuilding(sx2, sy2, 2.0)) {
+          raw[i] = [sx2, sy2];
+        }
+      }
+    }
+    return simplify(raw, 0.8);
+  };
+
+  /** Measure clear distance to any building along unit direction (ux, uy) up to maxDist. */
+  const rayBuildingDist = (x: number, y: number, ux: number, uy: number, maxDist: number, bldgPad: number): number => {
+    for (let d = 1.5; d <= maxDist; d += 1.5) {
+      if (hitsBuilding(x + ux * d, y + uy * d, bldgPad)) return Math.max(0, d - 1.5);
+    }
+    return maxDist;
+  };
+
+  /** Refine an edge polyline into water-centered subsegments clear of buildings and dry land. */
+  const refineWaterPolyline = (rawPts: Vec2[], isSpine: boolean): Vec2[] => {
+    if (!isSpine) return rawPts;
+    const routed: Vec2[] = [rawPts[0]];
+    for (let i = 1; i < rawPts.length; i += 1) {
+      const seg = routeWaterGrid(rawPts[i - 1], rawPts[i]);
+      if (seg && seg.length >= 2) {
+        for (let k = 1; k < seg.length; k += 1) routed.push(seg[k]);
+      } else {
+        routed.push(rawPts[i]);
+      }
+    }
+    // Perpendicular bank-centering pass on interior vertices so spine edges maximize symmetric width
+    for (let pass = 0; pass < 3; pass += 1) {
+      for (let i = 1; i < routed.length - 1; i += 1) {
+        const dx = routed[i + 1][0] - routed[i - 1][0];
+        const dy = routed[i + 1][1] - routed[i - 1][1];
+        const dLen = Math.hypot(dx, dy);
+        if (dLen < 0.5) continue;
+        const sx = dy / dLen;
+        const sy = -dx / dLen;
+        const px = routed[i][0];
+        const py = routed[i][1];
+        const dR = rayBuildingDist(px, py, sx, sy, 28, 0.8);
+        const dL = rayBuildingDist(px, py, -sx, -sy, 28, 0.8);
+        if (Math.min(dR, dL) >= 16) continue;
+        const shift = Math.max(-7, Math.min(7, (dR - dL) * 0.45));
+        if (Math.abs(shift) < 0.75) continue;
+        const nx = px + sx * shift;
+        const ny = py + sy * shift;
+        if (hitsBuilding(nx, ny, 1.5)) continue;
+        const nR = rayBuildingDist(nx, ny, sx, sy, 28, 0.8);
+        const nL = rayBuildingDist(nx, ny, -sx, -sy, 28, 0.8);
+        if (Math.min(nR, nL) > Math.min(dR, dL) + 0.5) {
+          routed[i] = [nx, ny];
+        }
+      }
+    }
+    return simplify(routed, 0.9);
+  };
   // ---- Collect navigable polylines: OSM waterway=canal + key ACTV ferry routes --------------
   interface RawWaterway {
     pts: Vec2[];
@@ -91,60 +522,78 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
     }
   }
 
-  // Also add canonical Grand Canal + Giudecca + Bacino di San Marco spine segments so connectivity is 100% airtight
+  // Canonical Grand Canal + Giudecca + Bacino di San Marco + Cannaregio spines with dense S-curve
+  // mid-channel waypoints so boats trace the actual open canal without cutting across palazzi.
   const p = (lat: number, lon: number): Vec2 => project(lat, lon);
   const grandCanalSpine: Vec2[] = [
     p(45.4398, 12.3095), // Tronchetto
-    p(45.4387, 12.3183), // Piazzale Roma
+    p(45.4426, 12.3135), // Canale del Tronchetto north entrance
+    p(45.4414, 12.3174), // Canale di Santa Chiara
+    p(45.4388, 12.3183), // Piazzale Roma
+    p(45.4395, 12.3198), // Costituzione curve
     p(45.4408, 12.3212), // Ferrovia
     p(45.4413, 12.3229), // Scalzi
+    p(45.4412, 12.3243), // Scalzi east
     p(45.4411, 12.3257), // Riva di Biasio
+    p(45.4420, 12.3274), // Bend toward San Marcuola
     p(45.4426, 12.3289), // San Marcuola
-    p(45.4414, 12.3309), // San Stae
+    p(45.4421, 12.3302), // East of San Marcuola
+    p(45.4414, 12.3311), // San Stae mid-channel
+    p(45.4409, 12.3324), // Mid-channel San Stae -> Ca' d'Oro
     p(45.4404, 12.3338), // Ca' d'Oro
+    p(45.4398, 12.3350), // Sofia bend
     p(45.4390, 12.3358), // Rialto Mercato
     p(45.4380, 12.3359), // Ponte di Rialto
+    p(45.4373, 12.3355), // Rialto south
     p(45.4368, 12.3347), // San Silvestro
+    p(45.4362, 12.3332), // Mid-channel Silvestro -> Sant'Angelo
     p(45.4357, 12.3315), // Sant'Angelo
-    p(45.4356, 12.3279), // San Tomà
-    p(45.4335, 12.3269), // Ca' Rezzonico
+    p(45.4357, 12.3296), // Mid-channel Sant'Angelo -> San Tomà
+    p(45.4355, 12.3279), // San Tomà
+    p(45.4345, 12.3269), // Ca' Foscari volta di canal
+    p(45.4335, 12.3274), // Ca' Rezzonico mid-channel
+    p(45.4325, 12.3279), // Mid-channel Rezzonico -> Accademia
     p(45.4317, 12.3289), // Ponte dell'Accademia
+    p(45.4313, 12.3309), // Mid-channel Accademia -> Giglio
     p(45.4313, 12.3329), // Giglio
     p(45.4312, 12.3354), // Salute
     p(45.4319, 12.3381), // San Marco Vallaresso
-    p(45.4326, 12.3426), // San Zaccaria
-    p(45.4325, 12.3489), // Arsenale
-    p(45.4292, 12.3555), // Giardini
-    p(45.4258, 12.3622), // Sant'Elena
-  ];
+    p(45.4324, 12.3426), // San Zaccaria
+    p(45.4322, 12.3489), // Arsenale
+    p(45.4290, 12.3555), // Giardini
+    p(45.4256, 12.3622), // Sant'Elena
+  ].map((pt) => centerInChannel(pt, 7.5, 22));
   const giudeccaSpine: Vec2[] = [
-    p(45.4398, 12.3095), // Tronchetto
-    p(45.4342, 12.3130), // Santa Marta
-    p(45.4307, 12.3183), // San Basilio
-    p(45.4291, 12.3254), // Zattere
-    p(45.4278, 12.3266), // Giudecca Palanca
-    p(45.4272, 12.3324), // Redentore
-    p(45.4282, 12.3385), // Zitelle
-    p(45.4302, 12.3422), // San Giorgio
-    p(45.4326, 12.3426), // San Zaccaria
+    grandCanalSpine[0], // Exact Tronchetto junction
+    centerInChannel(p(45.4355, 12.3068), 5.0, 26), // West Tronchetto channel
+    centerInChannel(p(45.4316, 12.3112), 5.0, 26), // Santa Marta open lagoon
+    centerInChannel(p(45.4305, 12.3183), 5.0, 26), // San Basilio
+    centerInChannel(p(45.4291, 12.3254), 5.0, 26), // Zattere
+    centerInChannel(p(45.4278, 12.3266), 5.0, 26), // Giudecca Palanca
+    centerInChannel(p(45.4272, 12.3324), 5.0, 26), // Redentore
+    centerInChannel(p(45.4282, 12.3385), 5.0, 26), // Zitelle
+    centerInChannel(p(45.4302, 12.3422), 5.0, 26), // San Giorgio
+    grandCanalSpine[32], // Exact San Zaccaria junction
   ];
   const northLagoonSpine: Vec2[] = [
-    p(45.4426, 12.3289), // San Marcuola -> Cannaregio Canal
-    p(45.4441, 12.3248), // Guglie
-    p(45.4455, 12.3210), // Tre Archi
-    p(45.4480, 12.3250), // North Cannaregio Lagoon
-    p(45.4470, 12.3345), // Madonna dell'Orto
-    p(45.4443, 12.3418), // Fondamente Nove
-    p(45.4420, 12.3490), // Ospedale / Celestia
-    p(45.4395, 12.3568), // Bacini
-    p(45.4335, 12.3635), // San Pietro / East Lagoon
-    p(45.4258, 12.3622), // Sant'Elena
+    grandCanalSpine[9], // Exact San Geremia / Palazzo Labia -> Cannaregio Canal junction
+    centerInChannel(p(45.4434, 12.3267), 3.0, 20), // Mid Cannaregio
+    centerInChannel(p(45.4441, 12.3248), 3.0, 20), // Guglie
+    centerInChannel(p(45.4448, 12.3229), 3.0, 20), // Mid Guglie -> Tre Archi
+    centerInChannel(p(45.4455, 12.3210), 3.0, 20), // Tre Archi
+    centerInChannel(p(45.4480, 12.3250), 3.0, 20), // North Cannaregio Lagoon
+    centerInChannel(p(45.4470, 12.3345), 3.0, 20), // Madonna dell'Orto
+    centerInChannel(p(45.4443, 12.3418), 3.0, 20), // Fondamente Nove
+    centerInChannel(p(45.4420, 12.3490), 3.0, 20), // Ospedale / Celestia
+    centerInChannel(p(45.4395, 12.3568), 3.0, 20), // Bacini
+    centerInChannel(p(45.4335, 12.3635), 3.0, 20), // San Pietro / East Lagoon
+    grandCanalSpine[grandCanalSpine.length - 1], // Exact Sant'Elena junction
   ];
-  // Direct link from Tronchetto to North Lagoon (Western Lagoon)
+  // Direct link branching north from Tronchetto's north entrance to Tre Archi (avoids overlapping edge 0/1)
   const westLagoonSpine: Vec2[] = [
-    p(45.4398, 12.3095),
-    p(45.4452, 12.3145),
-    p(45.4455, 12.3210),
+    grandCanalSpine[1], // Exact Canale del Tronchetto north entrance
+    centerInChannel(p(45.4452, 12.3145), 4.0, 22), // Open Western Lagoon
+    northLagoonSpine[4], // Exact Tre Archi junction
   ];
 
   waterways.push({ pts: grandCanalSpine, name: 'Canal Grande', isFerry: true });
@@ -157,8 +606,9 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
   const SNAP_M = 16;
 
   const getOrCreateNode = (pt: Vec2, kind: CanalNode['kind'] = 'junction', name?: string): number => {
+    const safePt = isOpenWater(pt[0], pt[1], 1.2) ? pt : snapToSafeWater(pt, 1.5, 36);
     for (let i = 0; i < nodes.length; i += 1) {
-      if (Math.hypot(nodes[i].x - pt[0], nodes[i].y - pt[1]) <= SNAP_M) {
+      if (Math.hypot(nodes[i].x - safePt[0], nodes[i].y - safePt[1]) <= SNAP_M) {
         if (kind !== 'junction' && nodes[i].kind === 'junction') {
           nodes[i].kind = kind;
           if (name) nodes[i].name = name;
@@ -167,7 +617,7 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
       }
     }
     const id = nodes.length;
-    nodes.push({ id, x: round1(pt[0]), y: round1(pt[1]), kind, ...(name ? { name } : {}) });
+    nodes.push({ id, x: round1(safePt[0]), y: round1(safePt[1]), kind, ...(name ? { name } : {}) });
     return id;
   };
 
@@ -175,35 +625,89 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
   const edges: CanalEdge[] = [];
   const edgeKeys = new Set<string>();
 
-  const pushCanalEdge = (a: number, b: number, pts: Vec2[], spec: ReturnType<typeof classifyCanal>, name?: string): void => {
-    if (a === b) return;
+  const pushCanalEdge = (
+    a: number,
+    b: number,
+    pts: Vec2[],
+    spec: ReturnType<typeof classifyCanal>,
+    name?: string,
+    isSpine = false,
+  ): boolean => {
+    if (a === b) return false;
     const lo = Math.min(a, b);
     const hi = Math.max(a, b);
     const key = `${lo}:${hi}`;
-    if (edgeKeys.has(key)) return;
-    edgeKeys.add(key);
+    if (edgeKeys.has(key)) return false;
 
-    const oriented = a === lo ? pts : [...pts].reverse();
-    const len = Math.max(2, polylineLength(oriented));
+    const rawOriented = a === lo ? pts : [...pts].reverse();
+    const refined = refineWaterPolyline(rawOriented, isSpine);
+    const flatPts = flat(refined);
+    const len = Math.max(2, polylineLength(refined));
+
+    // Verify centerline & both travel lanes against every building footprint (and measure clear width)
+    let minClearHalf = spec.width * 0.5;
+    let effectiveWidth = spec.width;
+    const samples = Math.max(4, Math.ceil(len / 3));
+    for (let s = 0; s <= samples; s += 1) {
+      const distS = (s / samples) * len;
+      const sample = alongFlatPolyline(flatPts, distS);
+      if (hitsBuilding(sample.x, sample.y, 0.3)) {
+        if (!isSpine) return false;
+      }
+      if (spec.kind !== 'rio') {
+        const sx = Math.sin(sample.heading);
+        const sy = -Math.cos(sample.heading);
+        const dR = rayBuildingDist(sample.x, sample.y, sx, sy, 26, 0.8);
+        const dL = rayBuildingDist(sample.x, sample.y, -sx, -sy, 26, 0.8);
+        minClearHalf = Math.min(minClearHalf, Math.min(dR, dL));
+      }
+    }
+
+    if (spec.kind !== 'rio') {
+      // Clamp effective width so starboard/port travel lanes never enter a building or dry land
+      const maxOffset = Math.max(0, minClearHalf - 1.2);
+      const maxWidthForLanes = maxOffset / (0.5 * CONFIG.marine.laneOffsetFraction);
+      effectiveWidth = Math.max(7.0, Math.min(spec.width, maxWidthForLanes));
+      // Final hard check on both travel lanes at exact runtime offset (with smooth chord tangent)
+      const laneOff = Math.min(8.5, effectiveWidth * 0.5 * CONFIG.marine.laneOffsetFraction);
+      for (let s = 0; s <= samples; s += 1) {
+        const distS = (s / samples) * len;
+        const sample = alongFlatPolyline(flatPts, distS);
+        const pB = alongFlatPolyline(flatPts, Math.max(0, distS - 10));
+        const pF = alongFlatPolyline(flatPts, Math.min(len, distS + 10));
+        const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
+        const sx = Math.sin(h);
+        const sy = -Math.cos(h);
+        if (hitsBuilding(sample.x + sx * laneOff, sample.y + sy * laneOff, 0.2) || hitsBuilding(sample.x - sx * laneOff, sample.y - sy * laneOff, 0.2)) {
+          effectiveWidth = 7.0;
+          const tightOff = effectiveWidth * 0.5 * CONFIG.marine.laneOffsetFraction;
+          if (hitsBuilding(sample.x + sx * tightOff, sample.y + sy * tightOff, 0.1) || hitsBuilding(sample.x - sx * tightOff, sample.y - sy * tightOff, 0.1)) {
+            if (!isSpine) return false;
+          }
+        }
+      }
+    }
+
+    edgeKeys.add(key);
 
     // Compute real bridge vertical clearance along this edge!
     let clearance = 99;
     if (spec.kind !== 'lagoon' && spec.kind !== 'giudecca') {
       for (const br of streets.bridges) {
         let hit = false;
-        for (let i = 1; i < oriented.length; i += 1) {
-          if (segmentCrossesBridge(oriented[i - 1][0], oriented[i - 1][1], oriented[i][0], oriented[i][1], br)) {
+        for (let i = 1; i < refined.length; i += 1) {
+          if (segmentCrossesBridge(refined[i - 1][0], refined[i - 1][1], refined[i][0], refined[i][1], br)) {
             hit = true;
             break;
           }
         }
         if (hit) {
-          // Real Venetian bridge clearance above ZMPS: Grand Canal bridges 4.8-6.4 m, main canals 3.7 m, inner rii 2.4-3.2 m
+          // Real Venetian bridge clearance above ZMPS: Grand Canal bridges 4.8-6.4 m, Cannaregio main bridges (Guglie/Tre Archi) ~4.2 m, inner rii 2.4-3.2 m
           const brClearance =
             spec.kind === 'grand'
               ? Math.max(4.8, br.arch + 0.4)
               : spec.kind === 'main'
-                ? Math.max(3.6, br.arch + 0.6)
+                ? Math.max(4.15, br.arch + 0.9)
                 : Math.max(2.45, Math.min(3.4, br.arch + 0.75));
           clearance = Math.min(clearance, brClearance);
         }
@@ -214,25 +718,41 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
       id: edges.length,
       a: lo,
       b: hi,
-      pts: flat(oriented),
+      pts: flatPts,
       length: round1(len),
-      width: spec.width,
+      width: round1(effectiveWidth),
       depth: spec.depth,
       clearance: round1(clearance),
       speedLimit: spec.speedLimit,
       kind: spec.kind,
       ...(name ? { name } : {}),
     });
+    return true;
   };
 
-  // Build spine edges first (segment by segment so each pier/junction is a node)
+  // Build spine edges first, splitting long lagoon spans (>220 m) so open-water segments keep full width
   const addPolylineSegments = (pts: Vec2[], spec: ReturnType<typeof classifyCanal>, name?: string): void => {
     let prev = getOrCreateNode(pts[0]);
     for (let i = 1; i < pts.length; i += 1) {
-      const next = getOrCreateNode(pts[i]);
-      if (next !== prev) {
-        pushCanalEdge(prev, next, [ [nodes[prev].x, nodes[prev].y], [nodes[next].x, nodes[next].y] ], spec, name);
-        prev = next;
+      const nextRaw = pts[i];
+      const routed = routeWaterGrid([nodes[prev].x, nodes[prev].y], nextRaw);
+      const chain = routed && routed.length >= 2 ? routed : [[nodes[prev].x, nodes[prev].y] as Vec2, nextRaw];
+      let acc = 0;
+      let segPts: Vec2[] = [[nodes[prev].x, nodes[prev].y]];
+      for (let k = 1; k < chain.length; k += 1) {
+        acc += dist(chain[k - 1], chain[k]);
+        segPts.push(chain[k]);
+        const isLast = k === chain.length - 1;
+        if (isLast || acc >= 180) {
+          const next = getOrCreateNode(chain[k]);
+          if (next !== prev) {
+            segPts[segPts.length - 1] = [nodes[next].x, nodes[next].y];
+            pushCanalEdge(prev, next, segPts, spec, name, true);
+            prev = next;
+          }
+          segPts = [[nodes[prev].x, nodes[prev].y]];
+          acc = 0;
+        }
       }
     }
   };
@@ -242,9 +762,19 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
   addPolylineSegments(northLagoonSpine, { kind: 'main', width: 24, depth: 3.8, speedLimit: 2.2 }, 'Canale di Cannaregio');
   addPolylineSegments(westLagoonSpine, { kind: 'main', width: 26, depth: 4.0, speedLimit: 2.4 }, 'Canale della Scomenzera');
 
-  // Add real OSM internal rii & canals, splitting at existing nodes / T-junctions
+  // Add real OSM internal rii & minor canals (skipping duplicate ways for the 3 spine channels already built cleanly above)
   for (const ww of waterways) {
-    if (ww.isFerry) continue; // Spines cover ferry corridors cleanly without overlapping multi-route duplicates
+    if (ww.isFerry) continue;
+    const lowerName = (ww.name ?? '').toLowerCase();
+    if (
+      lowerName.includes('canal grande') ||
+      lowerName.includes('canale grande') ||
+      lowerName.includes('canale della giudecca') ||
+      lowerName.includes('canale di cannaregio') ||
+      lowerName.includes('canale di scomenzera')
+    ) {
+      continue;
+    }
     const spec = classifyCanal(ww.name, false, ww.pts);
     // Walk through vertices and create nodes at endpoints & sharp bends (~60 m intervals)
     let startIdx = getOrCreateNode(ww.pts[0]);
@@ -293,7 +823,7 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
       }
     }
     if (best !== -1) {
-      pushCanalEdge(
+      const added = pushCanalEdge(
         i,
         best,
         [
@@ -302,8 +832,10 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
         ],
         { kind: 'rio', width: 8.5, depth: 2.2, speedLimit: 1.4 },
       );
-      degree[i] += 1;
-      degree[best] += 1;
+      if (added) {
+        degree[i] += 1;
+        degree[best] += 1;
+      }
     }
   }
 
@@ -526,9 +1058,35 @@ export function buildCanals(osm: OsmData, streets: Streets, bounds: [number, num
     }
   }
 
+  // Final hard invariant check: zero canal edge centerline or travel-lane points inside any building!
+  let laneBuildingHits = 0;
+  for (const e of keptEdges) {
+    const off = e.kind === 'rio' || e.width < 18.5 ? 0 : Math.min(8.5, e.width * 0.5 * CONFIG.marine.laneOffsetFraction);
+    const steps = Math.max(4, Math.ceil(e.length / 4));
+    for (let s = 0; s <= steps; s += 1) {
+      const distS = (s / steps) * e.length;
+      const sample = alongFlatPolyline(e.pts, distS);
+      const pB = alongFlatPolyline(e.pts, Math.max(0, distS - 10));
+      const pF = alongFlatPolyline(e.pts, Math.min(e.length, distS + 10));
+      const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
+      const sx = Math.sin(h);
+      const sy = -Math.cos(h);
+      if (
+        hitsBuilding(sample.x, sample.y, 0) ||
+        (off > 0 &&
+          (hitsBuilding(sample.x + sx * off, sample.y + sy * off, 0) ||
+            hitsBuilding(sample.x - sx * off, sample.y - sy * off, 0)))
+      ) {
+        laneBuildingHits += 1;
+      }
+    }
+  }
   log(
-    `canals: ${keptNodes.length} nodes, ${keptEdges.length} edges (${keptEdges.filter((e) => e.clearance < 90).length} bridged), ${piers.length} ACTV piers, ${stazi.length} stazi, ${wharves.length} wharves`,
+    `canals: ${keptNodes.length} nodes, ${keptEdges.length} edges (${keptEdges.filter((e) => e.clearance < 90).length} bridged, ${laneBuildingHits} lane-building hits), ${piers.length} ACTV piers, ${stazi.length} stazi, ${wharves.length} wharves`,
   );
+  if (laneBuildingHits > 0) {
+    throw new Error(`Canal builder invariant failed: ${laneBuildingHits} travel-lane sample(s) intersect buildings`);
+  }
 
   return { nodes: keptNodes, edges: keptEdges, piers, stazi, wharves, bricole, mooringPoles };
 }

@@ -71,7 +71,7 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   const slabBuilder = new MeshBuilder();
   const basePaving = rgb(0xbcb3a4);
   for (const island of land.islands) {
-    fillFlatPolygon(slabBuilder, island.poly.outer, island.poly.holes, elevationAt, basePaving, 0.08);
+    fillFlatPolygon(slabBuilder, island.poly.outer, island.poly.holes, elevationAt, basePaving, 0.08, 120);
   }
   const pavingMap = pavingTexture();
   const slabMat = outsideCanals(
@@ -90,8 +90,8 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   const coverBuilder = new MeshBuilder();
   for (const surf of land.surfaces) {
     const col = SURFACE_COLOR[surf.kind];
-    const lift = surf.kind === 'campo' ? 0.03 : 0.05;
-    fillFlatPolygon(coverBuilder, surf.poly.outer, surf.poly.holes, (x, y) => elevationAt(x, y) + lift, col, 0.07);
+    const lift = surf.kind === 'campo' ? 0.012 : 0.05;
+    fillFlatPolygon(coverBuilder, surf.poly.outer, surf.poly.holes, (x, y) => elevationAt(x, y) + lift, col, 0.07, surf.kind === 'campo' ? 28 : 120);
   }
   const coverMat = outsideCanals(
     new THREE.MeshLambertMaterial({

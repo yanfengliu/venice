@@ -1,7 +1,7 @@
 // Streets & bridges section builder: real OSM Venetian calli, fondamenta, campi paths,
 // arched footbridges, Santa Lucia railway approaches and arrival portals.
 
-import { dist, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
+import { closestOnSegment, dist, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
 import type { BridgeData, BridgeStyle, Portal, StreetEdge, StreetKind, Streets } from '../../src/shared/layout.ts';
 import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
 import type { OsmData, OsmWay } from './lib/osm.ts';
@@ -72,7 +72,12 @@ function streetWidth(kind: StreetKind, way: OsmWay): number {
   }
 }
 
-export function buildStreets(osm: OsmData, bounds: [number, number, number, number], log: (line: string) => void): Streets {
+export function buildStreets(
+  osm: OsmData,
+  bounds: [number, number, number, number],
+  passerelleLines: readonly (readonly number[])[],
+  log: (line: string) => void,
+): Streets {
   // ---- Extract real footbridges for 3D rendering and canal clearance intersection -----------
   const rawBridges: BridgeData[] = [];
   const bridgeCenters: [number, number][] = [];
@@ -403,8 +408,15 @@ export function buildStreets(osm: OsmData, bounds: [number, number, number, numb
     nodes.push(round1(x), round1(y), elev);
   }
 
-  const sanMarcoPos = p(45.4342, 12.3385);
-  const rialtoPos = p(45.4380, 12.3359);
+  const nearRenderedPasserella = (x: number, y: number): boolean => {
+    for (const line of passerelleLines) {
+      for (let i = 2; i < line.length; i += 2) {
+        const res = closestOnSegment([x, y], [line[i - 2], line[i - 1]], [line[i], line[i + 1]]);
+        if (res.distance <= 8.5) return true;
+      }
+    }
+    return false;
+  };
 
   const dedupFinal = new Map<string, StreetEdge>();
   for (const e of finalEdges) {
@@ -419,9 +431,7 @@ export function buildStreets(osm: OsmData, bounds: [number, number, number, numb
     const mx = (pa[0] + pb[0]) / 2;
     const my = (pa[1] + pb[1]) / 2;
     const elev = Math.min(elevationAt(pa[0], pa[1]), elevationAt(pb[0], pb[1]));
-    const passerella =
-      elev < 0.98 &&
-      (Math.hypot(mx - sanMarcoPos[0], my - sanMarcoPos[1]) < 220 || Math.hypot(mx - rialtoPos[0], my - rialtoPos[1]) < 120);
+    const passerella = elev < 0.98 && nearRenderedPasserella(mx, my);
     const edge: StreetEdge = {
       a: lo,
       b: hi,

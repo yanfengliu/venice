@@ -99,20 +99,29 @@ export class TideSim {
       }
     }
 
-    // Effective lagoon water level: MOSE caps rising sea above moseCapM proportionally to gate elevation
-    const cappedSea = Math.min(this.seaLevelM, CONFIG.tide.moseCapM);
-    const targetLagoon = this.seaLevelM * (1 - this.moseElevation) + cappedSea * this.moseElevation;
+    // Physical lagoon-sea inlet exchange through Lido, Malamocco and Chioggia inlets:
+    // Open inlets exchange lagoon water with the Adriatic (~8 min basin lag).
+    // Raising MOSE barriers restricts inlet cross-section proportionally to (1 - moseElevation),
+    // arresting both tidal rise/fall and tidal currents when fully closed.
+    const openFraction = clamp(1 - this.moseElevation, 0, 1);
     if (init) {
-      this.lagoonLevelM = targetLagoon;
-      this.prevLagoonLevelM = targetLagoon;
+      const cappedSea = Math.min(this.seaLevelM, CONFIG.tide.moseCapM);
+      this.lagoonLevelM = this.moseElevation > 0.5 ? cappedSea : this.seaLevelM;
+      this.prevLagoonLevelM = this.lagoonLevelM;
     } else {
       this.prevLagoonLevelM = this.lagoonLevelM;
-      // Lagoon basin lags open Adriatic by ~8 min through the three inlets
-      const lagAlpha = 1 - Math.exp(-dt / 480);
-      this.lagoonLevelM += (targetLagoon - this.lagoonLevelM) * lagAlpha;
+      if (openFraction > 1e-4) {
+        const lagAlpha = 1 - Math.exp((-dt * openFraction) / 480);
+        // When partially raised in auto mode, never let inflow push lagoon past the MOSE protection cap
+        const effectiveSea =
+          this.moseElevation > 0.25 && this.seaLevelM > CONFIG.tide.moseCapM
+            ? Math.min(this.seaLevelM, CONFIG.tide.moseCapM)
+            : this.seaLevelM;
+        this.lagoonLevelM += (effectiveSea - this.lagoonLevelM) * lagAlpha;
+      }
     }
 
-    // Tidal current speed from rate of water level change (m/s)
+    // Tidal current speed directly driven by real inlet water exchange rate dh/dt (m/s)
     const dhdt = dt > 0 ? (this.lagoonLevelM - this.prevLagoonLevelM) / dt : 0;
     // Typical spring max dh/dt is ~7e-5 m/s -> maps to maxCurrentMs (~0.72 m/s)
     this.currentSpeedMs = clamp((dhdt / 7e-5) * CONFIG.tide.maxCurrentMs, -CONFIG.tide.maxCurrentMs, CONFIG.tide.maxCurrentMs);
@@ -152,6 +161,16 @@ export class TideSim {
     const a = Math.round(this.lagoonLevelM * 10_000);
     const b = Math.round(this.moseElevation * 10_000);
     const c = Math.round(this.moseCostEur * 100);
-    return (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791)) >>> 0;
+    const d = Math.round(this.seaLevelM * 10_000);
+    const modeCode = this.moseMode === 'auto' ? 1 : this.moseMode === 'raised' ? 2 : 3;
+    const weatherCode = this.weather.id.length * 31 + this.weather.id.charCodeAt(0);
+    return (
+      Math.imul(a, 73856093) ^
+      Math.imul(b, 19349663) ^
+      Math.imul(c, 83492791) ^
+      Math.imul(d, 2654435761) ^
+      Math.imul(modeCode * 17 + (this.passerelleDeployed ? 1 : 0), 1597334677) ^
+      Math.imul(weatherCode, 2246822519)
+    ) >>> 0;
   }
 }

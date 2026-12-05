@@ -51,17 +51,13 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
 
       <section class="ops-sec">
         <div class="sec-label">Weather &amp; Lagoon Conditions</div>
-        <div class="btn-row">
-          ${WEATHER_PRESETS.map((w) => `<button class="chip-btn" data-weather="${w.id}">${w.label}</button>`).join('')}
-        </div>
+        <div class="btn-row" id="ops-weather-row"></div>
       </section>
 
       <section class="ops-sec">
         <div class="sec-label">Governance &amp; Tourism Policy</div>
         <div class="sub-label">Day-Tripper Access Fee (Contributo di Accesso)</div>
-        <div class="btn-row">
-          ${[0, 5, 10, 20].map((f) => `<button class="chip-btn" data-fee="${f}">€${f}</button>`).join('')}
-        </div>
+        <div class="btn-row" id="ops-fee-row"></div>
         <div class="sub-label">ACTV Vaporetto Service</div>
         <div class="btn-row">
           <button class="chip-btn" data-headway="normal">Normal</button>
@@ -99,6 +95,23 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
     </div>
   `;
   parent.appendChild(el);
+
+  const weatherRow = el.querySelector<HTMLElement>('#ops-weather-row')!;
+  for (const w of WEATHER_PRESETS) {
+    const btn = document.createElement('button');
+    btn.className = 'chip-btn';
+    btn.dataset.weather = w.id;
+    btn.textContent = w.label;
+    weatherRow.appendChild(btn);
+  }
+  const feeRow = el.querySelector<HTMLElement>('#ops-fee-row')!;
+  for (const f of [0, 5, 10, 20]) {
+    const btn = document.createElement('button');
+    btn.className = 'chip-btn';
+    btn.dataset.fee = String(f);
+    btn.textContent = `€${f}`;
+    feeRow.appendChild(btn);
+  }
 
   el.querySelectorAll<HTMLButtonElement>('[data-weather]').forEach((b) =>
     b.addEventListener('click', () => cb.onWeather(b.dataset.weather as WeatherPresetId)),
@@ -169,9 +182,25 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
 
       const logEl = stat('log');
       const entries = sim.eventLog.slice(-6).reverse();
-      logEl.innerHTML = entries.length
-        ? entries.map((item) => `<div class="log-row"><span>${formatClock(item.timeS)}</span>${item.text}</div>`).join('')
-        : '<div class="log-row"><span>--:--</span>Lagoon operations nominal</div>';
+      const frag = document.createDocumentFragment();
+      if (entries.length === 0) {
+        const row = document.createElement('div');
+        row.className = 'log-row';
+        const ts = document.createElement('span');
+        ts.textContent = '--:--';
+        row.append(ts, document.createTextNode('Lagoon operations nominal'));
+        frag.appendChild(row);
+      } else {
+        for (const item of entries) {
+          const row = document.createElement('div');
+          row.className = 'log-row';
+          const ts = document.createElement('span');
+          ts.textContent = formatClock(item.timeS);
+          row.append(ts, document.createTextNode(item.text));
+          frag.appendChild(row);
+        }
+      }
+      logEl.replaceChildren(frag);
     },
   };
 }

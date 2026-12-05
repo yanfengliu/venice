@@ -93,15 +93,16 @@ try {
           if (frames < 75) return void requestAnimationFrame(tick);
           const boatsMoved = sim.marine.vessels.filter((v) => b0.has(v.id) && Math.hypot(v.x - b0.get(v.id)[0], v.y - b0.get(v.id)[1]) > 0.3).length;
           const peopleMoved = sim.people.people.filter((p) => p0.has(p.id) && Math.hypot(p.x - p0.get(p.id)[0], p.y - p0.get(p.id)[1]) > 0.3).length;
-          done({ dt: sim.time - t0, boatsMoved, peopleMoved, totalPeople: sim.people.people.length });
+          const rendered = window.__venice.renderedInstances();
+          done({ dt: sim.time - t0, boatsMoved, peopleMoved, totalPeople: sim.people.people.length, rendered });
         };
         requestAnimationFrame(tick);
       }),
   );
   await check(
-    'opens as living Venice with boats and crowds moving on first frame',
-    motion.dt > 0.5 && motion.boatsMoved >= 15 && motion.peopleMoved >= 100,
-    `${motion.boatsMoved} boats & ${motion.peopleMoved}/${motion.totalPeople} people moved in ${motion.dt.toFixed(1)} s`,
+    'opens as living Venice with rendered boats and crowds moving on first frame',
+    motion.dt > 0.5 && motion.boatsMoved >= 15 && motion.peopleMoved >= 100 && motion.rendered.vessels >= 50 && motion.rendered.people >= 500,
+    `${motion.boatsMoved} boats (${motion.rendered.vessels} drawn) & ${motion.peopleMoved}/${motion.totalPeople} people (${motion.rendered.people} drawn) in ${motion.dt.toFixed(1)} s`,
   );
 
   // Speed, Pause, Keyboard [ and ]
@@ -212,14 +213,51 @@ try {
   await page.waitForTimeout(200);
   await check('Escape closes Inspector and releases follow', !(await page.isVisible('.inspector-card')));
 
-  // Sestiere & Tide Map (M)
+  // Real canvas click picks a visible unoccluded vessel at its exact screen pixel (occlusion-aware!)
+  await page.click('[data-preset="salute"]');
+  await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
+  const visibleVessel = await page.evaluate(() => {
+    const sim = window.__venice.sim();
+    for (const v of sim.marine.vessels) {
+      const p = window.__venice.screenOfVessel(v.id);
+      if (!p || !p.onScreen || p.sx < 120 || p.sx > 1400 || p.sy < 120 || p.sy > 960) continue;
+      const picked = window.__venice.pickAt(p.sx, p.sy);
+      if (picked && picked.kind === 'vessel' && picked.id === v.id) {
+        return { id: v.id, callsign: v.callsign, sx: p.sx, sy: p.sy };
+      }
+    }
+    return null;
+  });
+  let canvasPickOk = false;
+  let canvasPickDetail = 'no visible unoccluded vessel found';
+  if (visibleVessel) {
+    await page.mouse.click(visibleVessel.sx, visibleVessel.sy);
+    await page.waitForTimeout(250);
+    const sel = await page.evaluate(() => window.__venice.selected());
+    canvasPickOk = Boolean(sel && sel.kind === 'vessel' && sel.id === visibleVessel.id && (await page.isVisible('.inspector-card')));
+    canvasPickDetail = `${visibleVessel.callsign} (#${visibleVessel.id}) at (${Math.round(visibleVessel.sx)}, ${Math.round(visibleVessel.sy)})`;
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+  }
+  await check('clicking a visible vessel on the canvas selects it in Inspector', canvasPickOk, canvasPickDetail);
+
+  // Sestiere & Tide Map (M) — assert real settled camera movement to Dorsoduro!
   await page.keyboard.press('KeyM');
   await page.waitForTimeout(450);
   const mapOpen = await page.isVisible('.map-panel .venice-minimap');
   await check('M opens Sestiere & Tide minimap', mapOpen, '', true);
+  const beforeMap = await page.evaluate(() => window.__venice.view());
   await page.click('[data-sestiere="dorsoduro"]');
-  await page.waitForTimeout(400);
-  await check('clicking Dorsoduro on map moves camera', true);
+  await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
+  const afterMap = await page.evaluate(() => window.__venice.view());
+  const movedDist = Math.hypot(afterMap.x - beforeMap.x, afterMap.y - beforeMap.y);
+  // Dorsoduro centre is ~(-523, -611) in local metres
+  const distToDorsoduro = Math.hypot(afterMap.x - -523, afterMap.y - -611);
+  await check(
+    'clicking Dorsoduro on map moves camera to Dorsoduro',
+    movedDist > 200 && distToDorsoduro < 120,
+    `moved ${Math.round(movedDist)} m -> (${Math.round(afterMap.x)}, ${Math.round(afterMap.y)})`,
+  );
 
   // Hide HUD (H) keeps OpenStreetMap ODbL credit visible
   await page.keyboard.press('KeyH');

@@ -79,23 +79,23 @@ class ModelBuilder {
     for (let i = 1; i < stations.length; i += 1) {
       const [z0, b0, t0, yb0, yt0] = stations[i - 1];
       const [z1, b1, t1, yb1, yt1] = stations[i];
-      // Starboard side (+x)
-      this.quad([b0, yb0, z0], [b1, yb1, z1], [t1, yt1, z1], [t0, yt0, z0], sideSlot);
-      // Port side (-x)
-      this.quad([-b1, yb1, z1], [-b0, yb0, z0], [-t0, yt0, z0], [-t1, yt1, z1], sideSlot);
-      // Deck top
-      this.quad([-t0, yt0, z0], [t0, yt0, z0], [t1, yt1, z1], [-t1, yt1, z1], deckSlot);
-      // Keel bottom
-      this.quad([b0, yb0, z0], [-b0, yb0, z0], [-b1, yb1, z1], [b1, yb1, z1], sideSlot);
+      // Starboard side (+x outward normal)
+      this.quad([b1, yb1, z1], [b0, yb0, z0], [t0, yt0, z0], [t1, yt1, z1], sideSlot);
+      // Port side (-x outward normal)
+      this.quad([-b0, yb0, z0], [-b1, yb1, z1], [-t1, yt1, z1], [-t0, yt0, z0], sideSlot);
+      // Deck top (+y upward normal)
+      this.quad([-t0, yt0, z0], [-t1, yt1, z1], [t1, yt1, z1], [t0, yt0, z0], deckSlot);
+      // Keel bottom (-y downward normal)
+      this.quad([b0, yb0, z0], [b1, yb1, z1], [-b1, yb1, z1], [-b0, yb0, z0], sideSlot);
     }
-    // Transom caps
+    // Transom caps (stern -z outward, bow +z outward)
     const first = stations[0];
     if (first[2] > 0.05) {
-      this.quad([-first[1], first[3], first[0]], [first[1], first[3], first[0]], [first[2], first[4], first[0]], [-first[2], first[4], first[0]], sideSlot);
+      this.quad([first[1], first[3], first[0]], [-first[1], first[3], first[0]], [-first[2], first[4], first[0]], [first[2], first[4], first[0]], sideSlot);
     }
     const last = stations[stations.length - 1];
     if (last[2] > 0.05) {
-      this.quad([last[1], last[3], last[0]], [-last[1], last[3], last[0]], [-last[2], last[4], last[0]], [last[2], last[4], last[0]], sideSlot);
+      this.quad([-last[1], last[3], last[0]], [last[1], last[3], last[0]], [last[2], last[4], last[0]], [-last[2], last[4], last[0]], sideSlot);
     }
   }
 

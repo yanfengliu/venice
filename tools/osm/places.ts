@@ -147,25 +147,59 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
     candidates.push({ name: w.tags.name, x, y, ...cls });
   }
 
-  // Deterministic ordering by spatial hash so OSM extraction is 100% repeatable
-  candidates.sort((a, b) => (a.x - b.x) * 1000 + (a.y - b.y));
-
+  // Stratified round-robin sampling across every Venice sestiere so eastern districts
+  // (San Marco, Castello) are represented fairly alongside western ones.
+  const sestiereOrder = ['san-marco', 'san-polo', 'santa-croce', 'dorsoduro', 'cannaregio', 'castello', 'giudecca', 'san-giorgio', 'tronchetto'] as const;
+  const byKindAndSestiere = new Map<string, Candidate[]>();
   for (const c of candidates) {
-    if (kindCounts[c.kind] >= kindCap[c.kind]) continue;
-    // Keep spatial spread (~32 m minimum between businesses of the same kind so every sestiere gets coverage)
-    let tooClose = false;
-    for (const [ux, uy] of usedPositions) {
-      if (Math.hypot(c.x - ux, c.y - uy) < 26) {
-        tooClose = true;
-        break;
+    const s = sestiereAt(c.x, c.y);
+    const key = `${c.kind}:${s}`;
+    let arr = byKindAndSestiere.get(key);
+    if (!arr) {
+      arr = [];
+      byKindAndSestiere.set(key, arr);
+    }
+    arr.push(c);
+  }
+  // Deterministic ordering inside each (kind, sestiere) bucket using spatial Morton-like hash
+  for (const arr of byKindAndSestiere.values()) {
+    arr.sort((a, b) => {
+      const ha = Math.round(a.x * 13 + a.y * 29) & 0xffff;
+      const hb = Math.round(b.x * 13 + b.y * 29) & 0xffff;
+      return ha - hb || a.name.localeCompare(b.name);
+    });
+  }
+
+  for (const kind of Object.keys(kindCap) as BusinessKind[]) {
+    const cursors = sestiereOrder.map((s) => ({
+      sestiere: s,
+      list: byKindAndSestiere.get(`${kind}:${s}`) ?? [],
+      idx: 0,
+    }));
+    let progressed = true;
+    while (kindCounts[kind] < kindCap[kind] && progressed) {
+      progressed = false;
+      for (const bucket of cursors) {
+        if (kindCounts[kind] >= kindCap[kind]) break;
+        while (bucket.idx < bucket.list.length) {
+          const c = bucket.list[bucket.idx++];
+          let tooClose = false;
+          for (const [ux, uy] of usedPositions) {
+            if (Math.hypot(c.x - ux, c.y - uy) < 22) {
+              tooClose = true;
+              break;
+            }
+          }
+          if (tooClose) continue;
+          kindCounts[kind] += 1;
+          const id = `biz-${kind}-${kindCounts[kind]}`;
+          const tier: 1 | 2 | 3 = bucket.sestiere === 'san-marco' && c.priceTier < 3 ? ((c.priceTier + 1) as 2 | 3) : c.priceTier;
+          addBiz(id, c.name, kind, c.x, c.y, c.capacity, tier);
+          progressed = true;
+          break;
+        }
       }
     }
-    if (tooClose) continue;
-    kindCounts[c.kind] += 1;
-    const id = `biz-${c.kind}-${kindCounts[c.kind]}`;
-    const s = sestiereAt(c.x, c.y);
-    const tier: 1 | 2 | 3 = s === 'san-marco' && c.priceTier < 3 ? ((c.priceTier + 1) as 2 | 3) : c.priceTier;
-    addBiz(id, c.name, c.kind, c.x, c.y, c.capacity, tier);
   }
 
   // ---- Iconic Venetian Campi (meeting plazas, outdoor cafés, market life, pigeons) --------

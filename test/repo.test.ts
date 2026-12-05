@@ -109,4 +109,23 @@ describe('simulation boundary', () => {
     }
     expect(offenders).toEqual([]);
   });
+
+  it('builds dynamic HUD tables and inspector panels with safe DOM nodes rather than interpolated innerHTML (F26)', () => {
+    const uiFiles = ['src/ui/boards.ts', 'src/ui/ops.ts', 'src/ui/inspector.ts'];
+    const offenders: string[] = [];
+    for (const file of uiFiles) {
+      const code = stripComments(file);
+      for (const m of code.matchAll(/\.innerHTML\s*[+]?=\s*(`[\s\S]*?`|'[^']*'|"[^"]*"|[^\n;]+)/g)) {
+        const rhs = m[1];
+        if (rhs.includes('${') || !/^(`|'|")/.test(rhs)) {
+          offenders.push(`${file}: dynamic innerHTML assignment`);
+        }
+      }
+      const updateIdx = code.lastIndexOf('update(');
+      if (updateIdx !== -1 && /\.innerHTML\s*[+=]/.test(code.slice(updateIdx))) {
+        offenders.push(`${file}: innerHTML used inside update()`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
 });

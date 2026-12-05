@@ -10,6 +10,10 @@ export type Selection =
   | { kind: 'business'; id: string };
 
 const proj = new THREE.Vector3();
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const worldPt = new THREE.Vector3();
+const losDir = new THREE.Vector3();
 
 export function screenOf(
   camera: THREE.PerspectiveCamera,
@@ -28,6 +32,27 @@ export function screenOf(
   };
 }
 
+function isOccluded(
+  camera: THREE.PerspectiveCamera,
+  tx: number,
+  ty: number,
+  th: number,
+  occluders: THREE.Object3D[],
+  marginM: number,
+): boolean {
+  if (occluders.length === 0) return false;
+  worldPt.set(tx, th, -ty);
+  losDir.subVectors(worldPt, camera.position);
+  const dist = losDir.length();
+  if (dist <= marginM) return false;
+  losDir.multiplyScalar(1 / dist);
+  raycaster.set(camera.position, losDir);
+  raycaster.near = 0.5;
+  raycaster.far = dist - marginM;
+  const hits = raycaster.intersectObjects(occluders, true);
+  return hits.length > 0;
+}
+
 export function pickEntity(
   sim: Sim,
   camera: THREE.PerspectiveCamera,
@@ -35,44 +60,74 @@ export function pickEntity(
   clientY: number,
   w: number,
   vh: number,
+  occluders: THREE.Object3D[] = [],
 ): Selection | null {
+  camera.updateMatrixWorld();
+  // Measure scene occlusion along the actual click ray so roofs/walls block hidden boats/people behind them
+  let rayOccluderDist = Infinity;
+  if (occluders.length > 0) {
+    ndc.set((clientX / Math.max(1, w)) * 2 - 1, -(clientY / Math.max(1, vh)) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    raycaster.near = 0.5;
+    raycaster.far = 20_000;
+    const hits = raycaster.intersectObjects(occluders, true);
+    if (hits.length > 0) rayOccluderDist = hits[0].distance;
+  }
+
   let best: Selection | null = null;
   let bestDist = 30;
+  let bestCamDist = Infinity;
 
-  // 1. Vessels (highest priority on canals)
+  // 1. Vessels (must be in front of occluding roofs/buildings along both click ray and LOS)
   for (const v of sim.marine.vessels) {
-    const p = screenOf(camera, v.x, v.y, sim.tide.lagoonLevelM + 1.2, w, vh);
+    const h = sim.tide.lagoonLevelM + 1.4;
+    const p = screenOf(camera, v.x, v.y, h, w, vh);
     if (!p.onScreen) continue;
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
-    if (d < bestDist) {
+    if (d >= bestDist) continue;
+    const camDist = worldPt.set(v.x, h, -v.y).distanceTo(camera.position);
+    if (camDist > rayOccluderDist + 4.0) continue;
+    if (isOccluded(camera, v.x, v.y, h, occluders, 3.5)) continue;
+    if (d < bestDist || camDist < bestCamDist) {
       bestDist = d;
+      bestCamDist = camDist;
       best = { kind: 'vessel', id: v.id };
     }
   }
   if (best) return best;
 
-  // 2. Active pedestrians & handcart porters
+  // 2. Active pedestrians & handcart porters (also occlusion-checked)
   bestDist = 20;
+  bestCamDist = Infinity;
   for (const person of sim.people.people) {
-    if (person.state === 'riding-vaporetto') continue;
-    const p = screenOf(camera, person.x, person.y, person.z + 1.0, w, vh);
+    if (person.state === 'riding-vaporetto' || person.state === 'riding-taxi' || person.state === 'riding-gondola') continue;
+    const h = person.z + 1.1;
+    const p = screenOf(camera, person.x, person.y, h, w, vh);
     if (!p.onScreen) continue;
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
-    if (d < bestDist) {
-      bestDist = d;
-      best = { kind: 'person', id: person.id };
-    }
+    if (d >= bestDist) continue;
+    const camDist = worldPt.set(person.x, h, -person.y).distanceTo(camera.position);
+    if (camDist > rayOccluderDist + 2.5) continue;
+    if (isOccluded(camera, person.x, person.y, h, occluders, 2.0)) continue;
+    bestDist = d;
+    bestCamDist = camDist;
+    best = { kind: 'person', id: person.id };
   }
   if (best) return best;
 
-  // 3. Real Venetian businesses
+  // 3. Real Venetian businesses (closest visible storefront/building to click ray)
   bestDist = 28;
+  bestCamDist = Infinity;
   for (const b of sim.economy.businesses) {
-    const p = screenOf(camera, b.site.x, b.site.y, elevationAt(b.site.x, b.site.y) + 5, w, vh);
+    const h = elevationAt(b.site.x, b.site.y) + 5;
+    const p = screenOf(camera, b.site.x, b.site.y, h, w, vh);
     if (!p.onScreen) continue;
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
+    const camDist = worldPt.set(b.site.x, h, -b.site.y).distanceTo(camera.position);
+    if (camDist > rayOccluderDist + 24.0) continue;
     if (d < bestDist) {
       bestDist = d;
+      bestCamDist = camDist;
       best = { kind: 'business', id: b.site.id };
     }
   }

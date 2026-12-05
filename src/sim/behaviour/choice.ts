@@ -45,17 +45,17 @@ export function chooseTravelMode(input: ModeChoiceInput, u: number): TravelMode 
     utils.push(vapU);
   }
 
-  if (input.isTourist && input.budgetEur >= input.taxiFareEur * 1.4 && distKm > 0.65) {
+  if (input.isTourist && input.budgetEur >= input.taxiFareEur * 1.2 && distKm > 0.55) {
     modes.push('waterTaxi');
     const costRatio = input.taxiFareEur / Math.max(20, input.budgetEur);
-    const taxiU = -0.9 + distKm * 1.1 + input.fatigue * 1.2 + (1 - input.outdoorAppeal) * 1.2 - costRatio * 5.5;
+    const taxiU = 0.25 + distKm * 1.35 + input.fatigue * 1.4 + (1 - input.outdoorAppeal) * 1.3 - costRatio * 3.4;
     utils.push(taxiU);
   }
 
-  if (input.isTourist && input.hasGondolaOption && input.budgetEur >= input.gondolaFareEur * 1.25 && input.outdoorAppeal > 0.55) {
+  if (input.isTourist && input.hasGondolaOption && input.budgetEur >= input.gondolaFareEur * 1.15 && input.outdoorAppeal > 0.55) {
     modes.push('gondola');
     const costRatio = input.gondolaFareEur / Math.max(20, input.budgetEur);
-    const gondU = -0.3 + input.outdoorAppeal * 1.2 - costRatio * 4.5;
+    const gondU = 0.75 + input.outdoorAppeal * 1.4 - costRatio * 2.8;
     utils.push(gondU);
   }
 

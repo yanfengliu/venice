@@ -79,9 +79,10 @@ export function stepHydrodynamics(input: HydroStepInput): HydroStepOutput {
   // Municipal speed violation check (emergency launches exempt)
   const speeding = input.kind !== 'emergency' && groundSpeedMs > edge.speedLimit + 0.35;
 
-  // Buoyancy heave, pitch & roll from local Adriatic wave chop + shelter + vessel inertia
+  // Buoyancy heave, pitch & roll from local Adriatic wave chop + shelter + true vessel mass inertia
+  // Calibrated across the real fleet range (650 kg gondola ~1.85x vs 34,000 kg vaporetto ~0.48x).
   const localWave = input.waveHeightM * (edge.kind === 'rio' ? 0.22 : edge.kind === 'grand' ? 0.55 : 1.0);
-  const massDamp = clamp(3200 / Math.sqrt(spec.massKg), 0.35, 1.35);
+  const massDamp = clamp(Math.pow(4000 / Math.max(400, spec.massKg), 0.34), 0.42, 1.85);
   const phase = input.timeS * (1.8 + 0.35 * (input.vesselId % 5)) + input.vesselId * 1.73;
   const heaveM = Math.sin(phase) * localWave * 0.42 * massDamp;
   const rollRad = Math.cos(phase * 0.87 + 0.5) * localWave * 0.16 * massDamp;

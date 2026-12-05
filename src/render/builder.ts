@@ -218,7 +218,9 @@ export class MeshBuilder {
   }
 }
 
-/** Triangulate flat CCW ring with optional holes into builder at per-vertex elevation heightFn(x, y). */
+/** Triangulate flat CCW ring with optional holes into builder at per-vertex elevation heightFn(x, y).
+ *  When `maxEdgeM > 0`, recursively 4-way subdivides large triangles so interior terrain bowls
+ *  (such as Piazza San Marco at +0.82 m ZMPS) faithfully sample `heightFn(x, y)`. */
 export function fillFlatPolygon(
   builder: MeshBuilder,
   outer: readonly number[],
@@ -226,6 +228,7 @@ export function fillFlatPolygon(
   heightFn: (x: number, y: number) => number,
   color: RGB,
   uvScale = 0.05,
+  maxEdgeM = 0,
 ): void {
   const contour: THREE.Vector2[] = [];
   for (let i = 0; i < outer.length; i += 2) contour.push(new THREE.Vector2(outer[i], outer[i + 1]));
@@ -237,28 +240,70 @@ export function fillFlatPolygon(
   });
   const faces = THREE.ShapeUtils.triangulateShape(contour, holeVecs);
   const all = [...contour, ...holeVecs.flat()];
+
+  const emitTri = (
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    cx: number,
+    cy: number,
+    depth: number,
+  ): void => {
+    if (maxEdgeM > 0 && depth < 9) {
+      const ab = Math.hypot(bx - ax, by - ay);
+      const bc = Math.hypot(cx - bx, cy - by);
+      const ca = Math.hypot(ax - cx, ay - cy);
+      const longest = Math.max(ab, bc, ca);
+      // Refine extra finely around Piazza San Marco's low flood bowl so Acqua Alta physically floods the piazza
+      const mx = (ax + bx + cx) / 3;
+      const my = (ay + by + cy) / 3;
+      const inLowZone =
+        Math.hypot(mx - 468, my + 367) < 260 ||
+        heightFn(mx, my) < 0.96 ||
+        heightFn(ax, ay) < 0.92 ||
+        heightFn(bx, by) < 0.92 ||
+        heightFn(cx, cy) < 0.92;
+      const limit = inLowZone ? Math.min(maxEdgeM, 14) : maxEdgeM;
+      if (longest > limit) {
+        const mabx = (ax + bx) * 0.5;
+        const maby = (ay + by) * 0.5;
+        const mbcx = (bx + cx) * 0.5;
+        const mbcy = (by + cy) * 0.5;
+        const mcax = (cx + ax) * 0.5;
+        const mcay = (cy + ay) * 0.5;
+        emitTri(ax, ay, mabx, maby, mcax, mcay, depth + 1);
+        emitTri(mabx, maby, bx, by, mbcx, mbcy, depth + 1);
+        emitTri(mcax, mcay, mbcx, mbcy, cx, cy, depth + 1);
+        emitTri(mabx, maby, mbcx, mbcy, mcax, mcay, depth + 1);
+        return;
+      }
+    }
+    builder.tri(
+      ax,
+      ay,
+      heightFn(ax, ay),
+      bx,
+      by,
+      heightFn(bx, by),
+      cx,
+      cy,
+      heightFn(cx, cy),
+      color,
+      ax * uvScale,
+      ay * uvScale,
+      bx * uvScale,
+      by * uvScale,
+      cx * uvScale,
+      cy * uvScale,
+    );
+  };
+
   for (const [ia, ib, ic] of faces) {
     const a = all[ia];
     const b = all[ib];
     const c = all[ic];
-    builder.tri(
-      a.x,
-      a.y,
-      heightFn(a.x, a.y),
-      b.x,
-      b.y,
-      heightFn(b.x, b.y),
-      c.x,
-      c.y,
-      heightFn(c.x, c.y),
-      color,
-      a.x * uvScale,
-      a.y * uvScale,
-      b.x * uvScale,
-      b.y * uvScale,
-      c.x * uvScale,
-      c.y * uvScale,
-    );
+    emitTri(a.x, a.y, b.x, b.y, c.x, c.y, 0);
   }
 }
 

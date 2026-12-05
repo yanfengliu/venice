@@ -39,21 +39,36 @@ function addArchedSpan(
     const z0 = archAt(t0);
     const z1 = archAt(t1);
 
-    // Top deck & soffit underside
+    // Top deck (CCW from +Y upward normal) & soffit underside (downward normal)
     builder.quad(
       ax - nx * hw,
       ay - ny * hw,
       z0,
-      ax + nx * hw,
-      ay + ny * hw,
-      z0,
-      bx + nx * hw,
-      by + ny * hw,
-      z1,
       bx - nx * hw,
       by - ny * hw,
       z1,
+      bx + nx * hw,
+      by + ny * hw,
+      z1,
+      ax + nx * hw,
+      ay + ny * hw,
+      z0,
       deckCol,
+    );
+    builder.quad(
+      ax - nx * hw,
+      ay - ny * hw,
+      z0 - deckThick,
+      ax + nx * hw,
+      ay + ny * hw,
+      z0 - deckThick,
+      bx + nx * hw,
+      by + ny * hw,
+      z1 - deckThick,
+      bx - nx * hw,
+      by - ny * hw,
+      z1 - deckThick,
+      tint(deckCol, 0.72),
     );
     // Side fascia thickness
     const sideCol = tint(parapetCol, 0.88);
@@ -87,22 +102,23 @@ function addArchedSpan(
       z1 + paraH,
       sideCol,
     );
-    // Parapet top coping
+    // Parapet top coping (upward +Y normal on both sides)
     for (const side of [-1, 1]) {
-      const inner = hw - paraW;
+      const lo = side === 1 ? hw - paraW : -hw;
+      const hi = side === 1 ? hw : -(hw - paraW);
       builder.quad(
-        ax + nx * side * inner,
-        ay + ny * side * inner,
+        ax + nx * lo,
+        ay + ny * lo,
         z0 + paraH,
-        ax + nx * side * hw,
-        ay + ny * side * hw,
+        bx + nx * lo,
+        by + ny * lo,
+        z1 + paraH,
+        bx + nx * hi,
+        by + ny * hi,
+        z1 + paraH,
+        ax + nx * hi,
+        ay + ny * hi,
         z0 + paraH,
-        bx + nx * side * hw,
-        by + ny * side * hw,
-        z1 + paraH,
-        bx + nx * side * inner,
-        by + ny * side * inner,
-        z1 + paraH,
         parapetCol,
       );
     }

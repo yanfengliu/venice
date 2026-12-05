@@ -63,6 +63,10 @@ export class PeopleLayer {
     }
   }
 
+  renderedCount(): { people: number; carts: number } {
+    return { people: this.peopleMesh?.count ?? 0, carts: this.cartMesh?.count ?? 0 };
+  }
+
   update(people: readonly Person[], animSeconds: number): void {
     if (!this.peopleMesh) return;
     let pCount = 0;
@@ -70,8 +74,8 @@ export class PeopleLayer {
 
     for (let i = 0; i < people.length; i += 1) {
       const p = people[i];
-      // People riding inside a vaporetto cabin are carried by the boat; show walkers, visitors, pier waiters & porters
-      if (p.state === 'riding-vaporetto') continue;
+      // People riding inside a vaporetto, water taxi or gondola are carried by the boat
+      if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') continue;
       if (pCount >= this.maxPeople) break;
 
       // Subtle lateral jitter so crowds spread across calle width rather than walking single-file on one line
