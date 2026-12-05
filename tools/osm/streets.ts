@@ -243,9 +243,9 @@ export function buildStreets(
     }
     return false;
   };
-  const segmentCrossesUnsupportedWater = (pa: Vec2, pb: Vec2, bridgePad = -0.02, density = 4): boolean => {
+  const segmentCrossesUnsupportedWater = (pa: Vec2, pb: Vec2, bridgePad = -0.05, density = 25): boolean => {
     const len = dist(pa, pb);
-    const steps = Math.max(12, Math.ceil(len * density));
+    const steps = Math.max(24, Math.ceil(len * density));
     for (let s = 0; s <= steps; s += 1) {
       const t = s / steps;
       const x = pa[0] + (pb[0] - pa[0]) * t;
@@ -351,7 +351,7 @@ export function buildStreets(
       const b = nodeIndex(p1, kind === 'bridge');
       const segLen = dist(coords[a], coords[b]);
       if (segLen > 120) continue;
-      if (kind !== 'bridge' && segmentCrossesUnsupportedWater(coords[a], coords[b], 0.0)) continue;
+      if (kind !== 'bridge' && segmentCrossesUnsupportedWater(coords[a], coords[b], -0.05)) continue;
       addEdge(a, b, segLen, width, kind);
     }
     // For open campi/piazzas, connect perimeter corners through the centre so walkers cross directly
@@ -373,7 +373,7 @@ export function buildStreets(
           if (!pLand) continue;
           const v = nodeIndex(pLand);
           const segLen = dist(coords[center], coords[v]);
-          if (segLen > 2 && segLen < 120 && !segmentCrossesUnsupportedWater(coords[center], coords[v], 0.2)) {
+          if (segLen > 2 && segLen < 120 && !segmentCrossesUnsupportedWater(coords[center], coords[v], -0.05)) {
             addEdge(center, v, segLen, 14, 'campo');
           }
         }
@@ -415,7 +415,7 @@ export function buildStreets(
           if (cand === bn) continue;
           const d = dist(pBn, coords[cand]);
           if (d >= bestD) continue;
-          if (segmentCrossesUnsupportedWater(pBn, coords[cand], 0.0)) continue;
+          if (segmentCrossesUnsupportedWater(pBn, coords[cand], -0.05)) continue;
           bestD = d;
           best = cand;
         }

@@ -2,7 +2,9 @@
 // footbridges, iconic landmarks, businesses and OpenStreetMap ODbL provenance.
 
 import { describe, expect, it } from 'vitest';
-import { alongFlatPolyline, closestOnSegment, dist, pointInFlatRing } from '../src/shared/geo.ts';
+import { alongFlatPolyline, bridgeArchOffset, closestOnSegment, dist, pointInFlatRing } from '../src/shared/geo.ts';
+import { elevationAt, railElevationAt, subdividePolyline } from '../src/shared/sestieri.ts';
+import { WalkNet } from '../src/sim/city/walk-net.ts';
 import { CONFIG } from '../src/sim/config.ts';
 import { MeshBuilder, ribbonPolyline, rgb } from '../src/render/builder.ts';
 import { loadDiskLayout, loadProvenance } from './helpers/layout.ts';
@@ -302,14 +304,91 @@ describe('Venice OSM layout', async () => {
       }
     }
     expect(unsupportedWalkEdges).toBe(0);
+    // F41: EVERY walking edge (calle, campo, OR bridge) crossing water over a rendered bridge deck must
+    // match rendered bridge deck elevation (never walking 2.4 m below Ponte Papadopoli or any other span!)
+    const walkNet = new WalkNet(layout.streets);
+    let belowBridgeDeckEdges = 0;
+    const maxBridgeDeckZ = (x: number, y: number): number => {
+      let bestZ = -1e9;
+      for (const br of layout.streets.bridges) {
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len = Math.hypot(dx, dy);
+        if (len < 1) continue;
+        const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
+        if (proj < 0 || proj > len) continue;
+        const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
+        if (perp > br.width * 0.5) continue;
+        const z = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5) + 0.25 + bridgeArchOffset(proj / len, br.arch);
+        if (z > bestZ) bestZ = z;
+      }
+      return bestZ;
+    };
+    for (let ei = 0; ei < layout.streets.edges.length; ei += 1) {
+      const e = layout.streets.edges[ei];
+      const ax = walkNet.x(e.a);
+      const ay = walkNet.y(e.a);
+      const bx = walkNet.x(e.b);
+      const by = walkNet.y(e.b);
+      const steps = Math.max(8, Math.ceil(e.length * 4));
+      for (let s = 0; s <= steps; s += 1) {
+        const t = s / steps;
+        const wx = ax + (bx - ax) * t;
+        const wy = ay + (by - ay) * t;
+        if (!isOpenWater(wx, wy)) continue;
+        const dz = maxBridgeDeckZ(wx, wy);
+        if (dz > -1e8 && dz - walkNet.elevationOnEdge(ei, t, false) > 0.15) {
+          belowBridgeDeckEdges += 1;
+          break;
+        }
+      }
+    }
+    expect(belowBridgeDeckEdges).toBe(0);
+
     // F2: Ponte Manin on straight Rio de San Salvador reports true low soffit (< 1.35 m) and Santa Lucia
-    // rail-crossed canals (Canale della Scomenzera) report true viaduct soffit (< 10 m, >= 6.0 m) rather than 99 m
+    // rail-crossed canals publish clearance <= rendered subdivided rail soffit (0 clearance overstatement)
     const maninEdge = layout.canals.edges.find((e) => e.name === 'Rio de San Salvador');
     expect(maninEdge).toBeDefined();
     expect(maninEdge!.clearance).toBeLessThan(1.35);
     const scomenzera = layout.canals.edges.filter((e) => e.name === 'Canale della Scomenzera' && e.clearance < 10);
     expect(scomenzera.length).toBeGreaterThanOrEqual(2);
-    for (const e of scomenzera) expect(e.clearance).toBeGreaterThanOrEqual(5.3);
+    const railSegs: { ax: number; ay: number; dx: number; dy: number; len2: number; za: number; zb: number }[] = [];
+    for (const rawRail of layout.streets.rails) {
+      const sub = subdividePolyline(rawRail, 4);
+      for (let k = 0; k < sub.length - 2; k += 2) {
+        const ax = sub[k], ay = sub[k + 1], bx = sub[k + 2], by = sub[k + 3];
+        const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        if (len2 > 1e-4) railSegs.push({ ax, ay, dx, dy, len2, za: railElevationAt(ax, ay), zb: railElevationAt(bx, by) });
+      }
+    }
+    for (const e of scomenzera) {
+      expect(e.clearance).toBeGreaterThanOrEqual(5.3);
+      let minRenderedSoffit = 99;
+      for (let s = 0; s <= Math.ceil(e.length); s += 1) {
+        const pt = alongFlatPolyline(e.pts, Math.min(e.length, s));
+        for (const rs of railSegs) {
+          const u = Math.max(0, Math.min(1, ((pt.x - rs.ax) * rs.dx + (pt.y - rs.ay) * rs.dy) / rs.len2));
+          if (Math.hypot(pt.x - (rs.ax + rs.dx * u), pt.y - (rs.ay + rs.dy * u)) <= 2.2) {
+            minRenderedSoffit = Math.min(minRenderedSoffit, rs.za + (rs.zb - rs.za) * u - 0.3);
+          }
+        }
+      }
+      expect(e.clearance).toBeLessThanOrEqual(minRenderedSoffit + 0.02);
+    }
+
+    // F0: No raw OSM fixed timber pier encroaches on ACTV pontoons or navigable canal fairways
+    let pierEncroach = 0;
+    for (const line of layout.land.piers) {
+      for (let i = 0; i < line.length; i += 2) {
+        const px = line[i];
+        const py = line[i + 1];
+        if (layout.canals.piers.some((p) => Math.hypot(px - p.x, py - p.y) < 16)) {
+          pierEncroach += 1;
+          break;
+        }
+      }
+    }
+    expect(pierEncroach).toBe(0);
   });
 
   it('assigns every stock-using business a freight wharf on its exact walkable island component (F7)', () => {
@@ -336,16 +415,68 @@ describe('Venice OSM layout', async () => {
       cid += 1;
     }
     const wharfById = new Map(layout.canals.wharves.map((w) => [w.id, w]));
+    const bBoxes = layout.buildings.map((bl, idx) => {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (let i = 0; i < bl.poly.length; i += 2) {
+        if (bl.poly[i] < minX) minX = bl.poly[i];
+        if (bl.poly[i] > maxX) maxX = bl.poly[i];
+        if (bl.poly[i + 1] < minY) minY = bl.poly[i + 1];
+        if (bl.poly[i + 1] > maxY) maxY = bl.poly[i + 1];
+      }
+      return { idx, minX, maxX, minY, maxY, poly: bl.poly };
+    });
+    const bldgAt = (x: number, y: number): number => {
+      for (const bb of bBoxes) {
+        if (x < bb.minX || x > bb.maxX || y < bb.minY || y > bb.maxY) continue;
+        if (pointInFlatRing(x, y, bb.poly)) return bb.idx;
+      }
+      return -1;
+    };
     let unreachable = 0;
+    let doorsInsideBldg = 0;
+    let doorsPiercingOtherBldg = 0;
     for (const b of layout.places.businesses) {
-      // F7: every business door stays on its OWN island within 65 m of its real coordinates (never moved across water)
+      // F7: every business door stays on its OWN island within 65 m, strictly OUTSIDE all buildings,
+      // with building-free access to its receiving building façade
       const bsx = layout.streets.nodes[b.streetNode * 3];
       const bsy = layout.streets.nodes[b.streetNode * 3 + 1];
       expect(dist([b.x, b.y], [bsx, bsy]), `${b.id} door proximity`).toBeLessThanOrEqual(65);
+      if (bldgAt(bsx, bsy) !== -1) doorsInsideBldg += 1;
+      let ownB = bldgAt(b.x, b.y);
+      if (ownB === -1) {
+        let bestD = 4;
+        for (const bb of bBoxes) {
+          if (b.x < bb.minX - 4 || b.x > bb.maxX + 4 || b.y < bb.minY - 4 || b.y > bb.maxY + 4) continue;
+          for (let i = 0, j = bb.poly.length - 2; i < bb.poly.length; j = i, i += 2) {
+            const dSeg = closestOnSegment([b.x, b.y], [bb.poly[j], bb.poly[j + 1]], [bb.poly[i], bb.poly[i + 1]]).distance;
+            if (dSeg < bestD) { bestD = dSeg; ownB = bb.idx; }
+          }
+        }
+      }
+      let tx = b.x;
+      let ty = b.y;
+      if (ownB !== -1) {
+        let bestD = Infinity;
+        const poly = bBoxes[ownB].poly;
+        for (let i = 0, j = poly.length - 2; i < poly.length; j = i, i += 2) {
+          const hit = closestOnSegment([bsx, bsy], [poly[j], poly[j + 1]], [poly[i], poly[i + 1]]);
+          if (hit.distance < bestD) { bestD = hit.distance; tx = hit.point[0]; ty = hit.point[1]; }
+        }
+      }
+      const segL = Math.hypot(tx - bsx, ty - bsy);
+      const steps = Math.max(10, Math.ceil(segL * 5));
+      let otherM = 0;
+      for (let k = 0; k <= steps; k += 1) {
+        const bi = bldgAt(bsx + (tx - bsx) * (k / steps), bsy + (ty - bsy) * (k / steps));
+        if (bi !== -1 && bi !== ownB) otherM += segL / steps;
+      }
+      if (otherM > 0.25) doorsPiercingOtherBldg += 1;
       if (b.kind === 'museum' || b.kind === 'hospital') continue;
       const w = wharfById.get(b.wharfId);
       if (!w || comp[b.streetNode] !== comp[w.streetNode]) unreachable += 1;
     }
+    expect(doorsInsideBldg).toBe(0);
+    expect(doorsPiercingOtherBldg).toBe(0);
     expect(unreachable).toBe(0);
   });
 

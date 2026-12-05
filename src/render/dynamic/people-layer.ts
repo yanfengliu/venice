@@ -8,13 +8,90 @@ import type { Layout } from '../../shared/layout.ts';
 import type { Person } from '../../sim/people/people.ts';
 import { flatModelMaterial, paintedSlotMaterial, type Models } from '../models/library.ts';
 
+interface IndexedRing {
+  minY: number;
+  maxY: number;
+  slabH: number;
+  ring: readonly number[];
+  slabs: readonly Float64Array[] | null;
+}
+
 interface PolyBox {
   minX: number;
   maxX: number;
   minY: number;
   maxY: number;
-  outer: readonly number[];
-  holes: readonly (readonly number[])[];
+  outer: IndexedRing;
+  holes: readonly IndexedRing[];
+}
+
+interface CachedPose {
+  px: number;
+  py: number;
+  ph: number;
+  s: number;
+  moving: boolean;
+  hasCart: boolean;
+  rx: number;
+  ry: number;
+  cx: number;
+  cy: number;
+  ch: number;
+}
+
+const GRID_CELL = 80;
+const RING_SLAB_H = 8;
+
+function cellKey(gx: number, gy: number): number {
+  return (gx + 4096) * 8192 + (gy + 4096);
+}
+
+function indexRing(ring: readonly number[]): IndexedRing {
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 1; i < ring.length; i += 2) {
+    const y = ring[i];
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  if (ring.length <= 48 || !Number.isFinite(minY) || maxY <= minY) {
+    return { minY, maxY, slabH: RING_SLAB_H, ring, slabs: null };
+  }
+  const count = Math.floor((maxY - minY) / RING_SLAB_H) + 1;
+  const buckets: number[][] = Array.from({ length: count }, () => []);
+  for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+    const xi = ring[i];
+    const yi = ring[i + 1];
+    const xj = ring[j];
+    const yj = ring[j + 1];
+    if (yi === yj) continue;
+    const lo = yi < yj ? yi : yj;
+    const hi = yi > yj ? yi : yj;
+    const s0 = Math.max(0, Math.floor((lo - minY) / RING_SLAB_H));
+    const s1 = Math.min(count - 1, Math.floor((hi - minY) / RING_SLAB_H));
+    for (let s = s0; s <= s1; s += 1) {
+      buckets[s].push(xi, yi, xj, yj);
+    }
+  }
+  const slabs = buckets.map((b) => Float64Array.from(b));
+  return { minY, maxY, slabH: RING_SLAB_H, ring, slabs };
+}
+
+function pointInIndexedRing(x: number, y: number, ir: IndexedRing): boolean {
+  if (y < ir.minY || y >= ir.maxY) return false;
+  if (!ir.slabs) return pointInFlatRing(x, y, ir.ring);
+  const idx = Math.floor((y - ir.minY) / ir.slabH);
+  if (idx < 0 || idx >= ir.slabs.length) return false;
+  const edges = ir.slabs[idx];
+  let inside = false;
+  for (let k = 0; k < edges.length; k += 4) {
+    const xi = edges[k];
+    const yi = edges[k + 1];
+    const xj = edges[k + 2];
+    const yj = edges[k + 3];
+    if (yi > y !== yj > y && x < xi + ((y - yi) / (yj - yi)) * (xj - xi)) inside = !inside;
+  }
+  return inside;
 }
 
 interface BridgeRect {
@@ -53,15 +130,19 @@ export class PeopleLayer {
   private readonly maxPeople = 2800;
   private readonly maxCarts = 80;
   private readonly hasSupportIndex: boolean;
-  private readonly islandBoxes: PolyBox[] = [];
-  private readonly cutoutGrid = new Map<string, PolyBox[]>();
-  private readonly bridgeGrid = new Map<string, BridgeRect[]>();
+  private readonly islandGrid = new Map<number, PolyBox[]>();
+  private readonly cutoutGrid = new Map<number, PolyBox[]>();
+  private readonly bridgeGrid = new Map<number, BridgeRect[]>();
+  /** Exact deduplicated local-space XZ coordinates `[lx0, lz0, ...]` of every low shoe & wheel vertex (F32). */
+  private readonly shoeVerts: number[] = [];
+  private readonly cartVerts: number[] = [];
+  /** Exact pose cache keyed by person id so stationary/same-tick frames skip polygon queries (R22). */
+  private readonly poseCache = new Map<number, CachedPose>();
 
   constructor(models: Models, layout?: Layout) {
     this.group.name = 'venice-people-and-carts';
     this.hasSupportIndex = Boolean(layout);
     if (layout) {
-      const CELL = 80;
       const toBox = (poly: { outer: readonly number[]; holes?: readonly (readonly number[])[] }): PolyBox => {
         let minX = Infinity;
         let maxX = -Infinity;
@@ -75,30 +156,44 @@ export class PeopleLayer {
           if (y < minY) minY = y;
           if (y > maxY) maxY = y;
         }
-        return { minX, maxX, minY, maxY, outer: poly.outer, holes: poly.holes ?? [] };
+        return {
+          minX,
+          maxX,
+          minY,
+          maxY,
+          outer: indexRing(poly.outer),
+          holes: (poly.holes ?? []).map(indexRing),
+        };
       };
-      for (const isl of layout.land.islands) this.islandBoxes.push(toBox(isl.poly));
-      for (const cut of layout.land.canalCutouts) {
-        const b = toBox(cut);
-        for (let gx = Math.floor(b.minX / CELL); gx <= Math.floor(b.maxX / CELL); gx += 1) {
-          for (let gy = Math.floor(b.minY / CELL); gy <= Math.floor(b.maxY / CELL); gy += 1) {
-            const k = `${gx},${gy}`;
-            let list = this.cutoutGrid.get(k);
+      const addBoxToGrid = <T extends { minX: number; maxX: number; minY: number; maxY: number }>(
+        grid: Map<number, T[]>,
+        b: T,
+      ): void => {
+        const gx0 = Math.floor(b.minX / GRID_CELL);
+        const gx1 = Math.floor(b.maxX / GRID_CELL);
+        const gy0 = Math.floor(b.minY / GRID_CELL);
+        const gy1 = Math.floor(b.maxY / GRID_CELL);
+        for (let gx = gx0; gx <= gx1; gx += 1) {
+          for (let gy = gy0; gy <= gy1; gy += 1) {
+            const k = cellKey(gx, gy);
+            let list = grid.get(k);
             if (!list) {
               list = [];
-              this.cutoutGrid.set(k, list);
+              grid.set(k, list);
             }
             list.push(b);
           }
         }
-      }
+      };
+      for (const isl of layout.land.islands) addBoxToGrid(this.islandGrid, toBox(isl.poly));
+      for (const cut of layout.land.canalCutouts) addBoxToGrid(this.cutoutGrid, toBox(cut));
       for (const br of layout.streets.bridges) {
         const dx = br.x1 - br.x0;
         const dy = br.y1 - br.y0;
         const len = Math.hypot(dx, dy);
         if (len < 1) continue;
         const halfW = br.width * 0.5;
-        const rect: BridgeRect = {
+        addBoxToGrid(this.bridgeGrid, {
           x0: br.x0,
           y0: br.y0,
           dx,
@@ -109,22 +204,25 @@ export class PeopleLayer {
           maxX: Math.max(br.x0, br.x1) + halfW,
           minY: Math.min(br.y0, br.y1) - halfW,
           maxY: Math.max(br.y0, br.y1) + halfW,
-        };
-        for (let gx = Math.floor(rect.minX / CELL); gx <= Math.floor(rect.maxX / CELL); gx += 1) {
-          for (let gy = Math.floor(rect.minY / CELL); gy <= Math.floor(rect.maxY / CELL); gy += 1) {
-            const k = `${gx},${gy}`;
-            let list = this.bridgeGrid.get(k);
-            if (!list) {
-              list = [];
-              this.bridgeGrid.set(k, list);
-            }
-            list.push(rect);
-          }
-        }
+        });
       }
     }
     const personModel = models.get('venice-person');
     if (personModel) {
+      const pPos = personModel.geometry.getAttribute('position');
+      if (pPos && pPos.count > 0) {
+        const seen = new Set<string>();
+        const yCap = personModel.info.box[1] + 0.4;
+        for (let i = 0; i < pPos.count; i += 1) {
+          if (pPos.getY(i) > yCap) continue;
+          const vx = pPos.getX(i);
+          const vz = pPos.getZ(i);
+          const k = `${vx.toFixed(4)},${vz.toFixed(4)}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          this.shoeVerts.push(vx, vz);
+        }
+      }
       const mesh = new THREE.InstancedMesh(personModel.geometry, paintedSlotMaterial(2), this.maxPeople);
       mesh.name = 'venice-crowd';
       mesh.count = 0;
@@ -142,6 +240,20 @@ export class PeopleLayer {
 
     const cartModel = models.get('venice-handcart');
     if (cartModel) {
+      const cPos = cartModel.geometry.getAttribute('position');
+      if (cPos && cPos.count > 0) {
+        const seen = new Set<string>();
+        const yCap = cartModel.info.box[1] + 0.45;
+        for (let i = 0; i < cPos.count; i += 1) {
+          if (cPos.getY(i) > yCap) continue;
+          const vx = cPos.getX(i);
+          const vz = cPos.getZ(i);
+          const k = `${vx.toFixed(4)},${vz.toFixed(4)}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          this.cartVerts.push(vx, vz);
+        }
+      }
       const mesh = new THREE.InstancedMesh(cartModel.geometry, flatModelMaterial(), this.maxCarts);
       mesh.name = 'venice-handcarts';
       mesh.count = 0;
@@ -162,7 +274,7 @@ export class PeopleLayer {
   /** Return true iff `(x, y)` sits on solid stone pavement or a rendered square-ended bridge deck (F32). */
   private isSupportedPoint(x: number, y: number): boolean {
     if (!this.hasSupportIndex) return true;
-    const key = `${Math.floor(x / 80)},${Math.floor(y / 80)}`;
+    const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
     const bList = this.bridgeGrid.get(key);
     if (bList) {
       for (let i = 0; i < bList.length; i += 1) {
@@ -174,14 +286,16 @@ export class PeopleLayer {
         if (perp <= br.halfW) return true;
       }
     }
+    const iList = this.islandGrid.get(key);
+    if (!iList) return false;
     let inIsland = false;
-    for (let i = 0; i < this.islandBoxes.length; i += 1) {
-      const ib = this.islandBoxes[i];
+    for (let i = 0; i < iList.length; i += 1) {
+      const ib = iList[i];
       if (x < ib.minX || x > ib.maxX || y < ib.minY || y > ib.maxY) continue;
-      if (!pointInFlatRing(x, y, ib.outer)) continue;
+      if (!pointInIndexedRing(x, y, ib.outer)) continue;
       let inHole = false;
       for (let h = 0; h < ib.holes.length; h += 1) {
-        if (pointInFlatRing(x, y, ib.holes[h])) {
+        if (pointInIndexedRing(x, y, ib.holes[h])) {
           inHole = true;
           break;
         }
@@ -197,10 +311,10 @@ export class PeopleLayer {
       for (let i = 0; i < cList.length; i += 1) {
         const cb = cList[i];
         if (x < cb.minX || x > cb.maxX || y < cb.minY || y > cb.maxY) continue;
-        if (!pointInFlatRing(x, y, cb.outer)) continue;
+        if (!pointInIndexedRing(x, y, cb.outer)) continue;
         let inHole = false;
         for (let h = 0; h < cb.holes.length; h += 1) {
-          if (pointInFlatRing(x, y, cb.holes[h])) {
+          if (pointInIndexedRing(x, y, cb.holes[h])) {
             inHole = true;
             break;
           }
@@ -211,17 +325,27 @@ export class PeopleLayer {
     return true;
   }
 
-  /** Verify center and full +/-0.24 m shoe-sole footprint sit strictly on solid stone or bridge deck (F32). */
-  private isFootprintSupported(x: number, y: number): boolean {
+  /** Verify center AND every single decoded low shoe/wheel vertex sits strictly on solid stone or a rendered bridge deck (F32). */
+  private isModelSupported(
+    rx: number,
+    ry: number,
+    heading: number,
+    s: number,
+    verts: readonly number[],
+  ): boolean {
     if (!this.hasSupportIndex) return true;
-    const pad = 0.24;
-    return (
-      this.isSupportedPoint(x, y) &&
-      this.isSupportedPoint(x + pad, y + pad) &&
-      this.isSupportedPoint(x - pad, y + pad) &&
-      this.isSupportedPoint(x + pad, y - pad) &&
-      this.isSupportedPoint(x - pad, y - pad)
-    );
+    if (!this.isSupportedPoint(rx, ry)) return false;
+    const theta = heading + Math.PI / 2;
+    const cT = Math.cos(theta);
+    const sT = Math.sin(theta);
+    // Matches Three.js setFromAxisAngle(Y, theta) mapped from (wx, y, -wy):
+    // worldX = rx + (lx*cos(theta) + lz*sin(theta))*s, worldY = ry + (lx*sin(theta) - lz*cos(theta))*s
+    for (let i = 0; i < verts.length; i += 2) {
+      const lx = verts[i] * s;
+      const lz = verts[i + 1] * s;
+      if (!this.isSupportedPoint(rx + lx * cT + lz * sT, ry + lx * sT - lz * cT)) return false;
+    }
+    return true;
   }
 
   update(people: readonly Person[], animSeconds: number): void {
@@ -235,38 +359,136 @@ export class PeopleLayer {
       if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') continue;
       if (pCount >= this.maxPeople) break;
 
-      // Subtle lateral jitter so walking crowds spread across calle width, strictly clamped onto solid stone / bridges
-      // so neither the rendered center nor shoe-sole corners EVER hang over open canal water (F32)!
+      // Subtle architectural readability boost so crowds read crisply from Venetian canal views
+      const s = p.role === 'porter' ? 1.24 : 1.15;
+      const moving = p.speedMs > 0.15;
+      const wantsCart =
+        Boolean(this.cartMesh) &&
+        p.role === 'porter' &&
+        (p.state === 'porter-delivering' || p.state === 'porter-to-wharf');
+
       let rx = p.x;
       let ry = p.y;
-      if (p.speedMs > 0.15) {
-        const laneOff = ((p.id % 5) - 2) * 0.42;
-        const candX = p.x + Math.sin(p.heading) * laneOff;
-        const candY = p.y - Math.cos(p.heading) * laneOff;
-        if (this.isFootprintSupported(candX, candY)) {
-          rx = candX;
-          ry = candY;
+      let cx = 0;
+      let cy = 0;
+      let ch = p.heading;
+
+      const cached = this.poseCache.get(p.id);
+      if (
+        cached &&
+        cached.px === p.x &&
+        cached.py === p.y &&
+        cached.ph === p.heading &&
+        cached.s === s &&
+        cached.moving === moving &&
+        cached.hasCart === wantsCart
+      ) {
+        rx = cached.rx;
+        ry = cached.ry;
+        cx = cached.cx;
+        cy = cached.cy;
+        ch = cached.ch;
+      } else {
+        // Subtle lateral jitter so walking crowds spread across calle width, strictly clamped onto solid stone / bridges
+        // so neither the rendered center nor ANY decoded shoe-sole vertex EVER hangs over open canal water (F32)!
+        let supported = !this.hasSupportIndex;
+        if (moving) {
+          const laneOff = ((p.id % 5) - 2) * 0.42;
+          const candX = p.x + Math.sin(p.heading) * laneOff;
+          const candY = p.y - Math.cos(p.heading) * laneOff;
+          if (this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts)) {
+            rx = candX;
+            ry = candY;
+            supported = true;
+          }
         }
-      }
-      if (this.hasSupportIndex && !this.isFootprintSupported(rx, ry)) {
-        // If standing right on a quay rim, nudge up to 0.5 m strictly inland onto solid stone
-        outer: for (const r of [0.3, 0.55]) {
-          for (let a = 0; a < 8; a += 1) {
-            const ang = (a / 8) * Math.PI * 2;
-            const nx = p.x + Math.cos(ang) * r;
-            const ny = p.y + Math.sin(ang) * r;
-            if (this.isFootprintSupported(nx, ny)) {
-              rx = nx;
-              ry = ny;
-              break outer;
+        if (!supported && !this.isModelSupported(rx, ry, p.heading, s, this.shoeVerts)) {
+          // Nudge rim-edge riders/walkers smoothly inland onto solid stone until EVERY decoded shoe vertex clears water
+          outer: for (const r of [0.18, 0.35, 0.55, 0.8, 1.1, 1.45, 1.85, 2.35, 2.9, 3.6]) {
+            for (let a = 0; a < 16; a += 1) {
+              const ang = (a / 16) * Math.PI * 2;
+              const nx = p.x + Math.cos(ang) * r;
+              const ny = p.y + Math.sin(ang) * r;
+              if (this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts)) {
+                rx = nx;
+                ry = ny;
+                break outer;
+              }
             }
           }
         }
+        if (wantsCart) {
+          const cs = 1.2;
+          cx = rx + Math.cos(p.heading) * 1.15;
+          cy = ry + Math.sin(p.heading) * 1.15;
+          ch = p.heading;
+          if (this.hasSupportIndex && !this.isModelSupported(cx, cy, ch, cs, this.cartVerts)) {
+            let placed = false;
+            const headCands = [p.heading, p.heading + Math.PI * 0.5, p.heading + Math.PI * 0.25, p.heading - Math.PI * 0.25];
+            for (const ahead of [0.85, 0.55, 0.25, 0, -0.55]) {
+              const tx = rx + Math.cos(p.heading) * ahead;
+              const ty = ry + Math.sin(p.heading) * ahead;
+              for (const hCand of headCands) {
+                if (this.isModelSupported(tx, ty, hCand, cs, this.cartVerts)) {
+                  cx = tx;
+                  cy = ty;
+                  ch = hCand;
+                  placed = true;
+                  break;
+                }
+              }
+              if (placed) break;
+            }
+            if (!placed) {
+              cartSearch: for (const r of [0.3, 0.6, 0.95, 1.35, 1.85, 2.45, 3.2]) {
+                for (let a = 0; a < 16; a += 1) {
+                  const ang = (a / 16) * Math.PI * 2;
+                  const tx = rx + Math.cos(ang) * r;
+                  const ty = ry + Math.sin(ang) * r;
+                  for (const hCand of headCands) {
+                    if (this.isModelSupported(tx, ty, hCand, cs, this.cartVerts)) {
+                      cx = tx;
+                      cy = ty;
+                      ch = hCand;
+                      placed = true;
+                      break cartSearch;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (cached) {
+          cached.px = p.x;
+          cached.py = p.y;
+          cached.ph = p.heading;
+          cached.s = s;
+          cached.moving = moving;
+          cached.hasCart = wantsCart;
+          cached.rx = rx;
+          cached.ry = ry;
+          cached.cx = cx;
+          cached.cy = cy;
+          cached.ch = ch;
+        } else {
+          this.poseCache.set(p.id, {
+            px: p.x,
+            py: p.y,
+            ph: p.heading,
+            s,
+            moving,
+            hasCart: wantsCart,
+            rx,
+            ry,
+            cx,
+            cy,
+            ch,
+          });
+        }
       }
-      const strideBob = p.speedMs > 0.15 ? Math.abs(Math.sin(animSeconds * 7.2 + p.id)) * 0.08 : 0;
+      const strideBob = moving ? Math.abs(Math.sin(animSeconds * 7.2 + p.id)) * 0.08 : 0;
 
-      // Subtle architectural readability boost (1.18x) so crowds read crisply from Venetian canal views
-      const s = p.role === 'porter' ? 1.24 : 1.15;
       scale.set(s, s, s);
       quat.setFromAxisAngle(yAxis, p.heading + Math.PI / 2);
       pos.set(rx, p.z + strideBob, -ry);
@@ -275,14 +497,13 @@ export class PeopleLayer {
       this.peopleMesh.setColorAt(pCount, col.setHex(OUTFIT_HEX[p.outfit % OUTFIT_HEX.length]));
       pCount += 1;
 
-      // Draw a loaded Venetian handcart (carrello) rolled directly ahead of active porters (kept on solid ground/bridges)!
-      if (this.cartMesh && p.role === 'porter' && (p.state === 'porter-delivering' || p.state === 'porter-to-wharf') && cCount < this.maxCarts) {
-        let ahead = 1.15;
-        if (this.hasSupportIndex && !this.isFootprintSupported(rx + Math.cos(p.heading) * ahead, ry + Math.sin(p.heading) * ahead)) {
-          ahead = this.isFootprintSupported(rx + Math.cos(p.heading) * 0.5, ry + Math.sin(p.heading) * 0.5) ? 0.5 : 0;
-        }
-        scale.set(1.2, 1.2, 1.2);
-        pos.set(rx + Math.cos(p.heading) * ahead, p.z, -(ry + Math.sin(p.heading) * ahead));
+      // Draw a loaded Venetian handcart (carrello) rolled ahead of active porters with EVERY decoded wheel/chassis
+      // vertex verified on solid stone or rendered bridge decks (F32)!
+      if (wantsCart && this.cartMesh && cCount < this.maxCarts) {
+        const cs = 1.2;
+        scale.set(cs, cs, cs);
+        quat.setFromAxisAngle(yAxis, ch + Math.PI / 2);
+        pos.set(cx, p.z, -cy);
         mat4.compose(pos, quat, scale);
         this.cartMesh.setMatrixAt(cCount, mat4);
         cCount += 1;

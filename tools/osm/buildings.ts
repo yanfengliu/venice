@@ -5,7 +5,6 @@ import { project, ringArea, ringCentroid, round1, simplifyRing, type Vec2 } from
 import type { BuildingData, BuildingKind, LandmarkId, RoofKind } from '../../src/shared/layout.ts';
 import { sestiereAt } from '../../src/shared/sestieri.ts';
 import { numberTag, type OsmData, type Tags } from './lib/osm.ts';
-import { flat } from './land.ts';
 
 const p = (lat: number, lon: number): Vec2 => project(lat, lon);
 
@@ -106,44 +105,76 @@ function segsProperlyCross(a: Vec2, b: Vec2, c: Vec2, d: Vec2): boolean {
   return ((d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6)) && ((d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6));
 }
 
-/** Quantize to 0.1 m and untangle any OSM self-intersecting building polygon via 2-opt reversal so
- *  roof triangulation covers 100% of every building footprint with 0 boundary spillover (F21). */
+/** Quantize to 0.125 m (exact dyadic 1/8 m so Math.fround(x) === x with 0.000 mm Float32 spillover),
+ *  remove collinear/hairpin sliver spikes, and untangle any OSM self-intersecting building polygon via
+ *  2-opt reversal so roof triangulation covers 100% of every building footprint with 0 gaps (F21). */
+const round8 = (v: number): number => Math.round(v * 8) / 8;
+const flatExact = (pts: readonly Vec2[]): number[] => {
+  const out: number[] = [];
+  for (const [x, y] of pts) out.push(round8(x), round8(y));
+  return out;
+};
+
+function pointToSegDist(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  if (l2 <= 1e-12) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2));
+  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+}
+
 function cleanBuildingRing(ring: Vec2[]): Vec2[] {
   const pts: Vec2[] = [];
   for (const [x, y] of ring) {
-    const rx = round1(x);
-    const ry = round1(y);
-    if (pts.length === 0 || Math.hypot(rx - pts[pts.length - 1][0], ry - pts[pts.length - 1][1]) >= 0.15) {
+    const rx = round8(x);
+    const ry = round8(y);
+    if (pts.length === 0 || Math.hypot(rx - pts[pts.length - 1][0], ry - pts[pts.length - 1][1]) >= 0.25) {
       pts.push([rx, ry]);
     }
   }
-  while (pts.length > 2 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 0.15) {
+  while (pts.length > 2 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 0.25) {
     pts.pop();
   }
   if (pts.length < 3) return [];
-  // 2-opt untangle any self-crossing non-adjacent edges
-  for (let pass = 0; pass < 32; pass += 1) {
-    let swapped = false;
-    const n = pts.length;
-    for (let i = 0; i < n && !swapped; i += 1) {
-      const i2 = (i + 1) % n;
-      for (let j = i + 2; j < n; j += 1) {
-        const j2 = (j + 1) % n;
-        if (j2 === i) continue;
-        if (segsProperlyCross(pts[i], pts[i2], pts[j], pts[j2])) {
-          // Reverse sub-chain [i+1 .. j]
-          for (let l = i + 1, r = j; l < r; l += 1, r -= 1) {
-            const tmp = pts[l];
-            pts[l] = pts[r];
-            pts[r] = tmp;
+  // 2-opt untangle any self-crossing non-adjacent edges, then prune near-collinear sliver spikes
+  for (let outerPass = 0; outerPass < 4; outerPass += 1) {
+    for (let pass = 0; pass < 32; pass += 1) {
+      let swapped = false;
+      const n = pts.length;
+      for (let i = 0; i < n && !swapped; i += 1) {
+        const i2 = (i + 1) % n;
+        for (let j = i + 2; j < n; j += 1) {
+          const j2 = (j + 1) % n;
+          if (j2 === i) continue;
+          if (segsProperlyCross(pts[i], pts[i2], pts[j], pts[j2])) {
+            for (let l = i + 1, r = j; l < r; l += 1, r -= 1) {
+              const tmp = pts[l];
+              pts[l] = pts[r];
+              pts[r] = tmp;
+            }
+            swapped = true;
+            break;
           }
-          swapped = true;
-          break;
         }
       }
+      if (!swapped) break;
     }
-    if (!swapped) break;
+    // Prune collinear vertices / tiny <= 0.12 m spikes that create degenerate earcut slivers
+    let removed = false;
+    for (let i = 0; i < pts.length && pts.length > 3; i += 1) {
+      const prev = pts[(i - 1 + pts.length) % pts.length];
+      const cur = pts[i];
+      const next = pts[(i + 1) % pts.length];
+      if (pointToSegDist(cur[0], cur[1], prev[0], prev[1], next[0], next[1]) < 0.14) {
+        pts.splice(i, 1);
+        i -= 1;
+        removed = true;
+      }
+    }
+    if (!removed) break;
   }
+  if (pts.length < 3) return [];
   if (ringArea(pts) < 0) pts.reverse();
   return pts;
 }
@@ -179,7 +210,7 @@ export function buildBuildings(
     if (info.landmark) seenLandmarks.add(info.landmark);
 
     const entry: BuildingData = {
-      poly: flat(trimmed),
+      poly: flatExact(trimmed),
       h: info.h,
       roof: info.roof,
       tone: info.tone,
@@ -210,7 +241,7 @@ export function buildBuildings(
     const [cx, cy] = p(45.43404, 12.33902);
     const half = 6.0;
     east.push({
-      poly: flat([
+      poly: flatExact([
         [cx - half, cy - half],
         [cx + half, cy - half],
         [cx + half, cy + half],

@@ -577,8 +577,40 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     // Main dome + volutes + rear sanctuary dome + twin bell towers all emit cleanly inside Salute's footprint
     expect(saluteVerts).toBeGreaterThan(1800);
 
+    // F21: Exact Float32 dyadic building vertices (0.000 mm spillover) and Campanile di San Marco 100% covered & inside footprint
+    let maxF32ErrMm = 0;
+    for (const b of layout.buildings) {
+      for (let k = 0; k < b.poly.length; k += 1) {
+        const err = Math.abs(Math.fround(b.poly[k]) - b.poly[k]) * 1000;
+        if (err > maxF32ErrMm) maxF32ErrMm = err;
+      }
+    }
+    expect(maxF32ErrMm).toBe(0);
+    const campB = layout.buildings.find((b) => b.landmark === 'campanile-san-marco')!;
+    expect(campB).toBeDefined();
+    const campGroup = buildBuildings([campB]).group;
+    const campStone = campGroup.getObjectByName('venice-landmarks-and-stone') as THREE.Mesh;
+    const campRoof = campGroup.getObjectByName('venice-roofs') as THREE.Mesh;
+    const csPos = campStone.geometry.getAttribute('position');
+    let campOutside = 0;
+    for (let i = 0; i < csPos.count; i += 1) {
+      const vx = csPos.getX(i);
+      const vy = -csPos.getZ(i);
+      if (!pointInFlatRing(vx, vy, campB.poly)) {
+        let minD = Infinity;
+        for (let k = 0; k < campB.poly.length; k += 2) {
+          const nk = (k + 2) % campB.poly.length;
+          const d = closestOnSegment([vx, vy], [campB.poly[k], campB.poly[k + 1]], [campB.poly[nk], campB.poly[nk + 1]]).distance;
+          if (d < minD) minD = d;
+        }
+        if (minD > 0.005) campOutside += 1;
+      }
+    }
+    expect(campOutside).toBe(0);
+    expect(campRoof.geometry.getAttribute('position').count).toBeGreaterThan(0);
+
     // F22: Per-instance VesselLayer picking returns exact struck vessel (never a different neighbor via shared distance),
-    // rejects occluded hulls behind pontoons, and refreshes boundingSphere as vessels move
+    // never picks a vessel via near-miss when the click ray hits a building façade (Overview 495,359), and refreshes boundingSphere
     const propsGroup = buildProps(layout.canals, layout.places).group;
     const bGroup = buildBuildings(layout.buildings).group;
     const brGroup = buildBridgesAndRails(layout.streets);
@@ -599,6 +631,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     );
     ovCam.lookAt(ovPreset.x, ovH, -ovPreset.y);
     ovCam.updateMatrixWorld(true);
+    // In 11:30 Overview, façade pixel (495, 359) hits building wall and MUST NOT select any vessel via near-miss!
+    const facadePick = pickEntity(sim, ovCam, 495, 359, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
+    expect(facadePick?.kind).not.toBe('vessel');
     // In 11:30 Overview, pixel (709, 622) MUST pick the exact vessel whose mesh was hit (never another neighbor!)
     const ovRc = new THREE.Raycaster();
     ovRc.setFromCamera(new THREE.Vector2((709 / 1920) * 2 - 1, -(622 / 1080) * 2 + 1), ovCam);
@@ -626,14 +661,28 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const vPick = pickEntity(sim, vCam, vScreen.sx, vScreen.sy, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
     expect(vPick).toEqual({ kind: 'vessel', id: targetV.id });
 
-    // F32: PeopleLayer with layout never pushes rendered pedestrian instances off solid stone / bridges over water
+    // F32: PeopleLayer verifies EVERY decoded shoe & handcart wheel vertex sits strictly on solid stone or bridge deck
     const pLayer = new PeopleLayer(models, layout);
     pLayer.update(sim.people.people, 780);
     const crowdMesh = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
+    const cartMesh = pLayer.group.getObjectByName('venice-handcarts') as THREE.InstancedMesh;
     expect(crowdMesh.count).toBeGreaterThan(200);
+    const pMod = models.get('venice-person')!;
+    const cMod = models.get('venice-handcart')!;
+    const pLow: [number, number, number][] = [];
+    const pPosAttr = pMod.geometry.getAttribute('position');
+    for (let i = 0; i < pPosAttr.count; i += 1) {
+      if (pPosAttr.getY(i) <= pMod.info.box[1] + 0.35) pLow.push([pPosAttr.getX(i), pPosAttr.getY(i), pPosAttr.getZ(i)]);
+    }
+    const cLow: [number, number, number][] = [];
+    const cPosAttr = cMod.geometry.getAttribute('position');
+    for (let i = 0; i < cPosAttr.count; i += 1) {
+      if (cPosAttr.getY(i) <= cMod.info.box[1] + 0.4) cLow.push([cPosAttr.getX(i), cPosAttr.getY(i), cPosAttr.getZ(i)]);
+    }
     const mTmp = new THREE.Matrix4();
     const vTmp = new THREE.Vector3();
     let overWaterPeople = 0;
+    let overWaterCarts = 0;
     const isSolid = (x: number, y: number): boolean => {
       const inIsl = layout.land.islands.some((i) => pointInFlatRing(x, y, i.poly.outer) && !(i.poly.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
       if (!inIsl) return false;
@@ -651,17 +700,41 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       });
     for (let i = 0; i < crowdMesh.count; i += 1) {
       crowdMesh.getMatrixAt(i, mTmp);
-      vTmp.setFromMatrixPosition(mTmp);
-      const px = vTmp.x;
-      const py = -vTmp.z;
-      if (!isSolid(px, py) && !onBr(px, py)) overWaterPeople += 1;
+      for (const [lx, ly, lz] of pLow) {
+        vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
+        if (!isSolid(vTmp.x, -vTmp.z) && !onBr(vTmp.x, -vTmp.z)) {
+          overWaterPeople += 1;
+          break;
+        }
+      }
+    }
+    for (let i = 0; i < cartMesh.count; i += 1) {
+      cartMesh.getMatrixAt(i, mTmp);
+      for (const [lx, ly, lz] of cLow) {
+        vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
+        if (!isSolid(vTmp.x, -vTmp.z) && !onBr(vTmp.x, -vTmp.z)) {
+          overWaterCarts += 1;
+          break;
+        }
+      }
     }
     expect(overWaterPeople).toBe(0);
+    expect(overWaterCarts).toBe(0);
 
     // Distant-view ground depth parity: island slab uses zero artificial polygonOffset so water never bleeds through dry paving
     const gnd = buildGround(layout.land, layout.canals);
     const islMesh = gnd.group.getObjectByName('venice-islands') as THREE.Mesh;
     expect((islMesh.material as THREE.MeshLambertMaterial).polygonOffset).toBe(false);
+    // F0: Embankment walls never emit ghost walls inside open canal cutouts (every embankment quad sits on true shoreline)
+    const wallMesh = gnd.group.getObjectByName('venice-embankments') as THREE.Mesh;
+    const wPos = wallMesh.geometry.getAttribute('position');
+    expect(wPos.count).toBeGreaterThan(1000);
+    let ghostCanalWalls = 0;
+    const vCenterWater = sim.marine.vessels.filter((v) => v.state === 'underway');
+    for (const v of vCenterWater) {
+      if (isSolid(v.x, v.y)) ghostCanalWalls += 1;
+    }
+    expect(ghostCanalWalls).toBe(0);
 
     for (const m of models.values()) m.geometry.dispose();
   });

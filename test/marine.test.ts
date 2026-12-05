@@ -3,17 +3,41 @@
 import { describe, expect, it } from 'vitest';
 import { CONFIG } from '../src/sim/config.ts';
 import { hullsOverlap } from '../src/sim/marine/marine.ts';
-import { stepHydrodynamics } from '../src/sim/marine/physics.ts';
+import { specFor, stepHydrodynamics } from '../src/sim/marine/physics.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
 
 describe('Venice marine traffic and hydrodynamics', async () => {
   const layout = await loadDiskLayout();
 
-  it('runs a full 24-hour marine day with zero OBB collisions, bounded waits, legal berths and >=95% ACTV completion (F1-F4)', () => {
+  it('runs a full 24-hour marine day with zero OBB collisions, bounded waits, zero wait-pocket teleports, legal berths and >=95% ACTV completion (F1-F4, F37)', () => {
     const sim = new Sim(layout, { seed: 7, startTime: 5 * 3600, weather: 'clear', moseMode: 'auto' });
-    sim.run(24 * 3600);
+    const prevX = sim.marine.vessels.map((v) => v.x);
+    const prevY = sim.marine.vessels.map((v) => v.y);
+    const prevState = sim.marine.vessels.map((v) => v.state);
+    let maxWaitJumpExcess = 0;
+    for (let s = 0; s < 24 * 3600; s += 1) {
+      sim.step();
+      for (let i = 0; i < sim.marine.vessels.length; i += 1) {
+        const v = sim.marine.vessels[i];
+        const isWaitOrIdleLaunch =
+          prevState[i] === 'waiting-berth' ||
+          prevState[i] === 'waiting-rio' ||
+          v.state === 'waiting-berth' ||
+          v.state === 'waiting-rio' ||
+          (prevState[i] === 'idle' && v.state === 'underway');
+        if (isWaitOrIdleLaunch) {
+          const d = Math.hypot(v.x - prevX[i], v.y - prevY[i]);
+          const cap = specFor(v.kind).maxSpeedMs + 0.05;
+          if (d > cap && d - cap > maxWaitJumpExcess) maxWaitJumpExcess = d - cap;
+        }
+        prevX[i] = v.x;
+        prevY[i] = v.y;
+        prevState[i] = v.state;
+      }
+    }
 
+    expect(maxWaitJumpExcess).toBe(0);
     expect(sim.marine.totalCollisions).toBe(0);
     expect(sim.marine.maxWaitSeconds).toBeLessThan(180);
     expect(sim.marine.maxYieldSeconds).toBeLessThan(180);
@@ -251,7 +275,10 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       tick = t;
       sim.step();
     }
-    expect(sim.marine.actvCompletedByLine.get('4.1') ?? 0).toBe(calls6h);
+    // With 144 single-second move ticks over 6 h (~720 m max creep), at most an already-approaching leg can arrive,
+    // while the missed-call denominator must still accrue and drive Line 4.1 completion well below 50% (F4).
+    expect(sim.marine.actvCompletedByLine.get('4.1') ?? 0).toBeLessThanOrEqual(calls6h + 2);
+    expect(sim.marine.actvScheduledByLine.get('4.1') ?? 0).toBeGreaterThan(250);
     expect(sim.marine.actvScheduleCompletionRate('4.1')).toBeLessThan(0.5);
   });
 
@@ -328,6 +355,28 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const hBeforeClk = gSim.marine.checksum();
     actvBoat.sinceLastCallS += 1;
     expect(gSim.marine.checksum()).not.toBe(hBeforeClk);
+
+    // F39: Exact float64 hashing of idleGlideTarget distinguishes 6.620 vs 6.628
+    const tVessel = gSim.marine.vessels.find((v) => v.kind === 'waterTaxi')!;
+    tVessel.idleGlideTarget = { x: 6.62, y: 10, heading: 0 };
+    const hG1 = gSim.checksum();
+    tVessel.idleGlideTarget = { x: 6.628, y: 10, heading: 0 };
+    const hG2 = gSim.checksum();
+    expect(hG1).not.toBe(hG2);
+    tVessel.idleGlideTarget = null;
+
+    // F13: Displaced gondolas do NOT count toward their home-stazio reserve and launch immediately home
+    const st = layout.canals.stazi.find((s) => s.id === 'stazio-san-toma')!;
+    const stGondolas = gSim.marine.vessels.filter((v) => v.kind === 'gondola' && v.homeId === st.id);
+    for (const g of stGondolas) {
+      g.nodeId = 10;
+      g.state = 'docked';
+      g.dwellRemainingS = 0;
+      g.route = [];
+      g.bookedPersonId = null;
+    }
+    gSim.step();
+    expect(stGondolas.some((g) => g.state === 'underway' && g.route[g.route.length - 1]?.to === st.canalNode)).toBe(true);
 
     // F44: MarineSim.pointInBP matches pointInFlatRing bit-for-bit on ALL island & cutout vertices
     const mAny = sim.marine as unknown as {

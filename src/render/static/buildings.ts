@@ -99,23 +99,57 @@ function addLandmarkDetail(
   const copper = rgb(0x7c9684);
 
   if (b.landmark === 'campanile-san-marco') {
-    // Iconic 98.6 m brick shaft, marble belfry loggia, attic and golden pyramid spire
-    const w = 11.6;
-    stone.box(cx, cy, baseZ - 1, baseZ + 48, w, w, 0, brick, brick);
-    // Pilaster ribs along the shaft
-    for (const off of [-3.6, 0, 3.6]) {
-      stone.box(cx + off, cy, baseZ, baseZ + 48, 1.0, w + 0.6, 0, tint(brick, 1.08), brick);
-      stone.box(cx, cy + off, baseZ, baseZ + 48, w + 0.6, 1.0, 0, tint(brick, 1.08), brick);
+    // Iconic 98.6 m brick shaft, marble belfry loggia, attic and golden pyramid spire,
+    // extruded over the exact rotated OSM footprint with every upper tier strictly inside b.poly (F21).
+    extrudeFootprint(b, stone, baseZ - 1, baseZ + 48, brick, false);
+    fillFlatPolygon(roofs, b.poly, undefined, () => baseZ + 48, brick, 0.04);
+    // Align upper belfry, attic & pyramidal spire to the Campanile's actual footprint orientation
+    let rot = 0;
+    let bestEdgeLen = 0;
+    for (let i = 0; i < b.poly.length; i += 2) {
+      const j = (i + 2) % b.poly.length;
+      const dx = b.poly[j] - b.poly[i];
+      const dy = b.poly[j + 1] - b.poly[i + 1];
+      const len = Math.hypot(dx, dy);
+      if (len > bestEdgeLen) {
+        bestEdgeLen = len;
+        rot = Math.atan2(dy, dx);
+      }
     }
-    // White Istrian marble belfry loggia
-    stone.box(cx, cy, baseZ + 48, baseZ + 60, w + 0.8, w + 0.8, 0, marble, marble);
-    // Dark arched bell chamber recesses
-    stone.box(cx, cy, baseZ + 50, baseZ + 58, w + 1.0, 5.2, 0, rgb(0x2a2420), rgb(0x2a2420));
-    stone.box(cx, cy, baseZ + 50, baseZ + 58, 5.2, w + 1.0, 0, rgb(0x2a2420), rgb(0x2a2420));
+    const cR = Math.cos(rot);
+    const sR = Math.sin(rot);
+    const squareFits = (hw: number): boolean => {
+      for (const sx of [-hw, 0, hw]) {
+        for (const sy of [-hw, 0, hw]) {
+          if (sx === 0 && sy === 0) continue;
+          const px = cx + sx * cR - sy * sR;
+          const py = cy + sx * sR + sy * cR;
+          if (!pointInFlatRing(px, py, b.poly)) return false;
+        }
+      }
+      return true;
+    };
+    let maxHw = 2.0;
+    for (let hw = 6.5; hw >= 2.0; hw -= 0.1) {
+      if (squareFits(hw)) {
+        maxHw = hw - 0.18;
+        break;
+      }
+    }
+    const belfryW = maxHw * 2;
+    const shaftW = Math.max(4.0, belfryW - 0.5);
+    // White Istrian marble belfry loggia strictly inside footprint
+    stone.box(cx, cy, baseZ + 48, baseZ + 60, belfryW, belfryW, rot, marble, marble);
+    // Dark arched bell chamber recesses inset flush with belfry faces
+    const recessSpan = belfryW - 0.04;
+    const recessW = Math.min(4.8, belfryW * 0.45);
+    stone.box(cx, cy, baseZ + 50, baseZ + 58, recessSpan, recessW, rot, rgb(0x2a2420), rgb(0x2a2420));
+    stone.box(cx, cy, baseZ + 50, baseZ + 58, recessW, recessSpan, rot, rgb(0x2a2420), rgb(0x2a2420));
     // Sculpted attic & balustrade
-    stone.box(cx, cy, baseZ + 60, baseZ + 69, w + 0.4, w + 0.4, 0, tint(marble, 0.95), marble);
-    // Iconic pyramidal spire
-    stone.cylinder(cx, cy, baseZ + 69, baseZ + 95, 6.2, 0.01, 4, rgb(0xcf9b5e), gold);
+    stone.box(cx, cy, baseZ + 60, baseZ + 69, shaftW, shaftW, rot, tint(marble, 0.95), marble);
+    // Iconic pyramidal spire (strictly inside footprint inscribed radius)
+    const spireR = Math.min(5.6, inscribedRadius(cx, cy, b.poly) * 0.92);
+    stone.cylinder(cx, cy, baseZ + 69, baseZ + 95, spireR, 0.01, 4, rgb(0xcf9b5e), gold);
     // Golden Archangel Gabriel finial
     stone.cylinder(cx, cy, baseZ + 95, baseZ + 99.5, 0.7, 0.05, 6, gold, gold);
     return true;

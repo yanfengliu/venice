@@ -57,8 +57,9 @@ for (const e of streets.edges) {
   land.passerelle.push([ax, ay, bx, by]);
 }
 const { west, east } = buildBuildings(osm, land.bounds, log('buildings'));
-const canals = buildCanals(osm, land, [...west, ...east], streets, log('canals'));
-const places = buildPlaces(osm, land, canals, streets, log('places'));
+const allBuildings = [...west, ...east];
+const canals = buildCanals(osm, land, allBuildings, streets, log('canals'));
+const places = buildPlaces(osm, land, canals, streets, allBuildings, log('places'));
 
 writeSection('land', land);
 writeSection('streets', streets);

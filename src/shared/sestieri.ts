@@ -134,3 +134,24 @@ export function railElevationAt(x: number, y: number): number {
   }
   return base;
 }
+
+/** Subdivide a flat `[x0, y0, x1, y1, ...]` polyline so no segment exceeds `maxSegLen` metres.
+ *  Shared by `bridges.ts`, `tools/osm/canals.ts` and `marine.ts` so piecewise-linear rendered rail
+ *  viaduct decks and published marine bridge clearances agree to the millimetre (F2). */
+export function subdividePolyline(pts: readonly number[], maxSegLen = 4): number[] {
+  if (pts.length < 4) return [...pts];
+  const out: number[] = [pts[0], pts[1]];
+  for (let i = 2; i < pts.length; i += 2) {
+    const ax = pts[i - 2];
+    const ay = pts[i - 1];
+    const bx = pts[i];
+    const by = pts[i + 1];
+    const len = Math.hypot(bx - ax, by - ay);
+    const n = Math.max(1, Math.ceil(len / maxSegLen));
+    for (let k = 1; k <= n; k += 1) {
+      const t = k / n;
+      out.push(ax + (bx - ax) * t, ay + (by - ay) * t);
+    }
+  }
+  return out;
+}

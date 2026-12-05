@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import { bridgeArchOffset } from '../../shared/geo.ts';
 import type { BridgeData, Streets } from '../../shared/layout.ts';
-import { elevationAt, railElevationAt } from '../../shared/sestieri.ts';
+import { elevationAt, railElevationAt, subdividePolyline } from '../../shared/sestieri.ts';
 import { MeshBuilder, ribbonPolyline, rgb, tint, type RGB } from '../builder.ts';
 
 function addArchedSpan(
@@ -196,10 +196,11 @@ export function buildBridgesAndRails(streets: Streets): THREE.Group {
     else addArchedSpan(builder, br, baseZ, stoneDeck, istrianStone, 6);
   }
 
-  // Santa Lucia railway tracks over Ponte della Libertà (shared viaduct elevation matching marine clearance, F2)
+  // Santa Lucia railway tracks over Ponte della Libertà (subdivided to <= 4 m so rendered viaduct decks
+  // follow railElevationAt verbatim and match marine clearance calculations, F2)
   const railBallast = rgb(0x5d5a54);
   for (const line of streets.rails) {
-    ribbonPolyline(builder, line, 2.8, railElevationAt, railBallast, 0.3);
+    ribbonPolyline(builder, subdividePolyline(line, 4), 2.8, railElevationAt, railBallast, 0.3);
   }
 
   const mesh = new THREE.Mesh(builder.build(), new THREE.MeshLambertMaterial({ vertexColors: true }));

@@ -2,7 +2,7 @@
 // artisan glass/mask shops, groceries, museums, hospital), named campi, Venetian lanterns and trees.
 
 import { pointInFlatRing, project, ringCentroid, round1, type Vec2 } from '../../src/shared/geo.ts';
-import type { BusinessKind, BusinessSite, CampoPlace, Canals, Land, Places, Streets } from '../../src/shared/layout.ts';
+import type { BuildingData, BusinessKind, BusinessSite, CampoPlace, Canals, Land, Places, Streets } from '../../src/shared/layout.ts';
 import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
 import type { OsmData, Tags } from './lib/osm.ts';
 
@@ -107,7 +107,14 @@ function classifyBusiness(tags: Tags): { kind: BusinessKind; capacity: number; p
   return null;
 }
 
-export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: Streets, log: (line: string) => void): Places {
+export function buildPlaces(
+  osm: OsmData,
+  land: Land,
+  canals: Canals,
+  streets: Streets,
+  buildings: readonly BuildingData[],
+  log: (line: string) => void,
+): Places {
   const bounds = land.bounds;
   const inBox = (x: number, y: number): boolean => x >= bounds[0] && x <= bounds[2] && y >= bounds[1] && y <= bounds[3];
   const streetComp = buildStreetComponents(streets);
@@ -115,6 +122,107 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
   for (const w of canals.wharves) {
     if (w.kind !== 'waste') wharfComps.add(streetComp[w.streetNode]);
   }
+  // Spatial index over all building footprints so EVERY business door sits strictly OUTSIDE all buildings
+  // and has an unobstructed, same-bank dry line-of-sight to its receiving building façade (F7).
+  const BCELL = 40;
+  interface BldgBox {
+    idx: number;
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    poly: readonly number[];
+  }
+  const bldgBoxes: BldgBox[] = [];
+  const bldgGrid = new Map<string, BldgBox[]>();
+  for (let i = 0; i < buildings.length; i += 1) {
+    const poly = buildings[i].poly;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let k = 0; k < poly.length; k += 2) {
+      const px = poly[k];
+      const py = poly[k + 1];
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    const bb: BldgBox = { idx: i, minX, minY, maxX, maxY, poly };
+    bldgBoxes.push(bb);
+    for (let gx = Math.floor(minX / BCELL); gx <= Math.floor(maxX / BCELL); gx += 1) {
+      for (let gy = Math.floor(minY / BCELL); gy <= Math.floor(maxY / BCELL); gy += 1) {
+        const key = `${gx},${gy}`;
+        let arr = bldgGrid.get(key);
+        if (!arr) {
+          arr = [];
+          bldgGrid.set(key, arr);
+        }
+        arr.push(bb);
+      }
+    }
+  }
+  const bldgAt = (x: number, y: number): number => {
+    const arr = bldgGrid.get(`${Math.floor(x / BCELL)},${Math.floor(y / BCELL)}`);
+    if (!arr) return -1;
+    for (let i = 0; i < arr.length; i += 1) {
+      const bb = arr[i];
+      if (x < bb.minX || x > bb.maxX || y < bb.minY || y > bb.maxY) continue;
+      if (pointInFlatRing(x, y, bb.poly)) return bb.idx;
+    }
+    return -1;
+  };
+  const nearestFacadePt = (x: number, y: number, poly: readonly number[]): { x: number; y: number; d: number } => {
+    let bestD = Infinity;
+    let bx = x;
+    let by = y;
+    for (let i = 0, j = poly.length - 2; i < poly.length; j = i, i += 2) {
+      const x0 = poly[j];
+      const y0 = poly[j + 1];
+      const x1 = poly[i];
+      const y1 = poly[i + 1];
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const l2 = dx * dx + dy * dy;
+      const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / l2)) : 0;
+      const px = x0 + dx * t;
+      const py = y0 + dy * t;
+      const d = Math.hypot(x - px, y - py);
+      if (d < bestD) {
+        bestD = d;
+        bx = px;
+        by = py;
+      }
+    }
+    return { x: bx, y: by, d: bestD };
+  };
+  const receivingBldg = (x: number, y: number): number => {
+    const direct = bldgAt(x, y);
+    if (direct !== -1) return direct;
+    let best = -1;
+    let bestD = 4.0;
+    const gx0 = Math.floor((x - 4) / BCELL);
+    const gx1 = Math.floor((x + 4) / BCELL);
+    const gy0 = Math.floor((y - 4) / BCELL);
+    const gy1 = Math.floor((y + 4) / BCELL);
+    for (let gx = gx0; gx <= gx1; gx += 1) {
+      for (let gy = gy0; gy <= gy1; gy += 1) {
+        const arr = bldgGrid.get(`${gx},${gy}`);
+        if (!arr) continue;
+        for (let i = 0; i < arr.length; i += 1) {
+          const bb = arr[i];
+          if (x < bb.minX - 4 || x > bb.maxX + 4 || y < bb.minY - 4 || y > bb.maxY + 4) continue;
+          const fp = nearestFacadePt(x, y, bb.poly);
+          if (fp.d < bestD) {
+            bestD = fp.d;
+            best = bb.idx;
+          }
+        }
+      }
+    }
+    return best;
+  };
   // Exact solid-land check matching buildGround so EVERY business site AND door sits over solid ground (never water, F7)
   const islandPolys = land.islands.map((isl) => {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -157,7 +265,10 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
 
   const landStreetMask = new Uint8Array(streets.nodes.length / 3);
   for (let i = 0; i < landStreetMask.length; i += 1) {
-    if (isSolidLand(streets.nodes[i * 3], streets.nodes[i * 3 + 1], 0.5)) landStreetMask[i] = 1;
+    const nx = streets.nodes[i * 3];
+    const ny = streets.nodes[i * 3 + 1];
+    // Street door nodes must sit strictly on solid stone ground AND outside every building footprint (F7)
+    if (isSolidLand(nx, ny, 0.5) && bldgAt(nx, ny) === -1) landStreetMask[i] = 1;
   }
 
   const p = (lat: number, lon: number): Vec2 => project(lat, lon);
@@ -165,10 +276,63 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
   // ---- Seed iconic Venetian economic anchors first so they are always represented ----------
   const businesses: BusinessSite[] = [];
   const usedPositions: [number, number][] = [];
-  const addBiz = (id: string, name: string, kind: BusinessKind, rawX: number, rawY: number, capacity: number, priceTier: 1 | 2 | 3): boolean => {
+  const findClearDoorFor = (
+    x: number,
+    y: number,
+    needsFreight: boolean,
+  ): number => {
+    const ownB = receivingBldg(x, y);
+    const clearAccess = (sx: number, sy: number): boolean => {
+      // 1. Dry same-bank line of sight from door to site
+      const segL = Math.hypot(sx - x, sy - y);
+      const steps = Math.max(10, Math.ceil(segL * 4));
+      for (let k = 0; k <= steps; k += 1) {
+        const t = k / steps;
+        if (!isOnLand(x + (sx - x) * t, y + (sy - y) * t)) return false;
+      }
+      // 2. Unobstructed physical access from door to receiving building façade (or site) without piercing any other building (F7)
+      const target = ownB !== -1 ? nearestFacadePt(sx, sy, bldgBoxes[ownB].poly) : { x, y, d: 0 };
+      const fLen = Math.hypot(target.x - sx, target.y - sy);
+      const fSteps = Math.max(12, Math.ceil(fLen * 5));
+      let insideOtherM = 0;
+      for (let k = 0; k <= fSteps; k += 1) {
+        const t = k / fSteps;
+        const px = sx + (target.x - sx) * t;
+        const py = sy + (target.y - sy) * t;
+        if (!isOnLand(px, py)) return false;
+        const bi = bldgAt(px, py);
+        if (bi !== -1 && bi !== ownB) {
+          insideOtherM += fLen / fSteps;
+          if (insideOtherM > 0.08) return false;
+        }
+      }
+      return true;
+    };
+    return nearestStreetNode(
+      streets,
+      x,
+      y,
+      needsFreight && wharfComps.size > 0 ? wharfComps : undefined,
+      streetComp,
+      landStreetMask,
+      clearAccess,
+      65.1,
+    );
+  };
+  const addBiz = (
+    id: string,
+    name: string,
+    kind: BusinessKind,
+    rawX: number,
+    rawY: number,
+    capacity: number,
+    priceTier: 1 | 2 | 3,
+    isIconic = false,
+  ): boolean => {
     // Ensure business site itself sits strictly on solid island land (nudge waterfront anchors like Danieli <= 14 m inland, F7)
     let x = rawX;
     let y = rawY;
+    const needsFreight = kind !== 'museum' && kind !== 'hospital';
     if (!isSolidLand(x, y, 0.4)) {
       let found = false;
       for (let r = 2; r <= 14 && !found; r += 2) {
@@ -186,27 +350,37 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
       }
       if (!found) return false;
     }
-    // Keep EVERY business door strictly on solid ground on its OWN dry bank (no unbridged canal between site & door, <= 65 m, F7).
-    const needsFreight = kind !== 'museum' && kind !== 'hospital';
-    const sameBank = (sx: number, sy: number): boolean => {
-      const segL = Math.hypot(sx - x, sy - y);
-      const steps = Math.max(10, Math.ceil(segL * 3));
-      for (let k = 0; k <= steps; k += 1) {
-        const t = k / steps;
-        if (!isOnLand(x + (sx - x) * t, y + (sy - y) * t)) return false;
+    let streetNode = findClearDoorFor(x, y, needsFreight);
+    // For iconic Venetian landmarks whose nominal point lies behind a courtyard wall, nudge <= 22 m to the street-facing side
+    if (streetNode === -1 && isIconic) {
+      let bestDoor = -1;
+      let bestX = x;
+      let bestY = y;
+      let bestScore = Infinity;
+      for (let r = 3; r <= 24; r += 3) {
+        for (let a = 0; a < 24; a += 1) {
+          const ang = (a / 24) * Math.PI * 2;
+          const tx = rawX + Math.cos(ang) * r;
+          const ty = rawY + Math.sin(ang) * r;
+          if (!isSolidLand(tx, ty, 0.5)) continue;
+          const candDoor = findClearDoorFor(tx, ty, needsFreight);
+          if (candDoor === -1) continue;
+          const sc = r + Math.hypot(streets.nodes[candDoor * 3] - tx, streets.nodes[candDoor * 3 + 1] - ty) * 0.25;
+          if (sc < bestScore) {
+            bestScore = sc;
+            bestDoor = candDoor;
+            bestX = tx;
+            bestY = ty;
+          }
+        }
+        if (bestDoor !== -1) break;
       }
-      return true;
-    };
-    const streetNode = nearestStreetNode(
-      streets,
-      x,
-      y,
-      needsFreight && wharfComps.size > 0 ? wharfComps : undefined,
-      streetComp,
-      landStreetMask,
-      sameBank,
-      65.1,
-    );
+      if (bestDoor !== -1) {
+        x = bestX;
+        y = bestY;
+        streetNode = bestDoor;
+      }
+    }
     if (streetNode === -1 || !landStreetMask[streetNode]) return false;
     const doorDist = Math.hypot(streets.nodes[streetNode * 3] - x, streets.nodes[streetNode * 3 + 1] - y);
     if (doorDist > 65) return false;
@@ -238,7 +412,7 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
     { id: 'hotel-danieli', name: 'Hotel Danieli', kind: 'hotel', pt: p(45.4336, 12.3422), capacity: 64, tier: 3 },
     { id: 'hotel-gritti', name: 'The Gritti Palace', kind: 'hotel', pt: p(45.4318, 12.3333), capacity: 48, tier: 3 },
   ];
-  for (const ic of iconic) addBiz(ic.id, ic.name, ic.kind, ic.pt[0], ic.pt[1], ic.capacity, ic.tier);
+  for (const ic of iconic) addBiz(ic.id, ic.name, ic.kind, ic.pt[0], ic.pt[1], ic.capacity, ic.tier, true);
 
   // ---- Gather real OSM Venetian businesses across every sestiere --------------------------
   const kindCounts: Record<BusinessKind, number> = {

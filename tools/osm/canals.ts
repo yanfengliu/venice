@@ -4,7 +4,7 @@
 
 import { alongFlatPolyline, bridgeArchOffset, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
 import type { BuildingData, CanalEdge, CanalKind, CanalNode, Canals, Land, Pier, Stazio, Streets, Wharf } from '../../src/shared/layout.ts';
-import { elevationAt, railElevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
+import { elevationAt, railElevationAt, sestiereAt, subdividePolyline } from '../../src/shared/sestieri.ts';
 import { CONFIG } from '../../src/sim/config.ts';
 import type { OsmData } from './lib/osm.ts';
 import { flat } from './land.ts';
@@ -745,9 +745,10 @@ export function buildCanals(
       });
     }
 
-    const nearRailSegs: { ax: number; ay: number; dx: number; dy: number; len2: number }[] = [];
+    const nearRailSegs: { ax: number; ay: number; dx: number; dy: number; len2: number; za: number; zb: number }[] = [];
     const railHalfW = 1.4 + 0.35;
-    for (const rail of streets.rails) {
+    for (const rawRail of streets.rails) {
+      const rail = subdividePolyline(rawRail, 4);
       for (let k = 0; k < rail.length - 2; k += 2) {
         const ax = rail[k];
         const ay = rail[k + 1];
@@ -763,7 +764,9 @@ export function buildCanals(
         const dx = bx - ax;
         const dy = by - ay;
         const len2 = dx * dx + dy * dy;
-        if (len2 > 1e-4) nearRailSegs.push({ ax, ay, dx, dy, len2 });
+        if (len2 > 1e-4) {
+          nearRailSegs.push({ ax, ay, dx, dy, len2, za: railElevationAt(ax, ay), zb: railElevationAt(bx, by) });
+        }
       }
     }
 
@@ -807,7 +810,7 @@ export function buildCanals(
               const rx = rs.ax + rs.dx * u;
               const ry = rs.ay + rs.dy * u;
               if (Math.hypot(px - rx, py - ry) <= railHalfW) {
-                const soffit = railElevationAt(rx, ry) - 0.3;
+                const soffit = rs.za + (rs.zb - rs.za) * u - 0.3;
                 if (soffit < clr) clr = Math.max(0.5, soffit);
               }
             }
@@ -1243,7 +1246,7 @@ export function buildCanals(
     let wideAlive = true;
     const nearExistingEdge = (px: number, py: number): boolean => {
       for (const oe of keptEdges) {
-        if (oe.a === spineNode || oe.b === spineNode) continue;
+        const incident = oe.a === spineNode || oe.b === spineNode;
         // Quick bbox check on endpoints
         const na = keptNodes[oe.a];
         const nb = keptNodes[oe.b];
@@ -1254,6 +1257,7 @@ export function buildCanals(
         if (px < minX || px > maxX || py < minY || py > maxY) continue;
         for (let t = 0; t <= oe.length; t += 4) {
           const q = alongFlatPolyline(oe.pts, t);
+          if (incident && Math.hypot(q.x - sn.x, q.y - sn.y) < 38) continue;
           if (Math.hypot(px - q.x, py - q.y) < 18) return true;
         }
       }
@@ -1431,18 +1435,21 @@ export function buildCanals(
     if (!landPt) {
       // Fan search around pier/wharf for closest open solid-stone fondamenta riva point whose connector to baseSn stays 100% dry!
       let bestScore = Infinity;
-      for (let r = 6; r <= 48; r += 2) {
-        for (let a = 0; a < 24; a += 1) {
-          const ang = (a / 24) * Math.PI * 2;
-          const tx = px + Math.cos(ang) * r;
-          const ty = py + Math.sin(ang) * r;
-          if (!isSolidLandInset(tx, ty, 0.6) || hitsBuilding(tx, ty, 0.35)) continue;
-          if (!segmentStaysOnLand(tx, ty, sx, sy)) continue;
-          const sc = r + Math.hypot(tx - sx, ty - sy) * 0.35;
-          if (sc < bestScore) {
-            bestScore = sc;
-            landPt = [round1(tx), round1(ty)];
+      for (const reqInset of [0.8, 0.6]) {
+        for (let r = 6; r <= 48; r += 1) {
+          for (let a = 0; a < 24; a += 1) {
+            const ang = (a / 24) * Math.PI * 2;
+            const tx = px + Math.cos(ang) * r;
+            const ty = py + Math.sin(ang) * r;
+            if (!isSolidLandInset(tx, ty, reqInset) || hitsBuilding(tx, ty, 0.35)) continue;
+            if (!segmentStaysOnLand(tx, ty, sx, sy)) continue;
+            const sc = r + Math.hypot(tx - sx, ty - sy) * 0.35;
+            if (sc < bestScore) {
+              bestScore = sc;
+              landPt = [round1(tx), round1(ty)];
+            }
           }
+          if (landPt) break;
         }
         if (landPt) break;
       }
@@ -1631,6 +1638,46 @@ export function buildCanals(
   if (laneViolations > 0) {
     throw new Error(`Canal builder invariant failed: ${laneViolations} travel-lane sample(s) hit dry land or building hull margin`);
   }
+
+  // Filter raw OSM fixed timber piers (`land.piers`) so none protrude into navigable canal fairways,
+  // berth envelopes, or floating ACTV pontoons (eliminates vessel-vs-fixed-pier & pontoon overlaps, F0/F32).
+  const pierEncroaches = (line: readonly number[]): boolean => {
+    for (let i = 0; i < line.length - 2; i += 2) {
+      const ax = line[i];
+      const ay = line[i + 1];
+      const bx = line[i + 2];
+      const by = line[i + 3];
+      const segL = Math.hypot(bx - ax, by - ay);
+      const steps = Math.max(2, Math.ceil(segL / 2));
+      for (let s = 0; s <= steps; s += 1) {
+        const t = s / steps;
+        const px = ax + (bx - ax) * t;
+        const py = ay + (by - ay) * t;
+        for (const p of piers) if (Math.hypot(px - p.x, py - p.y) < 28) return true;
+        for (const w of wharves) if (Math.hypot(px - w.x, py - w.y) < 30) return true;
+        for (const st of stazi) if (Math.hypot(px - st.x, py - st.y) < 22) return true;
+        for (const e of keptEdges) {
+          const pad = Math.max(e.width * 0.5 + 3.5, 16);
+          for (let k = 0; k < e.pts.length - 2; k += 2) {
+            const x0 = e.pts[k];
+            const y0 = e.pts[k + 1];
+            const x1 = e.pts[k + 2];
+            const y1 = e.pts[k + 3];
+            const dx = x1 - x0;
+            const dy = y1 - y0;
+            const l2 = dx * dx + dy * dy;
+            const u = l2 > 0 ? Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / l2)) : 0;
+            const d = Math.hypot(px - (x0 + dx * u), py - (y0 + dy * u));
+            if (d < pad) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  const beforePiers = land.piers.length;
+  land.piers = land.piers.filter((line) => !pierEncroaches(line));
+  log(`filtered fixed timber piers clear of canals & berths: ${beforePiers} -> ${land.piers.length}`);
 
   return { nodes: keptNodes, edges: keptEdges, piers, stazi, wharves, bricole, mooringPoles };
 }

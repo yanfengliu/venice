@@ -2,9 +2,10 @@
 // piers, Acqua Alta wooden passerelle, oak lagoon bricole and Grand Canal pali da casada.
 
 import * as THREE from 'three';
+import { pointInFlatRing } from '../../shared/geo.ts';
 import type { Canals, Land, SurfaceKind } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
-import { MeshBuilder, fillFlatPolygon, ribbonPolyline, rgb, tint, wallFlatRing, type RGB } from '../builder.ts';
+import { MeshBuilder, fillFlatPolygon, ribbonPolyline, rgb, tint, type RGB } from '../builder.ts';
 import { pavingTexture } from '../textures.ts';
 
 const SURFACE_COLOR: Record<SurfaceKind, RGB> = {
@@ -106,19 +107,131 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   group.add(coverMesh);
 
   // ---- Pass 4: Istrian stone & mossy waterline brick canal embankments --------------------
-  // Drawn around EVERY outer island shore AND EVERY internal canal cutout perimeter.
+  // Emitted strictly along true solid-land-to-water shorelines (clipped against stencilled canal
+  // cutouts and inset 0.05 m onto the stone quay side so zero ghost walls ever protrude into
+  // navigable canals or intersect floating hulls, F0).
+  const ringBounds = (ring: readonly number[]) => {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < ring.length; i += 2) {
+      const x = ring[i];
+      const y = ring[i + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    return { minX, maxX, minY, maxY };
+  };
+  const islandBoxes = land.islands.map((isl) => ({ ...ringBounds(isl.poly.outer), outer: isl.poly.outer, holes: isl.poly.holes ?? [] }));
+  const cutoutBoxes = land.canalCutouts.map((c) => ({ ...ringBounds(c.outer), outer: c.outer, holes: c.holes ?? [] }));
+  const isSolidLandPt = (x: number, y: number): boolean => {
+    let inIsl = false;
+    for (let i = 0; i < islandBoxes.length; i += 1) {
+      const ib = islandBoxes[i];
+      if (x < ib.minX || x > ib.maxX || y < ib.minY || y > ib.maxY) continue;
+      if (!pointInFlatRing(x, y, ib.outer)) continue;
+      let inHole = false;
+      for (let h = 0; h < ib.holes.length; h += 1) {
+        if (pointInFlatRing(x, y, ib.holes[h])) {
+          inHole = true;
+          break;
+        }
+      }
+      if (!inHole) {
+        inIsl = true;
+        break;
+      }
+    }
+    if (!inIsl) return false;
+    for (let i = 0; i < cutoutBoxes.length; i += 1) {
+      const cb = cutoutBoxes[i];
+      if (x < cb.minX || x > cb.maxX || y < cb.minY || y > cb.maxY) continue;
+      if (!pointInFlatRing(x, y, cb.outer)) continue;
+      let inHole = false;
+      for (let h = 0; h < cb.holes.length; h += 1) {
+        if (pointInFlatRing(x, y, cb.holes[h])) {
+          inHole = true;
+          break;
+        }
+      }
+      if (!inHole) return false;
+    }
+    return true;
+  };
+  const wallShoreRing = (
+    builder: MeshBuilder,
+    ring: readonly number[],
+    zBottom: number,
+    bottomColor: RGB,
+    topColor: RGB,
+    flip: boolean,
+    uvScale = 0.2,
+  ): void => {
+    const n = ring.length;
+    for (let i = 0; i < n; i += 2) {
+      const j = (i + 2) % n;
+      const ax0 = flip ? ring[j] : ring[i];
+      const ay0 = flip ? ring[j + 1] : ring[i + 1];
+      const bx0 = flip ? ring[i] : ring[j];
+      const by0 = flip ? ring[i + 1] : ring[j + 1];
+      const segLen = Math.hypot(bx0 - ax0, by0 - ay0);
+      if (segLen < 0.05) continue;
+      // Right-hand outward normal of (ax0 -> bx0) points toward water on CCW island / flipped cutout rings
+      const nx = (by0 - ay0) / segLen;
+      const ny = -(bx0 - ax0) / segLen;
+      const steps = Math.max(1, Math.ceil(segLen / 1.5));
+      let runStart = -1;
+      let runSign = 0;
+      const flushRun = (endStep: number): void => {
+        if (runStart < 0) return;
+        const t0 = runStart / steps;
+        const t1 = endStep / steps;
+        const lx0 = ax0 + (bx0 - ax0) * t0 + nx * runSign * 0.06;
+        const ly0 = ay0 + (by0 - ay0) * t0 + ny * runSign * 0.06;
+        const lx1 = ax0 + (bx0 - ax0) * t1 + nx * runSign * 0.06;
+        const ly1 = ay0 + (by0 - ay0) * t1 + ny * runSign * 0.06;
+        const ta = elevationAt(lx0, ly0);
+        const tb = elevationAt(lx1, ly1);
+        const subLen = segLen * (t1 - t0);
+        builder.quad(lx0, ly0, zBottom, lx1, ly1, zBottom, lx1, ly1, tb, lx0, ly0, ta, bottomColor, 0, 0, subLen * uvScale, (ta - zBottom) * uvScale, topColor);
+        runStart = -1;
+        runSign = 0;
+      };
+      for (let s = 0; s < steps; s += 1) {
+        const tm = (s + 0.5) / steps;
+        const mx = ax0 + (bx0 - ax0) * tm;
+        const my = ay0 + (by0 - ay0) * tm;
+        const leftLand = isSolidLandPt(mx - nx * 0.28, my - ny * 0.28);
+        const rightLand = isSolidLandPt(mx + nx * 0.28, my + ny * 0.28);
+        if (leftLand === rightLand) {
+          flushRun(s);
+          continue;
+        }
+        const landSign = leftLand ? -1 : 1;
+        if (runStart >= 0 && landSign !== runSign) flushRun(s);
+        if (runStart < 0) {
+          runStart = s;
+          runSign = landSign;
+        }
+      }
+      flushRun(steps);
+    }
+  };
   const wallBuilder = new MeshBuilder();
   const wetAlgae = rgb(0x3a4d3f); // Authentic green-olive Venetian waterline algae band
   const istrianCap = rgb(0xdad2c4); // White Istrian stone fondamenta coping
   for (const island of land.islands) {
-    wallFlatRing(wallBuilder, island.poly.outer, -1.8, elevationAt, wetAlgae, istrianCap, false, 0.2);
+    wallShoreRing(wallBuilder, island.poly.outer, -1.8, wetAlgae, istrianCap, false, 0.2);
   }
   for (const cutout of land.canalCutouts) {
     // Flip inward so canal bank walls face into the canal water
-    wallFlatRing(wallBuilder, cutout.outer, -1.8, elevationAt, wetAlgae, istrianCap, true, 0.2);
+    wallShoreRing(wallBuilder, cutout.outer, -1.8, wetAlgae, istrianCap, true, 0.2);
     if (cutout.holes) {
       for (const hole of cutout.holes) {
-        wallFlatRing(wallBuilder, hole, -1.8, elevationAt, wetAlgae, istrianCap, false, 0.2);
+        wallShoreRing(wallBuilder, hole, -1.8, wetAlgae, istrianCap, false, 0.2);
       }
     }
   }

@@ -156,9 +156,10 @@ export function pickEntity(
         if (tMax > rayOccluderDist && (tMin + tMax) * 0.5 >= rayOccluderDist - 0.05) continue;
       }
     } else {
-      // Near-miss pixel: if the click ray itself directly hit another vessel's mesh (occluded or not), or an occluder
-      // sits closer than this vessel center, or center LOS is blocked, reject!
-      if (camDist >= rayOccluderDist - 0.05) continue;
+      // Near-miss pixel: ONLY allow open-water near-miss picking when the click ray did NOT hit an opaque
+      // building/bridge/pontoon façade (`rayOccluderDist === Infinity`) and did NOT intersect an occluded
+      // vessel behind a façade (`exactHitDistByVessel.size === 0`), and vessel LOS is unoccluded (F22)!
+      if (rayOccluderDist < Infinity || exactHitDistByVessel.size > 0) continue;
       if (isOccluded(camera, v.x, v.y, h, occluders, 0.08)) continue;
     }
     if (d < bestDist || camDist < bestCamDist) {

@@ -28,6 +28,8 @@ export class WalkNet {
   /** Real rendered bridge index matched to each street bridge edge (-1 when outside any rendered bridge, F20). */
   readonly edgeBridgeIdx: Int32Array;
   readonly edgeBridgeBaseZ: Float32Array;
+  private readonly bridgeGrid = new Map<string, number[]>();
+  private readonly bridgeBaseZ: Float32Array;
   /** Sorted unique street flood thresholds (`edge.elevation + 0.04`) for exact threshold-regime cache keying (F17). */
   private readonly floodThresholds: Float64Array;
   private readonly routeCache = new Map<string, number[] | null>();
@@ -45,6 +47,30 @@ export class WalkNet {
     this.floodThresholds = Float64Array.from([...threshSet].sort((a, b) => a - b));
     this.adj = adj;
     this.edgeOccupancy = new Int32Array(streets.edges.length);
+
+    // Spatial-index ALL rendered BridgeData spans (cell = 32 m) so `elevationOnEdge` elevates ANY
+    // walking edge (`bridge`, `calle`, or `campo`) passing across a rendered bridge deck (F20, F41)!
+    this.bridgeBaseZ = new Float32Array(streets.bridges.length);
+    for (let bi = 0; bi < streets.bridges.length; bi += 1) {
+      const br = streets.bridges[bi];
+      this.bridgeBaseZ[bi] = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
+      const pad = br.width * 0.5 + 1.0;
+      const gx0 = Math.floor((Math.min(br.x0, br.x1) - pad) / 32);
+      const gx1 = Math.floor((Math.max(br.x0, br.x1) + pad) / 32);
+      const gy0 = Math.floor((Math.min(br.y0, br.y1) - pad) / 32);
+      const gy1 = Math.floor((Math.max(br.y0, br.y1) + pad) / 32);
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        for (let gy = gy0; gy <= gy1; gy += 1) {
+          const k = `${gx},${gy}`;
+          let arr = this.bridgeGrid.get(k);
+          if (!arr) {
+            arr = [];
+            this.bridgeGrid.set(k, arr);
+          }
+          arr.push(bi);
+        }
+      }
+    }
 
     // Match each street bridge edge to its rendered BridgeData span so `elevationOnEdge` evaluates exact deck bounds (F20)!
     this.edgeBridgeIdx = new Int32Array(streets.edges.length).fill(-1);
@@ -73,7 +99,7 @@ export class WalkNet {
         if (perp <= br.width * 0.5 + 4.0 && perp < bestPerp) {
           bestPerp = perp;
           this.edgeBridgeIdx[i] = bi;
-          this.edgeBridgeBaseZ[i] = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
+          this.edgeBridgeBaseZ[i] = this.bridgeBaseZ[bi];
         }
       }
     }
@@ -287,29 +313,31 @@ export class WalkNet {
   /** Shared 3D walking surface elevation matching rendered bridge arches and deployed Acqua Alta passerelle. */
   elevationOnEdge(edgeIdx: number, t: number, passerelleDeployed = false): number {
     const e = this.streets.edges[edgeIdx];
-    const base = this.elev(e.a) * (1 - t) + this.elev(e.b) * t;
-    const bi = this.edgeBridgeIdx[edgeIdx];
-    if (e.kind === 'bridge' && bi !== -1) {
-      const br = this.streets.bridges[bi];
-      const px = this.x(e.a) + (this.x(e.b) - this.x(e.a)) * t;
-      const py = this.y(e.a) + (this.y(e.b) - this.y(e.a)) * t;
-      const dx = br.x1 - br.x0;
-      const dy = br.y1 - br.y0;
-      const len2 = dx * dx + dy * dy;
-      if (len2 >= 1) {
+    let z = this.elev(e.a) * (1 - t) + this.elev(e.b) * t;
+    const px = this.x(e.a) + (this.x(e.b) - this.x(e.a)) * t;
+    const py = this.y(e.a) + (this.y(e.b) - this.y(e.a)) * t;
+    const bList = this.bridgeGrid.get(`${Math.floor(px / 32)},${Math.floor(py / 32)}`);
+    if (bList) {
+      for (let i = 0; i < bList.length; i += 1) {
+        const bi = bList[i];
+        const br = this.streets.bridges[bi];
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len2 = dx * dx + dy * dy;
+        if (len2 < 1) continue;
         const u = ((px - br.x0) * dx + (py - br.y0) * dy) / len2;
-        if (u >= 0 && u <= 1) {
-          const cx = br.x0 + dx * u;
-          const cy = br.y0 + dy * u;
-          if (Math.hypot(px - cx, py - cy) <= br.width * 0.5) {
-            return this.edgeBridgeBaseZ[edgeIdx] + 0.25 + bridgeArchOffset(u, br.arch);
-          }
+        if (u < 0 || u > 1) continue;
+        const cx = br.x0 + dx * u;
+        const cy = br.y0 + dy * u;
+        if (Math.hypot(px - cx, py - cy) <= br.width * 0.5 + 0.05) {
+          const deckZ = this.bridgeBaseZ[bi] + 0.25 + bridgeArchOffset(u, br.arch);
+          if (deckZ > z) z = deckZ;
         }
       }
     }
-    if (passerelleDeployed && e.passerella) {
-      return Math.max(base, PASSERELLE_DECK_M);
+    if (passerelleDeployed && e.passerella && PASSERELLE_DECK_M > z) {
+      z = PASSERELLE_DECK_M;
     }
-    return base;
+    return z;
   }
 }
