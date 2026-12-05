@@ -233,4 +233,96 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(a.marine.totalStopsCompleted).toBe(b.marine.totalStopsCompleted);
     expect(a.marine.totalCargoCratesDelivered).toBe(b.marine.totalCargoCratesDelivered);
   });
+
+  it('penalizes Line 4.1 completion even when blocked boats micro-move once every 150 s (F4)', () => {
+    const sim = new Sim(layout, { seed: 7, startTime: 5 * 3600 });
+    sim.run(6 * 3600);
+    const calls6h = sim.marine.actvCompletedByLine.get('4.1') ?? 0;
+    expect(calls6h).toBeGreaterThan(60);
+    const marineAny = sim.marine as unknown as { findYieldBlocker: (...args: unknown[]) => number };
+    const orig = marineAny.findYieldBlocker.bind(sim.marine);
+    let tick = 0;
+    marineAny.findYieldBlocker = (...args: unknown[]) => {
+      const v = args[0] as { kind: string; line?: string };
+      if (v.kind === 'vaporetto' && v.line === '4.1' && tick % 150 !== 0) return 99999;
+      return orig(...args);
+    };
+    for (let t = 0; t < 6 * 3600; t += 1) {
+      tick = t;
+      sim.step();
+    }
+    expect(sim.marine.actvCompletedByLine.get('4.1') ?? 0).toBe(calls6h);
+    expect(sim.marine.actvScheduleCompletionRate('4.1')).toBeLessThan(0.5);
+  });
+
+  it('keeps settling water taxis <= maxSpeedMs, never disembarks occupied craft mid-lagoon, and matches pointInFlatRing on all shoreline vertices (F13, F34, F44)', async () => {
+    const { pointInFlatRing } = await import('../src/shared/geo.ts');
+    const sim = new Sim(layout, { seed: 7, startTime: 11 * 3600 });
+
+    // F34: canceled water taxi glides into idle at <= 7.2 m/s per tick
+    const acc = layout.canals.piers.find((p) => p.id === 'accademia')!;
+    const sb = layout.canals.piers.find((p) => p.id === 'san-basilio')!;
+    const taxi = sim.marine.requestTrackedWaterTaxi(999, acc.canalNode, sb.canalNode, 65, sim.tide.lagoonLevelM)!;
+    expect(taxi).not.toBeNull();
+    sim.run(15);
+    sim.marine.cancelTaxiBooking(taxi, 999);
+    let maxMove = 0;
+    let reachedIdle = false;
+    for (let t = 0; t < 300; t += 1) {
+      const x0 = taxi.x;
+      const y0 = taxi.y;
+      sim.step();
+      maxMove = Math.max(maxMove, Math.hypot(taxi.x - x0, taxi.y - y0));
+      if (taxi.state === 'idle' && taxi.idleGlideTarget === null) {
+        reachedIdle = true;
+        break;
+      }
+    }
+    expect(reachedIdle).toBe(true);
+    expect(maxMove).toBeLessThanOrEqual(7.2);
+
+    // F13: closing all exits around mid-lagoon node 47 keeps an occupied rider safely aboard (never 686 m jump!)
+    const f13Sim = new Sim(layout, { seed: 7, startTime: 11 * 3600 });
+    const n47 = layout.canals.nodes[47];
+    const inc47 = layout.canals.edges.filter((e) => e.a === 47 || e.b === 47);
+    const tBoat = f13Sim.marine.vessels.find((v) => v.kind === 'waterTaxi')!;
+    const rider = f13Sim.people.people.find((p) => p.role === 'overnight')!;
+    tBoat.nodeId = 47;
+    tBoat.x = n47.x;
+    tBoat.y = n47.y;
+    tBoat.bookedPersonId = rider.id;
+    tBoat.taxiPhase = 'to-dropoff';
+    tBoat.bookedDropoffNode = layout.canals.piers[0].canalNode;
+    tBoat.state = 'underway';
+    f13Sim.marine.boardTrackedPassenger(tBoat, rider.id);
+    rider.state = 'riding-taxi';
+    rider.ridingVesselId = tBoat.id;
+    rider.x = n47.x;
+    rider.y = n47.y;
+    for (const e of inc47) f13Sim.marine.closedEdges.add(e.id);
+    tBoat.route = [{ edgeId: inc47[0].id, edge: inc47[0], from: 47, to: inc47[0].a === 47 ? inc47[0].b : inc47[0].a, reversed: inc47[0].b === 47 }];
+    tBoat.routeIndex = 0;
+    tBoat.edgeProgressM = 0;
+    f13Sim.run(30);
+    expect(rider.state).toBe('riding-taxi');
+    expect(tBoat.trackedPassengerIds.has(rider.id)).toBe(true);
+
+    // F44: MarineSim.pointInBP matches pointInFlatRing bit-for-bit on ALL island & cutout vertices
+    const mAny = sim.marine as unknown as {
+      landIslands: { outer: { ring: readonly number[] }; holes: { ring: readonly number[] }[] }[];
+      landCutouts: { outer: { ring: readonly number[] }; holes: { ring: readonly number[] }[] }[];
+      pointInBP: (x: number, y: number, bp: { ring: readonly number[] }) => boolean;
+    };
+    let disagreements = 0;
+    for (const grp of [...mAny.landIslands, ...mAny.landCutouts]) {
+      for (const bp of [grp.outer, ...grp.holes]) {
+        for (let k = 0; k < bp.ring.length; k += 2) {
+          if (mAny.pointInBP(bp.ring[k], bp.ring[k + 1], bp) !== pointInFlatRing(bp.ring[k], bp.ring[k + 1], bp.ring)) {
+            disagreements += 1;
+          }
+        }
+      }
+    }
+    expect(disagreements).toBe(0);
+  });
 });

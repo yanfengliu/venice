@@ -198,7 +198,7 @@ async function start(): Promise<void> {
   setPanel(activePanel);
 
   camera.onClick = (clientX, clientY) => {
-    const picked = pickEntity(sim, stage.camera, clientX, clientY, canvas.clientWidth, canvas.clientHeight, world.occluders);
+    const picked = pickEntity(sim, stage.camera, clientX, clientY, canvas.clientWidth, canvas.clientHeight, world.occluders, vesselLayer.group);
     selectAndFrame(picked, false);
   };
 
@@ -322,7 +322,7 @@ async function start(): Promise<void> {
       ...peopleLayer.renderedCount(),
     }),
     pickAt: (clientX: number, clientY: number) =>
-      pickEntity(sim, stage.camera, clientX, clientY, canvas.clientWidth, canvas.clientHeight, world.occluders),
+      pickEntity(sim, stage.camera, clientX, clientY, canvas.clientWidth, canvas.clientHeight, world.occluders, vesselLayer.group),
   };
 
   setProgress(1, 'Ready');

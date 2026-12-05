@@ -159,6 +159,7 @@ export class Stage {
       this.sun.shadow.camera.top = sunSpan;
       this.sun.shadow.camera.bottom = -sunSpan;
       this.sun.shadow.camera.updateProjectionMatrix();
+      this.lastShadowSpan = sunSpan;
     }
 
     if (pos.elevation > -4 * DEG) {
@@ -186,7 +187,6 @@ export class Stage {
       this.renderer.shadowMap.needsUpdate = true;
       this.lastShadowX = focusX;
       this.lastShadowY = focusY;
-      this.lastShadowSpan = sunSpan;
       this.lastShadowSun = sunKey;
     }
 

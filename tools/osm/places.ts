@@ -1,7 +1,7 @@
 // Places section builder: real Venetian businesses (hotels, restaurants, bacari, cafés, Rialto Market,
 // artisan glass/mask shops, groceries, museums, hospital), named campi, Venetian lanterns and trees.
 
-import { project, ringCentroid, round1, type Vec2 } from '../../src/shared/geo.ts';
+import { pointInFlatRing, project, ringCentroid, round1, type Vec2 } from '../../src/shared/geo.ts';
 import type { BusinessKind, BusinessSite, CampoPlace, Canals, Land, Places, Streets } from '../../src/shared/layout.ts';
 import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
 import type { OsmData, Tags } from './lib/osm.ts';
@@ -32,11 +32,19 @@ function buildStreetComponents(streets: Streets): Int32Array {
   return comp;
 }
 
-function nearestStreetNode(streets: Streets, x: number, y: number, allowedComps?: ReadonlySet<number>, comp?: Int32Array): number {
-  let best = 0;
+function nearestStreetNode(
+  streets: Streets,
+  x: number,
+  y: number,
+  allowedComps?: ReadonlySet<number>,
+  comp?: Int32Array,
+  validMask?: Uint8Array,
+): number {
+  let best = -1;
   let bestD = Infinity;
   for (let i = 0; i < streets.nodes.length; i += 3) {
     const id = i / 3;
+    if (validMask && !validMask[id]) continue;
     if (allowedComps && comp && !allowedComps.has(comp[id])) continue;
     const d = Math.hypot(streets.nodes[i] - x, streets.nodes[i + 1] - y);
     if (d < bestD) {
@@ -44,7 +52,7 @@ function nearestStreetNode(streets: Streets, x: number, y: number, allowedComps?
       best = id;
     }
   }
-  return best;
+  return best === -1 ? 0 : best;
 }
 
 function nearestWharfIdOnComponent(canals: Canals, x: number, y: number, compId: number, comp: Int32Array): string {
@@ -103,18 +111,88 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
   for (const w of canals.wharves) {
     if (w.kind !== 'waste') wharfComps.add(streetComp[w.streetNode]);
   }
+  // Exact solid-land check matching buildGround so EVERY business site AND door sits over solid ground (never water, F7)
+  const islandPolys = land.islands.map((isl) => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let k = 0; k < isl.poly.outer.length; k += 2) {
+      const px = isl.poly.outer[k], py = isl.poly.outer[k + 1];
+      if (px < minX) minX = px; if (px > maxX) maxX = px;
+      if (py < minY) minY = py; if (py > maxY) maxY = py;
+    }
+    return { minX, minY, maxX, maxY, outer: isl.poly.outer, holes: isl.poly.holes ?? [] };
+  });
+  const cutoutPolys = land.canalCutouts.map((cut) => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let k = 0; k < cut.outer.length; k += 2) {
+      const px = cut.outer[k], py = cut.outer[k + 1];
+      if (px < minX) minX = px; if (px > maxX) maxX = px;
+      if (py < minY) minY = py; if (py > maxY) maxY = py;
+    }
+    return { minX, minY, maxX, maxY, outer: cut.outer, holes: cut.holes ?? [] };
+  });
+  const isOnLand = (x: number, y: number): boolean => {
+    let inIsl = false;
+    for (const ip of islandPolys) {
+      if (x < ip.minX || x > ip.maxX || y < ip.minY || y > ip.maxY) continue;
+      if (!pointInFlatRing(x, y, ip.outer)) continue;
+      if (ip.holes.some((h) => pointInFlatRing(x, y, h))) continue;
+      inIsl = true;
+      break;
+    }
+    if (!inIsl) return false;
+    for (const cp of cutoutPolys) {
+      if (x < cp.minX || x > cp.maxX || y < cp.minY || y > cp.maxY) continue;
+      if (!pointInFlatRing(x, y, cp.outer)) continue;
+      if (cp.holes.some((h) => pointInFlatRing(x, y, h))) continue;
+      return false;
+    }
+    return true;
+  };
+  const isSolidLand = (x: number, y: number, pad = 0.5): boolean =>
+    isOnLand(x, y) && isOnLand(x + pad, y) && isOnLand(x - pad, y) && isOnLand(x, y + pad) && isOnLand(x, y - pad);
+
+  const landStreetMask = new Uint8Array(streets.nodes.length / 3);
+  for (let i = 0; i < landStreetMask.length; i += 1) {
+    if (isSolidLand(streets.nodes[i * 3], streets.nodes[i * 3 + 1], 0.5)) landStreetMask[i] = 1;
+  }
 
   const p = (lat: number, lon: number): Vec2 => project(lat, lon);
 
   // ---- Seed iconic Venetian economic anchors first so they are always represented ----------
   const businesses: BusinessSite[] = [];
   const usedPositions: [number, number][] = [];
-  const addBiz = (id: string, name: string, kind: BusinessKind, x: number, y: number, capacity: number, priceTier: 1 | 2 | 3): boolean => {
-    // Keep EVERY business door strictly on its OWN island's street network (<= 65 m, never jumping across water, F7).
-    // Stock-using establishments require a real cargo wharf on that same walking component; non-stock museums/hospitals
-    // (such as Basilica di San Giorgio Maggiore) stay on their own island's streets.
+  const addBiz = (id: string, name: string, kind: BusinessKind, rawX: number, rawY: number, capacity: number, priceTier: 1 | 2 | 3): boolean => {
+    // Ensure business site itself sits strictly on solid island land (nudge waterfront anchors like Danieli <= 14 m inland, F7)
+    let x = rawX;
+    let y = rawY;
+    if (!isSolidLand(x, y, 0.4)) {
+      let found = false;
+      for (let r = 2; r <= 14 && !found; r += 2) {
+        for (let a = 0; a < 16; a += 1) {
+          const ang = (a / 16) * Math.PI * 2;
+          const tx = rawX + Math.cos(ang) * r;
+          const ty = rawY + Math.sin(ang) * r;
+          if (isSolidLand(tx, ty, 0.5)) {
+            x = tx;
+            y = ty;
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) return false;
+    }
+    // Keep EVERY business door strictly on solid ground on its OWN island's street network (<= 65 m, F7).
     const needsFreight = kind !== 'museum' && kind !== 'hospital';
-    const streetNode = nearestStreetNode(streets, x, y, needsFreight && wharfComps.size > 0 ? wharfComps : undefined, streetComp);
+    const streetNode = nearestStreetNode(
+      streets,
+      x,
+      y,
+      needsFreight && wharfComps.size > 0 ? wharfComps : undefined,
+      streetComp,
+      landStreetMask,
+    );
+    if (!landStreetMask[streetNode]) return false;
     const doorDist = Math.hypot(streets.nodes[streetNode * 3] - x, streets.nodes[streetNode * 3 + 1] - y);
     if (doorDist > 65) return false;
     const wharfId = nearestWharfIdOnComponent(canals, x, y, streetComp[streetNode], streetComp);

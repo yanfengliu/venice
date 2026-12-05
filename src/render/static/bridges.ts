@@ -196,10 +196,24 @@ export function buildBridgesAndRails(streets: Streets): THREE.Group {
     else addArchedSpan(builder, br, baseZ, stoneDeck, istrianStone, 6);
   }
 
-  // Santa Lucia railway tracks over Ponte della Libertà
+  // Santa Lucia railway tracks over Ponte della Libertà (elevated viaduct decks across Scomenzera & Santa Chiara canals!)
   const railBallast = rgb(0x5d5a54);
+  const railZ = (x: number, y: number): number => {
+    const base = elevationAt(x, y) + 0.16;
+    if (x > -1560 && x < -1340 && y > 720 && y < 940) {
+      // Smooth viaduct arch clearance (6.4 m) over navigable Canale della Scomenzera (edge 99)
+      const r = Math.min(1, Math.hypot((x + 1450) / 110, (y - 830) / 110));
+      return base + (1 - r * r) * 5.2;
+    }
+    if (x > -1340 && x < -1160 && y > 380 && y < 540) {
+      // Smooth viaduct arch clearance (6.4 m) over navigable Canale di Santa Chiara (edge 4)
+      const r = Math.min(1, Math.hypot((x + 1252) / 95, (y - 462) / 85));
+      return base + (1 - r * r) * 5.2;
+    }
+    return base;
+  };
   for (const line of streets.rails) {
-    ribbonPolyline(builder, line, 2.8, (x, y) => elevationAt(x, y) + 0.16, railBallast, 0.3);
+    ribbonPolyline(builder, line, 2.8, railZ, railBallast, 0.3);
   }
 
   const mesh = new THREE.Mesh(builder.build(), new THREE.MeshLambertMaterial({ vertexColors: true }));

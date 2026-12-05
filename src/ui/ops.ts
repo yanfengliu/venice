@@ -120,7 +120,7 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
   const enforceBtns = [...el.querySelectorAll<HTMLButtonElement>('[data-enforce]')];
   const regattaBtn = el.querySelector<HTMLButtonElement>('[data-regatta]');
   let lastUpdateAt = -1;
-  let lastLogCount = -1;
+  let lastLogSeq = -1;
 
   for (const b of weatherBtns)
     b.addEventListener('click', () => {
@@ -196,8 +196,8 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
       for (const b of enforceBtns) b.classList.toggle('is-active', b.dataset.enforce === m.speedEnforcement);
       regattaBtn?.classList.toggle('is-active', m.regattaClosure);
 
-      if (sim.eventLog.length === lastLogCount) return;
-      lastLogCount = sim.eventLog.length;
+      if (sim.eventLogSeq === lastLogSeq) return;
+      lastLogSeq = sim.eventLogSeq;
       const logEl = stat('log');
       const entries = sim.eventLog.slice(-6).reverse();
       const frag = document.createDocumentFragment();

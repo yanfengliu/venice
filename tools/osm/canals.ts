@@ -598,7 +598,7 @@ export function buildCanals(
     p(45.4313, 12.3309), // Mid-channel Accademia -> Giglio
     p(45.4313, 12.3329), // Giglio
     p(45.4312, 12.3354), // Salute
-    p(45.4319, 12.3381), // San Marco Vallaresso
+    p(45.43225, 12.33805), // San Marco Vallaresso
     p(45.4324, 12.3426), // San Zaccaria
     p(45.4322, 12.3489), // Arsenale
     p(45.4290, 12.3555), // Giardini
@@ -662,6 +662,91 @@ export function buildCanals(
     return id;
   };
 
+  /** Check that an oriented full vessel hull box (dense perimeter/interior grid) stays strictly in open water
+   *  and outside every building footprint (F0). */
+  const hullClearsWater = (x: number, y: number, heading: number, halfLen: number, halfBeam: number, bldgPad = 0.4): boolean => {
+    const c = Math.cos(heading);
+    const s = Math.sin(heading);
+    const lSteps = Math.max(4, Math.ceil((halfLen * 2) / 3.0));
+    for (let li = 0; li <= lSteps; li += 1) {
+      const fl = -halfLen + (li / lSteps) * (halfLen * 2);
+      for (const fb of [-halfBeam, -halfBeam * 0.5, 0, halfBeam * 0.5, halfBeam]) {
+        const px = x + c * fl - s * fb;
+        const py = y + s * fl + c * fb;
+        if (!isOpenWater(px, py, bldgPad)) return false;
+      }
+    }
+    return true;
+  };
+
+  /** Exact piecewise-linear bridge deck soffit matching src/render/static/bridges.ts across full oriented hulls (F2). */
+  const computeEdgeBridgeClearance = (ptsFlat: readonly number[], edgeLen: number, edgeW: number): number => {
+    let clr = 99;
+    const laneOff = edgeW < 18.5 ? 0 : Math.min(8.5, edgeW * 0.5 * CONFIG.marine.laneOffsetFraction);
+    const hl = laneOff > 0 ? 11.9 : 5.4;
+    const hb = laneOff > 0 ? 2.15 : 0.85;
+    const laneCenters = laneOff > 0 ? [-laneOff, laneOff] : [0];
+    const cSteps = Math.max(8, Math.ceil(edgeLen));
+    for (const br of streets.bridges) {
+      const bdx = br.x1 - br.x0;
+      const bdy = br.y1 - br.y0;
+      const bLen = Math.hypot(bdx, bdy);
+      if (bLen < 1) continue;
+      const bmx = (br.x0 + br.x1) * 0.5;
+      const bmy = (br.y0 + br.y1) * 0.5;
+      const baseZ = elevationAt(bmx, bmy);
+      const deckThick = br.style === 'rialto' ? 1.0 : 0.42;
+      const segs = br.style === 'rialto' ? 14 : 10;
+      const halfBridgeW = br.width * 0.5 + 0.35;
+      let nearBridge = false;
+      const bPad = bLen * 0.5 + halfBridgeW + hl + 4;
+      for (let k = 0; k < ptsFlat.length; k += 2) {
+        if (Math.abs(ptsFlat[k] - bmx) <= bPad && Math.abs(ptsFlat[k + 1] - bmy) <= bPad) {
+          nearBridge = true;
+          break;
+        }
+      }
+      if (!nearBridge) continue;
+
+      for (let s = 0; s <= cSteps; s += 1) {
+        const distS = (s / cSteps) * edgeLen;
+        const sample = alongFlatPolyline(ptsFlat, distS);
+        const pB = alongFlatPolyline(ptsFlat, Math.max(0, distS - 10));
+        const pF = alongFlatPolyline(ptsFlat, Math.min(edgeLen, distS + 10));
+        const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
+        const ch = Math.cos(h);
+        const sh = Math.sin(h);
+        const sx = Math.sin(h);
+        const sy = -Math.cos(h);
+        for (const lc of laneCenters) {
+          const cx0 = sample.x + sx * lc;
+          const cy0 = sample.y + sy * lc;
+          for (const fl of [-hl, -hl * 0.5, 0, hl * 0.5, hl]) {
+            for (const fb of [-hb, 0, hb]) {
+              const px = cx0 + ch * fl - sh * fb;
+              const py = cy0 + sh * fl + ch * fb;
+              const uRaw = ((px - br.x0) * bdx + (py - br.y0) * bdy) / (bLen * bLen);
+              if (uRaw < -0.02 || uRaw > 1.02) continue;
+              const u = Math.max(0, Math.min(1, uRaw));
+              const bx = br.x0 + bdx * u;
+              const by = br.y0 + bdy * u;
+              if (Math.hypot(px - bx, py - by) <= halfBridgeW) {
+                const segF = u * segs;
+                const i0 = Math.min(segs - 1, Math.floor(segF));
+                const frac = segF - i0;
+                const z0 = baseZ + 0.25 + bridgeArchOffset(i0 / segs, br.arch);
+                const z1 = baseZ + 0.25 + bridgeArchOffset((i0 + 1) / segs, br.arch);
+                const soffit = z0 + (z1 - z0) * frac - deckThick;
+                if (soffit < clr) clr = Math.max(0.5, soffit);
+              }
+            }
+          }
+        }
+      }
+    }
+    return Math.floor(clr * 100) / 100;
+  };
+
   // Pre-seed spine nodes first so rii snap cleanly onto the Grand Canal / Giudecca / Cannaregio nodes
   const edges: CanalEdge[] = [];
   const edgeKeys = new Set<string>();
@@ -696,21 +781,37 @@ export function buildCanals(
       if (!isOpenWater(sample.x, sample.y, hullPad)) {
         if (!isSpine) return false;
       }
+      if (spec.kind === 'rio' && !isSpine) {
+        const pB = alongFlatPolyline(flatPts, Math.max(0, distS - 6));
+        const pF = alongFlatPolyline(flatPts, Math.min(len, distS + 6));
+        const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
+        const c = Math.cos(h);
+        const si = Math.sin(h);
+        for (const fl of [-5.4, -2.7, 0, 2.7, 5.4]) {
+          for (const fb of [-0.72, 0.72]) {
+            if (hitsBuilding(sample.x + c * fl - si * fb, sample.y + si * fl + c * fb, 0.15)) return false;
+          }
+        }
+      }
       if (spec.kind !== 'rio') {
         const sx = Math.sin(sample.heading);
         const sy = -Math.cos(sample.heading);
-        const dR = rayWaterDist(sample.x, sample.y, sx, sy, 26, 2.0);
-        const dL = rayWaterDist(sample.x, sample.y, -sx, -sy, 26, 2.0);
+        const dR = rayWaterDist(sample.x, sample.y, sx, sy, 26, 0.5);
+        const dL = rayWaterDist(sample.x, sample.y, -sx, -sy, 26, 0.5);
         minClearHalf = Math.min(minClearHalf, Math.min(dR, dL));
       }
     }
 
     if (spec.kind !== 'rio') {
-      // Clamp effective width so starboard/port travel lanes NEVER touch dry land or buildings
-      const maxOffset = Math.max(0, minClearHalf - 1.5);
+      // Clamp effective width so FULL starboard/port vessel hulls (23.8 m × 4.2 m) NEVER enter dry banks or buildings (F0)!
+      const maxOffset = Math.max(0, minClearHalf - 2.3);
       const maxWidthForLanes = maxOffset / (0.5 * CONFIG.marine.laneOffsetFraction);
-      effectiveWidth = Math.max(7.0, Math.min(spec.width, maxWidthForLanes));
-      // Verify both travel lanes every 1 m at exact runtime smooth-chord offset
+      // Inside narrow 23 m Canale di Cannaregio (around Guglie), keep 18.6 m two-way lanes so docked vaporetti fit 100% wet beside traffic!
+      const midPt = alongFlatPolyline(flatPts, len * 0.5);
+      const inNarrowCannaregio = name === 'Canale di Cannaregio' && midPt.x > -840 && midPt.x < -460 && midPt.y < 850;
+      const capW = inNarrowCannaregio ? 18.6 : spec.width;
+      effectiveWidth = Math.max(7.0, Math.min(capW, maxWidthForLanes));
+      // Verify BOTH travel lanes across FULL 23.8 m × 4.2 m vaporetto hull every 1 m at exact runtime smooth-chord heading
       const checkLanesClean = (w: number): boolean => {
         const off = w < 18.5 ? 0 : Math.min(8.5, w * 0.5 * CONFIG.marine.laneOffsetFraction);
         if (off <= 0) return true;
@@ -722,70 +823,35 @@ export function buildCanals(
           const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
           const sx = Math.sin(h);
           const sy = -Math.cos(h);
-          if (!isOpenWater(sample.x + sx * off, sample.y + sy * off, 1.8) || !isOpenWater(sample.x - sx * off, sample.y - sy * off, 1.8)) {
+          // Clamp bow/stern length check inside edge span near corners so sharp junction bends don't false-reject wide canals
+          const hlEff = Math.min(11.9, Math.max(4.0, Math.min(distS, len - distS) + 3.0));
+          if (
+            !hullClearsWater(sample.x + sx * off, sample.y + sy * off, h, hlEff, 2.15, 0.15) ||
+            !hullClearsWater(sample.x - sx * off, sample.y - sy * off, h, hlEff, 2.15, 0.15)
+          ) {
             return false;
           }
         }
         return true;
       };
-      while (effectiveWidth >= 18.5 && !checkLanesClean(effectiveWidth)) {
-        effectiveWidth = Math.max(18.0, effectiveWidth - 3.0);
+      while (effectiveWidth >= 19.0 && !checkLanesClean(effectiveWidth)) {
+        effectiveWidth = Math.max(18.6, effectiveWidth - 1.5);
       }
       if (!checkLanesClean(effectiveWidth)) {
-        effectiveWidth = 14.0;
-        if (!isSpine) return false;
+        if (isSpine) {
+          // On a wide spine (e.g. Cannaregio pinch), keep two-way ONLY if full 23.8 m × 4.2 m hulls clear water; else narrow single-dir
+          effectiveWidth = checkLanesClean(18.6) ? 18.6 : 14.0;
+        } else {
+          effectiveWidth = 14.0;
+          return false;
+        }
       }
     }
 
     edgeKeys.add(key);
 
-    // Compute EXACT rendered bridge soffit clearance along centerline and travel lanes (matches src/render/static/bridges.ts!)
-    let clearance = 99;
-    if (spec.kind !== 'lagoon' && spec.kind !== 'giudecca') {
-      const laneOff = spec.kind === 'rio' || effectiveWidth < 18.5 ? 0 : Math.min(8.5, effectiveWidth * 0.5 * CONFIG.marine.laneOffsetFraction);
-      for (const br of streets.bridges) {
-        const bdx = br.x1 - br.x0;
-        const bdy = br.y1 - br.y0;
-        const bLen = Math.hypot(bdx, bdy);
-        if (bLen < 1) continue;
-        const bmx = (br.x0 + br.x1) * 0.5;
-        const bmy = (br.y0 + br.y1) * 0.5;
-        const baseZ = elevationAt(bmx, bmy);
-        const deckThick = br.style === 'rialto' ? 1.0 : 0.42;
-        const halfBridgeW = br.width * 0.5 + 1.2;
-
-        // Sample centerline and full vessel beam corridors every 2 m; whenever ANY hull corner passes under
-        // the rendered bridge deck footprint (full span u in [0, 1], no endpoint skip!), record exact soffit height (F2).
-        const halfVesselBeam = laneOff > 0 ? 2.15 : 0.8;
-        const offsets =
-          laneOff > 0
-            ? [-laneOff - halfVesselBeam, -laneOff, -laneOff + halfVesselBeam, 0, laneOff - halfVesselBeam, laneOff, laneOff + halfVesselBeam]
-            : [-halfVesselBeam, 0, halfVesselBeam];
-        const cSteps = Math.max(6, Math.ceil(len / 2));
-        for (let s = 0; s <= cSteps; s += 1) {
-          const distS = (s / cSteps) * len;
-          const sample = alongFlatPolyline(flatPts, distS);
-          const pB = alongFlatPolyline(flatPts, Math.max(0, distS - 10));
-          const pF = alongFlatPolyline(flatPts, Math.min(len, distS + 10));
-          const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
-          const sx = Math.sin(h);
-          const sy = -Math.cos(h);
-          for (const o of offsets) {
-            const px = sample.x + sx * o;
-            const py = sample.y + sy * o;
-            const uRaw = ((px - br.x0) * bdx + (py - br.y0) * bdy) / (bLen * bLen);
-            if (uRaw < -0.02 || uRaw > 1.02) continue;
-            const u = Math.max(0, Math.min(1, uRaw));
-            const cx = br.x0 + bdx * u;
-            const cy = br.y0 + bdy * u;
-            if (Math.hypot(px - cx, py - cy) <= halfBridgeW) {
-              const soffit = baseZ + 0.25 + bridgeArchOffset(u, br.arch) - deckThick;
-              if (soffit < clearance) clearance = Math.max(0.5, soffit);
-            }
-          }
-        }
-      }
-    }
+    // Compute EXACT rendered bridge soffit clearance along full oriented vessel hulls (matches src/render/static/bridges.ts!)
+    const clearance = computeEdgeBridgeClearance(flatPts, len, effectiveWidth);
 
     edges.push({
       id: edges.length,
@@ -795,9 +861,9 @@ export function buildCanals(
       length: round1(len),
       width: round1(effectiveWidth),
       depth: spec.depth,
-      clearance: round1(clearance),
+      clearance,
       speedLimit: spec.speedLimit,
-      kind: effectiveWidth < 18.5 ? 'rio' : spec.kind,
+      kind: isSpine ? spec.kind : effectiveWidth < 18.5 ? 'rio' : spec.kind,
       ...(name ? { name } : {}),
     });
     return true;
@@ -971,6 +1037,49 @@ export function buildCanals(
     keptEdges.push({ ...e, id: keptEdges.length, a, b });
   }
 
+  // Trim dead-end rio tips (e.g. Rio della Zecca beside Biblioteca Marciana) back from end walls/buildings
+  // so launching a 10.8 m gondola from s = 0 never puts its stern inside a building façade (F0).
+  const keptDeg = new Int32Array(keptNodes.length);
+  for (const e of keptEdges) {
+    keptDeg[e.a] += 1;
+    keptDeg[e.b] += 1;
+  }
+  for (const e of keptEdges) {
+    for (const side of [0, 1] as const) {
+      const tipNode = side === 0 ? e.a : e.b;
+      if (keptDeg[tipNode] !== 1 || e.length < 18) continue;
+      const s0 = side === 0 ? 0 : e.length;
+      const sm0 = alongFlatPolyline(e.pts, s0);
+      if (hullClearsWater(sm0.x, sm0.y, sm0.heading, 5.6, 0.8, 0.3)) continue;
+      const maxTrim = Math.min(18, e.length - 10);
+      let trimDist = 0;
+      for (let d = 1; d <= maxTrim; d += 1) {
+        const s = side === 0 ? d : e.length - d;
+        const sm = alongFlatPolyline(e.pts, s);
+        if (hullClearsWater(sm.x, sm.y, sm.heading, 5.6, 0.8, 0.3)) {
+          trimDist = d;
+          break;
+        }
+      }
+      if (trimDist <= 0) continue;
+      const startS = side === 0 ? trimDist : 0;
+      const endS = side === 0 ? e.length : e.length - trimDist;
+      const newLen = Math.max(4, endS - startS);
+      const segs = Math.max(2, Math.ceil(newLen / 8));
+      const newPts: Vec2[] = [];
+      for (let k = 0; k <= segs; k += 1) {
+        const sm = alongFlatPolyline(e.pts, startS + (k / segs) * newLen);
+        newPts.push([round1(sm.x), round1(sm.y)]);
+      }
+      const tipPt = side === 0 ? newPts[0] : newPts[newPts.length - 1];
+      keptNodes[tipNode].x = tipPt[0];
+      keptNodes[tipNode].y = tipPt[1];
+      e.pts = flat(newPts);
+      e.length = round1(polylineLength(newPts));
+      e.clearance = computeEdgeBridgeClearance(e.pts, e.length, e.width);
+    }
+  }
+
   const nearestCanalNode = (pt: Vec2, preferWide = false): number => {
     const wideNodes = new Set<number>();
     if (preferWide) {
@@ -1002,7 +1111,7 @@ export function buildCanals(
     { id: 'riva-di-biasio', name: 'Riva di Biasio', pt: p(45.4411, 12.3257), lines: ['1'], berths: 2 },
     { id: 'san-marcuola', name: 'San Marcuola', pt: p(45.4426, 12.3289), lines: ['1', '2'], berths: 2 },
     { id: 'san-stae', name: 'San Stae', pt: p(45.4414, 12.3309), lines: ['1'], berths: 1 },
-    { id: 'ca-doro', name: "Ca' d'Oro", pt: p(45.4404, 12.3338), lines: ['1'], berths: 1 },
+    { id: 'ca-doro', name: "Ca' d'Oro", pt: p(45.44065, 12.33405), lines: ['1'], berths: 1 },
     { id: 'rialto-mercato', name: 'Rialto Mercato', pt: p(45.4390, 12.3358), lines: ['1'], berths: 2 },
     { id: 'rialto', name: 'Rialto', pt: p(45.4375, 12.3355), lines: ['1', '2'], berths: 3 },
     { id: 'san-silvestro', name: 'San Silvestro', pt: p(45.4368, 12.3347), lines: ['1'], berths: 1 },
@@ -1027,33 +1136,18 @@ export function buildCanals(
     { id: 'fondamente-nove', name: 'Fondamente Nove', pt: p(45.4437, 12.3414), lines: ['4.1', '4.2'], berths: 3 },
   ];
 
-  /** Check that an oriented full vessel hull box (9 boundary/center points) stays strictly in open water
-   *  and outside every building footprint (F0). */
-  const hullClearsWater = (x: number, y: number, heading: number, halfLen: number, halfBeam: number, bldgPad = 0.4): boolean => {
-    const c = Math.cos(heading);
-    const s = Math.sin(heading);
-    for (const fl of [-halfLen, 0, halfLen]) {
-      for (const fb of [-halfBeam, 0, halfBeam]) {
-        const px = x + c * fl - s * fb;
-        const py = y + s * fl + c * fb;
-        if (!isOpenWater(px, py, bldgPad)) return false;
-      }
-    }
-    return true;
-  };
-
   const createdSpurNodes = new Set<number>();
 
   /** Add a short open-water quay approach node right beside a shoreline pier/wharf when the main lagoon spine
    *  passes offshore, keeping berth, pontoon and street handoff co-located on the real riva while guaranteeing
    *  a full 23.8 m × 4.2 m vaporetto hull clears every shoreline building along the spur (F0, F32). */
-  const resolveQuayCanalNode = (targetPt: Vec2, name: string): { canalNode: number; shorePt: Vec2 } => {
+  const resolveQuayCanalNode = (targetPt: Vec2, name: string, allowSpur = true): { canalNode: number; shorePt: Vec2 } => {
     const shoreSn = nearestStreetNode(streets, targetPt[0], targetPt[1]);
     const snPt: Vec2 = [streets.nodes[shoreSn * 3], streets.nodes[shoreSn * 3 + 1]];
     const shorePt: Vec2 = Math.hypot(snPt[0] - targetPt[0], snPt[1] - targetPt[1]) <= 140 ? snPt : targetPt;
     const spineNode = nearestCanalNode(shorePt, true);
     const sn = keptNodes[spineNode];
-    if (Math.hypot(sn.x - shorePt[0], sn.y - shorePt[1]) <= 58) return { canalNode: spineNode, shorePt };
+    if (!allowSpur || Math.hypot(sn.x - shorePt[0], sn.y - shorePt[1]) <= 58) return { canalNode: spineNode, shorePt };
     // Reuse ONLY an already-created wide quay spur node if one sits right beside this shoreline (never a narrow rio node!)
     for (const nid of createdSpurNodes) {
       const kn = keptNodes[nid];
@@ -1141,15 +1235,16 @@ export function buildCanals(
     const qId = keptNodes.length;
     createdSpurNodes.add(qId);
     keptNodes.push({ id: qId, x: round1(quayPt[0]), y: round1(quayPt[1]), kind: 'pier', name });
+    const spurW = useWide ? 24 : 16;
     keptEdges.push({
       id: keptEdges.length,
       a: spineNode,
       b: qId,
       pts: flatSeg,
       length: round1(len),
-      width: useWide ? 24 : 16,
+      width: spurW,
       depth: 4.5,
-      clearance: 99,
+      clearance: computeEdgeBridgeClearance(flatSeg, len, spurW),
       speedLimit: 1.95,
       kind: useWide ? 'main' : 'rio',
       name: `${name} Approach`,
@@ -1157,56 +1252,139 @@ export function buildCanals(
     return { canalNode: qId, shorePt };
   };
 
-  /** Place a pier/wharf pontoon in open water beside its canalNode toward the shoreline (<= 14 m, never on land/buildings). */
-  const waterSidePontoon = (cn: CanalNode, shoreTarget: Vec2, maxOffset = 14): Vec2 => {
+  /** Check that the full rendered 11.5 m x 4.4 m axis-aligned ACTV pontoon hull sits strictly in open water (F32). */
+  const pontoonHullWet = (x: number, y: number): boolean => {
+    for (const cx of [-5.85, 0, 5.85]) {
+      for (const cy of [-2.3, 0, 2.3]) {
+        if (!isOpenWater(x + cx, y + cy, 0.25)) return false;
+      }
+    }
+    return true;
+  };
+
+  /** Place a pier/wharf pontoon in open water beside its canalNode toward the shoreline (<= 14 m, ALL 4 pontoon corners wet!). */
+  const waterSidePontoon = (cn: CanalNode, shoreTarget: Vec2, maxOffset = 14, requireFullBox = true): Vec2 => {
     const dx = shoreTarget[0] - cn.x;
     const dy = shoreTarget[1] - cn.y;
     const d = Math.hypot(dx, dy);
-    if (d < 0.5) return [cn.x, cn.y];
-    const ux = dx / d;
-    const uy = dy / d;
-    const limit = Math.min(maxOffset, d);
-    let best: Vec2 = [cn.x, cn.y];
-    for (let step = 2; step <= limit; step += 2) {
+    const ux = d > 0.5 ? dx / d : 1;
+    const uy = d > 0.5 ? dy / d : 0;
+    const limit = Math.min(maxOffset, Math.max(2, d));
+    const okAt = (tx: number, ty: number): boolean => (requireFullBox ? pontoonHullWet(tx, ty) : isOpenWater(tx, ty, 1.2));
+
+    let best: Vec2 | null = okAt(cn.x, cn.y) ? [cn.x, cn.y] : null;
+    for (let step = 2; step <= limit; step += 1.5) {
       const tx = cn.x + ux * step;
       const ty = cn.y + uy * step;
-      if (isOpenWater(tx, ty, 1.8)) {
+      if (okAt(tx, ty)) {
         best = [tx, ty];
-      } else {
+      } else if (best) {
         break;
       }
     }
-    return best;
+    if (best) return best;
+    // Radial search around `cn` (<= 18 m) to keep all 4 pontoon corners strictly in open water (F32)
+    let radBest: Vec2 | null = null;
+    let radScore = Infinity;
+    for (let r = 2; r <= 18; r += 2) {
+      for (let a = 0; a < 16; a += 1) {
+        const ang = (a / 16) * Math.PI * 2;
+        const tx = cn.x + Math.cos(ang) * r;
+        const ty = cn.y + Math.sin(ang) * r;
+        if (!okAt(tx, ty)) continue;
+        const sc = Math.hypot(tx - shoreTarget[0], ty - shoreTarget[1]);
+        if (sc < radScore) {
+          radScore = sc;
+          radBest = [tx, ty];
+        }
+      }
+    }
+    return radBest ?? [cn.x, cn.y];
   };
 
-  /** Connect a shoreline quay-apron street node directly onto the dry embankment beside a pier/wharf
-   *  when the nearest OSM road sits across a wide port apron (e.g. Tronchetto, Santa Marta, San Basilio),
-   *  keeping passenger/freight handoffs co-located on the real dock face (<= 24 m, F32). */
+  /** Solid dry-land check with 0.5 m inset so downward ground rays at every passenger/freight handoff hit solid stone (F32). */
+  const isSolidLandInset = (x: number, y: number, pad = 0.5): boolean => {
+    if (isOpenWater(x, y, 0)) return false;
+    if (pad <= 0) return true;
+    return (
+      !isOpenWater(x + pad, y, 0) &&
+      !isOpenWater(x - pad, y, 0) &&
+      !isOpenWater(x, y + pad, 0) &&
+      !isOpenWater(x, y - pad, 0)
+    );
+  };
+
+  /** Connect a strictly land-backed shoreline street node beside every pier/wharf/stazio so ZERO passengers
+   *  or cargo porters ever alight or load over open water (<= 38 m, F32). */
   const resolveQuayStreetNode = (px: number, py: number): number => {
-    const baseSn = nearestStreetNode(streets, px, py);
+    // First search the nearest STRICTLY land-backed existing street node!
+    let bestLandSn = -1;
+    let bestLandD = Infinity;
+    for (const inset of [0.5, 0.1, 0]) {
+      for (let i = 0; i < streets.nodes.length; i += 3) {
+        const sx = streets.nodes[i];
+        const sy = streets.nodes[i + 1];
+        const d = Math.hypot(sx - px, sy - py);
+        if (d >= bestLandD) continue;
+        if (!isSolidLandInset(sx, sy, inset)) continue;
+        bestLandD = d;
+        bestLandSn = i / 3;
+      }
+      if (bestLandSn !== -1 && bestLandD <= 30) return bestLandSn;
+    }
+    if (bestLandSn !== -1 && bestLandD <= 24) return bestLandSn;
+    const baseSn = bestLandSn !== -1 ? bestLandSn : nearestStreetNode(streets, px, py);
     const sx = streets.nodes[baseSn * 3];
     const sy = streets.nodes[baseSn * 3 + 1];
     const d = Math.hypot(sx - px, sy - py);
-    if (d <= 24) return baseSn;
-    const ux = (sx - px) / d;
-    const uy = (sy - py) / d;
+    const ux = d > 0.5 ? (sx - px) / d : 1;
+    const uy = d > 0.5 ? (sy - py) / d : 0;
+    const segmentStaysOnLand = (ax: number, ay: number, bx: number, by: number): boolean => {
+      const segL = Math.hypot(bx - ax, by - ay);
+      const st = Math.max(6, Math.ceil(segL * 2));
+      for (let k = 0; k <= st; k += 1) {
+        const t = k / st;
+        if (isOpenWater(ax + (bx - ax) * t, ay + (by - ay) * t, 0)) return false;
+      }
+      return true;
+    };
     let landPt: Vec2 | null = null;
-    for (let step = 6; step <= Math.min(44, d - 2); step += 2) {
+    for (let step = 5; step <= Math.min(34, Math.max(6, d - 1)); step += 1.5) {
       const tx = px + ux * step;
       const ty = py + uy * step;
-      if (!isOpenWater(tx, ty, 0) && !hitsBuilding(tx, ty, 0.5)) {
+      if (isSolidLandInset(tx, ty, 0.6) && !hitsBuilding(tx, ty, 0.4) && segmentStaysOnLand(tx, ty, sx, sy)) {
         landPt = [round1(tx), round1(ty)];
         break;
+      }
+    }
+    if (!landPt) {
+      // Fan search around pier/wharf for closest open solid-stone fondamenta riva point whose connector to baseSn stays 100% dry!
+      let bestScore = Infinity;
+      for (let r = 6; r <= 48; r += 2) {
+        for (let a = 0; a < 24; a += 1) {
+          const ang = (a / 24) * Math.PI * 2;
+          const tx = px + Math.cos(ang) * r;
+          const ty = py + Math.sin(ang) * r;
+          if (!isSolidLandInset(tx, ty, 0.6) || hitsBuilding(tx, ty, 0.35)) continue;
+          if (!segmentStaysOnLand(tx, ty, sx, sy)) continue;
+          const sc = r + Math.hypot(tx - sx, ty - sy) * 0.35;
+          if (sc < bestScore) {
+            bestScore = sc;
+            landPt = [round1(tx), round1(ty)];
+          }
+        }
+        if (landPt) break;
       }
     }
     if (!landPt) return baseSn;
     const newId = streets.nodes.length / 3;
     const elev = elevationAt(landPt[0], landPt[1]);
     streets.nodes.push(landPt[0], landPt[1], elev);
+    const segLen = Math.max(1, Math.hypot(landPt[0] - sx, landPt[1] - sy));
     streets.edges.push({
       a: Math.min(baseSn, newId),
       b: Math.max(baseSn, newId),
-      length: round1(Math.max(1, Math.hypot(landPt[0] - sx, landPt[1] - sy))),
+      length: round1(segLen),
       width: 6.0,
       kind: 'fondamenta',
       elevation: Math.min(elev, streets.nodes[baseSn * 3 + 2]),
@@ -1219,7 +1397,7 @@ export function buildCanals(
     const cn = keptNodes[canalNode];
     cn.kind = 'pier';
     cn.name = s.name;
-    const [px, py] = waterSidePontoon(cn, shorePt, 14);
+    const [px, py] = waterSidePontoon(cn, shorePt, 17);
     return {
       id: s.id,
       name: s.name,
@@ -1251,28 +1429,31 @@ export function buildCanals(
   const stazi: Stazio[] = staziSpecs.map((s) => {
     const canalNode = nearestCanalNode(s.pt, false);
     const pairCanalNode = s.pairPt ? nearestCanalNode(s.pairPt, true) : undefined;
+    const cn = keptNodes[canalNode];
+    // Place every stazio marker strictly in open water beside its canalNode (<= 14 m, clear of buildings, F0/F32)
+    const [sx, sy] = waterSidePontoon(cn, s.pt, 14, false);
     return {
       id: s.id,
       name: s.name,
-      x: round1(s.pt[0]),
-      y: round1(s.pt[1]),
+      x: round1(sx),
+      y: round1(sy),
       canalNode,
-      streetNode: nearestStreetNode(streets, s.pt[0], s.pt[1]),
+      streetNode: resolveQuayStreetNode(sx, sy),
       kind: s.kind,
       ...(pairCanalNode !== undefined ? { pairCanalNode } : {}),
-      sestiere: sestiereAt(s.pt[0], s.pt[1]),
+      sestiere: sestiereAt(sx, sy),
       capacity: s.capacity,
     };
   });
 
   // ---- Logistics Wharves (Rive di Carico) & Mainland/Market Hubs --------------------------
   const wharfSpecs: { id: string; name: string; pt: Vec2; kind: Wharf['kind']; berths: number }[] = [
-    { id: 'wharf-tronchetto', name: 'Tronchetto Freight Hub', pt: p(45.4404, 12.3106), kind: 'hub', berths: 6 },
+    { id: 'wharf-tronchetto', name: 'Tronchetto Freight Hub', pt: p(45.4417, 12.3100), kind: 'hub', berths: 6 },
     { id: 'wharf-santa-marta', name: 'Santa Marta Logistics Dock', pt: p(45.4314, 12.3178), kind: 'hub', berths: 4 },
     { id: 'wharf-rialto-mercato', name: 'Rialto Mercato Wholesale Riva', pt: p(45.4390, 12.3358), kind: 'market', berths: 4 },
     { id: 'wharf-san-marco', name: 'Riva San Marco / San Zaccaria', pt: p(45.4333, 12.3422), kind: 'wharf', berths: 3 },
     { id: 'wharf-dorsoduro', name: 'Zattere / San Basilio Wharf', pt: p(45.4296, 12.3248), kind: 'wharf', berths: 3 },
-    { id: 'wharf-cannaregio', name: 'Riva Guglie & Fondamente Nove', pt: p(45.4448, 12.3230), kind: 'wharf', berths: 3 },
+    { id: 'wharf-cannaregio', name: 'Riva Tre Archi & Cannaregio Wharf', pt: p(45.4455, 12.3210), kind: 'wharf', berths: 3 },
     { id: 'wharf-fondamente-nove', name: 'Fondamente Nove Supply Wharf', pt: p(45.4437, 12.3414), kind: 'wharf', berths: 3 },
     { id: 'wharf-castello', name: 'Arsenale / Via Garibaldi Wharf', pt: p(45.4326, 12.3492), kind: 'wharf', berths: 2 },
     { id: 'wharf-giudecca', name: 'Giudecca Palanca Wharf', pt: p(45.4266, 12.3266), kind: 'wharf', berths: 2 },
@@ -1281,9 +1462,9 @@ export function buildCanals(
   ];
 
   const wharves: Wharf[] = wharfSpecs.map((w) => {
-    const { canalNode, shorePt } = resolveQuayCanalNode(w.pt, w.name);
+    const { canalNode, shorePt } = resolveQuayCanalNode(w.pt, w.name, w.id !== 'wharf-tronchetto');
     const cn = keptNodes[canalNode];
-    const [wx, wy] = waterSidePontoon(cn, shorePt, 14);
+    const [wx, wy] = waterSidePontoon(cn, shorePt, 17);
     return {
       id: w.id,
       name: w.name,

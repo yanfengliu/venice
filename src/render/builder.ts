@@ -311,21 +311,51 @@ export function fillFlatPolygon(
       const mx = (a.x + b.x + c.x) / 3;
       const my = (a.y + b.y + c.y) / 3;
       if (!pointInFlatRing(mx, my, outer)) continue;
-      // Also test nudged edge midpoints & vertex-to-centroid midpoints so no earcut diagonal cuts outside a reflex corner
-      const pts: [number, number][] = [
-        [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5],
-        [(b.x + c.x) * 0.5, (b.y + c.y) * 0.5],
-        [(c.x + a.x) * 0.5, (c.y + a.y) * 0.5],
-        [a.x, a.y],
-        [b.x, b.y],
-        [c.x, c.y],
+      // Reject any earcut triangle whose edges cross outside a concave reflex corner or overhang the footprint (F21).
+      const segCrosses = (
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number,
+        x3: number,
+        y3: number,
+        x4: number,
+        y4: number,
+      ): boolean => {
+        const d1 = (x4 - x3) * (y1 - y3) - (y4 - y3) * (x1 - x3);
+        const d2 = (x4 - x3) * (y2 - y3) - (y4 - y3) * (x2 - x3);
+        const d3 = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1);
+        const d4 = (x2 - x1) * (y4 - y1) - (y2 - y1) * (x4 - x1);
+        return ((d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6)) && ((d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6));
+      };
+      const triEdges: [number, number, number, number][] = [
+        [a.x, a.y, b.x, b.y],
+        [b.x, b.y, c.x, c.y],
+        [c.x, c.y, a.x, a.y],
       ];
+      const fmx = (Math.fround(a.x) + Math.fround(b.x) + Math.fround(c.x)) / 3;
+      const fmy = (Math.fround(a.y) + Math.fround(b.y) + Math.fround(c.y)) / 3;
+      if (!pointInFlatRing(fmx, fmy, outer)) continue;
       let inside = true;
-      for (const [px, py] of pts) {
-        if (!pointInFlatRing(px * 0.96 + mx * 0.04, py * 0.96 + my * 0.04, outer)) {
-          inside = false;
-          break;
+      for (const [x1, y1, x2, y2] of triEdges) {
+        for (let k = 0, p = outer.length - 2; k < outer.length && inside; p = k, k += 2) {
+          if (segCrosses(x1, y1, x2, y2, outer[p], outer[p + 1], outer[k], outer[k + 1])) inside = false;
         }
+        if (!inside) break;
+        const fx1 = Math.fround(x1);
+        const fy1 = Math.fround(y1);
+        const fx2 = Math.fround(x2);
+        const fy2 = Math.fround(y2);
+        // Sample 5 points along each Float32 triangle edge nudged strictly 0.5% toward centroid so zero overhang survives
+        for (const t of [0.05, 0.25, 0.5, 0.75, 0.95]) {
+          const ex = fx1 + (fx2 - fx1) * t;
+          const ey = fy1 + (fy2 - fy1) * t;
+          if (!pointInFlatRing(ex * 0.995 + fmx * 0.005, ey * 0.995 + fmy * 0.005, outer)) {
+            inside = false;
+            break;
+          }
+        }
+        if (!inside) break;
       }
       if (!inside) continue;
     }

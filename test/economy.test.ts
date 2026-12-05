@@ -396,14 +396,25 @@ describe('Venice economy, logistics and human behavior', async () => {
     expect(a.checksum()).not.toBe(baseBoat);
     boat.route.reverse();
 
-    // F39: mutating a guest's scheduled checkoutHour or reversing an ACTV stop itinerary MUST change checksum!
-    const guest = a.people.people.find((p) => p.role === 'overnight' && p.checkoutHour !== null)!;
+    // F39: mutating a guest's scheduled checkoutHour even by 1 second (10:00:00.5 vs 10:00:01.5) MUST change checksum!
+    const guest = a.people.people.find((p) => p.role === 'overnight')!;
     expect(guest).toBeDefined();
-    const baseGuest = a.checksum();
     const origCo = guest.checkoutHour;
-    guest.checkoutHour = origCo === 9.0 ? 10.5 : 9.0;
-    expect(a.checksum()).not.toBe(baseGuest);
+    guest.checkoutHour = 10 + 0.5 / 3600;
+    const hHalf = a.checksum();
+    guest.checkoutHour = 10 + 1.5 / 3600;
+    const hOneHalf = a.checksum();
+    expect(hHalf).not.toBe(hOneHalf);
     guest.checkoutHour = origCo;
+
+    // F42: eventLogSeq keeps advancing monotonically past the 60-entry log cap so Ops panel never freezes
+    for (let i = 0; i < 65; i += 1) a.log(`cap-fill-${i}`);
+    expect(a.eventLog.length).toBe(60);
+    const seqBefore = a.eventLogSeq;
+    a.setAccessFee(20);
+    expect(a.eventLog.length).toBe(60);
+    expect(a.eventLogSeq).toBe(seqBefore + 1);
+    a.setAccessFee(5);
 
     const vap = a.marine.vessels.find((v) => v.kind === 'vaporetto' && v.stopIds.length > 2)!;
     const baseStops = a.checksum();

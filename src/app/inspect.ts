@@ -62,6 +62,7 @@ export function pickEntity(
   w: number,
   vh: number,
   occluders: THREE.Object3D[] = [],
+  vesselGroup?: THREE.Object3D,
 ): Selection | null {
   camera.updateMatrixWorld();
   // Measure scene occlusion along the actual click ray so roofs/walls block hidden boats/people behind them
@@ -79,7 +80,20 @@ export function pickEntity(
   let bestDist = 30;
   let bestCamDist = Infinity;
 
-  // 1. Vessels (strict 3D ray/hull + LOS occlusion against buildings, bridges and opaque ACTV shelters, F22)
+  // 1. Vessels (strict 3D mesh/OBB ray + LOS occlusion against buildings, bridges and opaque ACTV shelters, F22)
+  // When `vesselGroup` is supplied, test exact rendered hull triangles first so an empty OBB air corner
+  // in front of an ACTV pontoon/bridge can NEVER select a vessel whose real hull lies behind the occluder!
+  let exactMeshHitDist = Infinity;
+  if (vesselGroup && w > 0 && vh > 0) {
+    if (occluders.length === 0) {
+      ndc.set((clientX / Math.max(1, w)) * 2 - 1, -(clientY / Math.max(1, vh)) * 2 + 1);
+      raycaster.setFromCamera(ndc, camera);
+      raycaster.near = 0.5;
+      raycaster.far = 20_000;
+    }
+    const vHits = raycaster.intersectObject(vesselGroup, true);
+    if (vHits.length > 0) exactMeshHitDist = vHits[0].distance;
+  }
   const rayOrigin = raycaster.ray.origin;
   const rayDir = raycaster.ray.direction;
   for (const v of sim.marine.vessels) {
@@ -119,8 +133,15 @@ export function pickEntity(
       slab(oy, rayDir.y, -0.5, spec.airDraftM);
     const camDist = worldPt.set(v.x, h, -v.y).distanceTo(camera.position);
     if (rayHitsHull) {
-      // Clicked directly on the vessel hull: occluder must lie strictly BEHIND the hit point on the hull!
-      if (tMin >= rayOccluderDist - 0.05) continue;
+      if (vesselGroup) {
+        // Exact rendered triangle raycast: if an occluder sits closer than the rendered hull triangle, reject!
+        if (exactMeshHitDist >= rayOccluderDist - 0.05) continue;
+      } else {
+        // OBB-only fallback (no vessel mesh): require BOTH entry `tMin` AND interior midpoint `(tMin + tMax) * 0.5`
+        // strictly in front of the occluder so grazing an empty air corner in front of a pontoon cannot pierce it (F22)!
+        if (tMin >= rayOccluderDist - 0.05) continue;
+        if (tMax > rayOccluderDist && (tMin + tMax) * 0.5 >= rayOccluderDist - 0.05) continue;
+      }
     } else {
       // Near-miss pixel: vessel center must sit strictly in front of any occluder on the click ray AND clear LOS!
       if (camDist >= rayOccluderDist - 0.05) continue;

@@ -58,6 +58,7 @@ const FRAG = /* glsl */ `
   uniform float uFogDensity;
   uniform vec4 uWakes[${MAX_WAKES}];
   uniform vec2 uWakeDirs[${MAX_WAKES}];
+  uniform vec4 uWakeBounds;
 
   varying vec3 vWorldPos;
 
@@ -94,9 +95,9 @@ const FRAG = /* glsl */ `
     vec3 N = waveNormal(mapPos, uTime, uCurrent, uWind, uWaveHeight);
 
     // Dynamic directional Kelvin V-wakes (diverging ~19.5° V-arms + turbulent stern wash).
-    // Skip loop completely for outer Adriatic lagoon pixels outside Venice's navigable envelope.
+    // Exact per-frame active-wake AABB skips empty Adriatic pixels while NEVER clipping any active wake (F45).
     float foam = 0.0;
-    if (abs(mapPos.x) < 2800.0 && abs(mapPos.y) < 2000.0) {
+    if (mapPos.x >= uWakeBounds.x && mapPos.x <= uWakeBounds.z && mapPos.y >= uWakeBounds.y && mapPos.y <= uWakeBounds.w) {
       for (int i = 0; i < ${MAX_WAKES}; i += 1) {
         vec4 wk = uWakes[i];
         if (wk.w <= 0.001) continue;
@@ -196,6 +197,7 @@ export function createWaterLayer(): WaterLayer {
       uFogDensity: { value: 0.00005 },
       uWakes: { value: wakesData },
       uWakeDirs: { value: wakeDirsData },
+      uWakeBounds: { value: new THREE.Vector4(1, 1, -1, -1) },
     },
   });
 
@@ -225,11 +227,24 @@ export function createWaterLayer(): WaterLayer {
       material.uniforms.uFogDensity.value = fogDensity;
 
       const count = wakes ? Math.min(MAX_WAKES, wakes.length) : 0;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
       for (let i = 0; i < count; i += 1) {
         const w = wakes![i];
         wakesData[i].set(w.x, w.y, w.radius, w.intensity);
         wakeDirsData[i].set(w.dx, w.dy);
+        if (w.intensity > 0.001) {
+          const pad = w.radius * 3.5 + 2.0;
+          if (w.x - pad < minX) minX = w.x - pad;
+          if (w.y - pad < minY) minY = w.y - pad;
+          if (w.x + pad > maxX) maxX = w.x + pad;
+          if (w.y + pad > maxY) maxY = w.y + pad;
+        }
       }
+      if (minX <= maxX) material.uniforms.uWakeBounds.value.set(minX, minY, maxX, maxY);
+      else material.uniforms.uWakeBounds.value.set(1, 1, -1, -1);
       for (let i = count; i < MAX_WAKES; i += 1) {
         wakesData[i].set(0, 0, 1, 0);
         wakeDirsData[i].set(1, 0);

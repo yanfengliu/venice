@@ -35,6 +35,7 @@ export class Sim {
   readonly marine: MarineSim;
   readonly people: PeopleSim;
   readonly eventLog: LogEntry[] = [];
+  eventLogSeq = 0;
 
   time: number;
   steps = 0;
@@ -72,6 +73,7 @@ export class Sim {
       marineCb,
       layout.land,
       layout.buildings,
+      layout.streets,
     );
     this.people = new PeopleSim(layout, this.rng.fork('people'), this.economy, this.marine, this.secondsOfDay);
     peopleRef = this.people;
@@ -84,6 +86,7 @@ export class Sim {
   log(text: string): void {
     this.eventLog.push({ timeS: this.secondsOfDay, text });
     if (this.eventLog.length > 60) this.eventLog.shift();
+    this.eventLogSeq += 1;
   }
 
   // ---- Viewer / operator commands ---------------------------------------------------------

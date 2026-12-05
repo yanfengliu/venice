@@ -62,6 +62,27 @@ function polyBounds(poly: readonly number[]): { cx: number; cy: number; rx: numb
   return { cx, cy, rx: (maxX - minX) / 2, ry: (maxY - minY) / 2, minX, maxX, minY, maxY };
 }
 
+/** Exact inscribed radius from `(x, y)` to the nearest edge of polygon `poly` (0 if outside `poly`, F21). */
+function inscribedRadius(x: number, y: number, poly: readonly number[]): number {
+  if (!pointInFlatRing(x, y, poly)) return 0;
+  let best = Infinity;
+  const pn = poly.length;
+  for (let i = 0; i < pn; i += 2) {
+    const j = (i + 2) % pn;
+    const ax = poly[i];
+    const ay = poly[i + 1];
+    const bx = poly[j];
+    const by = poly[j + 1];
+    const edx = bx - ax;
+    const edy = by - ay;
+    const l2 = edx * edx + edy * edy;
+    const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((x - ax) * edx + (y - ay) * edy) / l2)) : 0;
+    const d = Math.hypot(x - (ax + edx * t), y - (ay + edy * t));
+    if (d < best) best = d;
+  }
+  return best === Infinity ? 0 : best;
+}
+
 function addLandmarkDetail(
   b: BuildingData,
   walls: MeshBuilder,
@@ -105,7 +126,7 @@ function addLandmarkDetail(
     const top = baseZ + 17;
     extrudeFootprint(b, walls, baseZ, top, marble, false);
     fillFlatPolygon(roofs, b.poly, undefined, () => top, rgb(0x8c877c), 0.04);
-    // Five iconic lead-covered Byzantine domes + golden lanterns in a Greek cross
+    // Five iconic lead-covered Byzantine domes + golden lanterns in a Greek cross (strictly inside footprint, F21)
     const offsets: [number, number, number, number][] = [
       [0, 0, 9.5, 11.5],
       [-15, 0, 7.6, 9.2],
@@ -114,9 +135,13 @@ function addLandmarkDetail(
       [0, 14, 7.4, 9.0],
     ];
     for (const [dx, dy, r, h] of offsets) {
-      stone.cylinder(cx + dx, cy + dy, top, top + 2.8, r * 0.96, r * 0.96, 12, marble, marble);
-      stone.dome(cx + dx, cy + dy, top + 2.6, r, h, 14, 6, leadDome);
-      stone.cylinder(cx + dx, cy + dy, top + 2.6 + h, top + 5.6 + h, 1.1, 0.25, 6, gold, gold);
+      const rIns = inscribedRadius(cx + dx, cy + dy, b.poly);
+      const safeR = Math.min(r, rIns * 0.94);
+      if (safeR < 2.2) continue;
+      const safeH = h * (safeR / r);
+      stone.cylinder(cx + dx, cy + dy, top, top + 2.8, safeR * 0.96, safeR * 0.96, 12, marble, marble);
+      stone.dome(cx + dx, cy + dy, top + 2.6, safeR, safeH, 14, 6, leadDome);
+      stone.cylinder(cx + dx, cy + dy, top + 2.6 + safeH, top + 5.6 + safeH, 1.1, 0.25, 6, gold, gold);
     }
     return true;
   }
@@ -135,22 +160,44 @@ function addLandmarkDetail(
 
   if (b.landmark === 'salute') {
     // Santa Maria della Salute: monumental octagonal Baroque church with giant main dome, rear dome & twin towers
+    // Sized strictly inside its OSM footprint inscribed radius so zero dome/buttress vertices overhang outside b.poly (F21).
     const bodyTop = baseZ + 18;
     extrudeFootprint(b, stone, baseZ, bodyTop, marble, false);
     fillFlatPolygon(roofs, b.poly, undefined, () => bodyTop, rgb(0x9c9990), 0.04);
+    const rIns = inscribedRadius(cx, cy, b.poly);
+    const mainR = Math.min(14.5, Math.max(4.0, rIns * 0.72));
+    const domeR = Math.min(14.2, mainR * 0.98);
+    const domeH = Math.min(16.5, domeR * 1.15);
     // Main octagonal drum & soaring dome
-    stone.cylinder(cx, cy, bodyTop, bodyTop + 11, 14.5, 14.0, 8, marble, marble);
-    stone.dome(cx, cy, bodyTop + 10.5, 14.2, 16.5, 16, 7, leadDome);
-    stone.cylinder(cx, cy, bodyTop + 26.8, bodyTop + 34.5, 2.4, 1.4, 8, marble, gold);
-    // Scroll buttresses (volute) around drum base
+    stone.cylinder(cx, cy, bodyTop, bodyTop + 11, mainR, mainR * 0.96, 8, marble, marble);
+    stone.dome(cx, cy, bodyTop + 10.5, domeR, domeH, 16, 7, leadDome);
+    stone.cylinder(cx, cy, bodyTop + 10.5 + domeH, bodyTop + 18.2 + domeH, Math.min(2.4, domeR * 0.18), Math.min(1.4, domeR * 0.1), 8, marble, gold);
+    // Scroll buttresses (volute) around drum base strictly inside footprint
+    const volDist = Math.max(mainR * 0.88, Math.min(16.5, rIns - 2.4));
     for (let i = 0; i < 8; i += 1) {
       const a = (i / 8) * Math.PI * 2;
-      stone.box(cx + Math.cos(a) * 16.5, cy + Math.sin(a) * 16.5, bodyTop, bodyTop + 7.5, 4.0, 2.6, a, tint(marble, 0.94), marble);
+      const vx = cx + Math.cos(a) * volDist;
+      const vy = cy + Math.sin(a) * volDist;
+      if (inscribedRadius(vx, vy, b.poly) >= 2.2) {
+        stone.box(vx, vy, bodyTop, bodyTop + 7.5, 3.6, 2.4, a, tint(marble, 0.94), marble);
+      }
     }
-    // Secondary dome + twin baroque bell towers
-    stone.dome(cx - 14, cy - 12, bodyTop + 2, 7.5, 9.0, 12, 5, leadDome);
-    stone.box(cx - 21, cy - 18, bodyTop, bodyTop + 18, 4.2, 4.2, 0, marble, copper);
-    stone.box(cx - 8, cy - 23, bodyTop, bodyTop + 18, 4.2, 4.2, 0, marble, copper);
+    // Secondary dome + twin baroque bell towers strictly inside Salute's own polygon
+    const secR = Math.min(7.5, inscribedRadius(cx - 14, cy - 12, b.poly) * 0.94);
+    if (secR >= 2.5) {
+      stone.dome(cx - 14, cy - 12, bodyTop + 2, secR, secR * 1.2, 12, 5, leadDome);
+    } else if (inscribedRadius(cx - rIns * 0.42, cy - rIns * 0.36, b.poly) >= 3.0) {
+      const sr = Math.min(6.5, inscribedRadius(cx - rIns * 0.42, cy - rIns * 0.36, b.poly) * 0.9);
+      stone.dome(cx - rIns * 0.42, cy - rIns * 0.36, bodyTop + 2, sr, sr * 1.2, 12, 5, leadDome);
+    }
+    for (const [tx, ty] of [
+      [cx - 21, cy - 18],
+      [cx - 8, cy - 23],
+    ]) {
+      if (inscribedRadius(tx, ty, b.poly) >= 3.1) {
+        stone.box(tx, ty, bodyTop, bodyTop + 18, 4.0, 4.0, 0, marble, copper);
+      }
+    }
     return true;
   }
 
@@ -158,11 +205,14 @@ function addLandmarkDetail(
     const top = baseZ + 18;
     extrudeFootprint(b, stone, baseZ, top, b.landmark === 'san-giovanni-paolo' ? brick : marble, false);
     fillFlatPolygon(roofs, b.poly, undefined, () => top, rgb(0xb35d40), 0.05);
-    const domeR = Math.min(11, Math.max(7, Math.min(rx, ry) * 0.48));
-    stone.cylinder(cx, cy, top, top + 5.5, domeR * 0.95, domeR * 0.92, 12, marble, marble);
-    stone.dome(cx, cy, top + 5.2, domeR, domeR * 1.15, 14, 6, leadDome);
-    stone.cylinder(cx, cy, top + 5.2 + domeR * 1.15, top + 9 + domeR * 1.15, 1.3, 0.3, 6, marble, gold);
-    if (b.landmark === 'san-giorgio') {
+    const rIns = inscribedRadius(cx, cy, b.poly);
+    const safeDomeR = rIns > 0 ? Math.min(11, Math.min(rx, ry) * 0.48, rIns * 0.92) : 0;
+    if (safeDomeR >= 2.5) {
+      stone.cylinder(cx, cy, top, top + 5.5, safeDomeR * 0.95, safeDomeR * 0.92, 12, marble, marble);
+      stone.dome(cx, cy, top + 5.2, safeDomeR, safeDomeR * 1.15, 14, 6, leadDome);
+      stone.cylinder(cx, cy, top + 5.2 + safeDomeR * 1.15, top + 9 + safeDomeR * 1.15, 1.3, 0.3, 6, marble, gold);
+    }
+    if (b.landmark === 'san-giorgio' && inscribedRadius(cx + 22, cy + 12, b.poly) >= 6.2) {
       // Iconic San Giorgio Maggiore red-brick campanile with white conical spire
       stone.box(cx + 22, cy + 12, baseZ - 1, baseZ + 44, 8.2, 8.2, 0, brick, marble);
       stone.box(cx + 22, cy + 12, baseZ + 44, baseZ + 52, 8.6, 8.6, 0, marble, marble);
@@ -261,8 +311,9 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
       }
     } else if (b.roof === 'dome') {
       fillFlatPolygon(roofs, b.poly, undefined, () => topZ, roofCol, 0.06);
-      const r = Math.min(9, Math.max(3.5, Math.min(rx, ry) * 0.55));
-      stone.dome(cx, cy, topZ, r, r * 1.05, 10, 4, rgb(0x9ca4a4));
+      const rIns = inscribedRadius(cx, cy, b.poly);
+      const r = Math.min(9, rIns * 0.92);
+      if (r >= 2.0) stone.dome(cx, cy, topZ, r, r * 1.05, 10, 4, rgb(0x9ca4a4));
     } else if (b.roof === 'flat') {
       fillFlatPolygon(roofs, b.poly, undefined, () => topZ, tint(roofCol, 0.85), 0.06);
     } else {

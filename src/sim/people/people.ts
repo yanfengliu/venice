@@ -88,6 +88,10 @@ const FIRST_NAMES = [
   'Emma', 'Noah', 'Liam', 'Olivia', 'Hiro', 'Yuki', 'Claire', 'Pierre', 'Hannah', 'Lukas', 'Mei', 'Wei',
 ];
 
+const F64_BUF = new ArrayBuffer(8);
+const F64_VIEW = new Float64Array(F64_BUF);
+const I32_VIEW = new Int32Array(F64_BUF);
+
 const STATE_CODES: Record<PersonState, number> = {
   walking: 1,
   visiting: 2,
@@ -1268,7 +1272,15 @@ export class PeopleSim {
       for (let k = 0; k < p.path.length; k += 1) {
         ph = Math.imul(ph ^ (p.path[k] + k * 7), 16777619);
       }
-      const coBits = p.checkoutHour === null ? -1 : Math.round(p.checkoutHour * 1000) + p.checkoutDay * 100_000;
+      // F39: Hash exact IEEE-754 float64 bits of checkoutHour (zero quantization blind spot!)
+      let coLo = -1;
+      let coHi = 0;
+      if (p.checkoutHour !== null) {
+        F64_VIEW[0] = p.checkoutHour;
+        coLo = I32_VIEW[0];
+        coHi = I32_VIEW[1];
+      }
+      const coBits = (coLo ^ Math.imul(coHi, 2246822519) ^ Math.imul(p.checkoutDay, 3266489917)) | 0;
       h = (
         Math.imul(
           h ^

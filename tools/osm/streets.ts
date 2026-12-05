@@ -79,6 +79,62 @@ export function buildStreets(
 ): Streets {
   const bounds = land.bounds;
   const passerelleLines = land.passerelle;
+
+  // Exact solid-land check matching buildGround (islands MINUS internal canalCutouts!) so ZERO
+  // walking edges ever cross unsupported open water (F41, F32, F7).
+  const makePolyBox = (outer: readonly number[], holes: readonly (readonly number[])[] = []) => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let k = 0; k < outer.length; k += 2) {
+      const px = outer[k];
+      const py = outer[k + 1];
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    return { minX, minY, maxX, maxY, outer, holes };
+  };
+  const inPolyBox = (x: number, y: number, p: { minX: number; minY: number; maxX: number; maxY: number; outer: readonly number[]; holes: readonly (readonly number[])[] }): boolean => {
+    if (x < p.minX || x > p.maxX || y < p.minY || y > p.maxY) return false;
+    if (!pointInFlatRing(x, y, p.outer)) return false;
+    for (const h of p.holes) {
+      if (pointInFlatRing(x, y, h)) return false;
+    }
+    return true;
+  };
+  const islandPolys = land.islands.map((isl) => makePolyBox(isl.poly.outer, isl.poly.holes ?? []));
+  const cutoutPolys = land.canalCutouts.map((cut) => makePolyBox(cut.outer, cut.holes ?? []));
+  const islandIdxAt = (x: number, y: number): number => {
+    let hit = -1;
+    for (let pIdx = 0; pIdx < islandPolys.length; pIdx += 1) {
+      if (inPolyBox(x, y, islandPolys[pIdx])) {
+        hit = pIdx;
+        break;
+      }
+    }
+    if (hit === -1) return -1;
+    for (let cIdx = 0; cIdx < cutoutPolys.length; cIdx += 1) {
+      if (inPolyBox(x, y, cutoutPolys[cIdx])) return -1;
+    }
+    return hit;
+  };
+  const onSolidGround = (x: number, y: number): boolean => islandIdxAt(x, y) !== -1;
+  const nudgeOntoLand = (pt: Vec2, maxR = 4.5): Vec2 | null => {
+    if (onSolidGround(pt[0], pt[1])) return pt;
+    for (const r of [0.8, 1.8, 3.0, maxR]) {
+      for (let a = 0; a < 12; a += 1) {
+        const ang = (a / 12) * Math.PI * 2;
+        const nx = pt[0] + Math.cos(ang) * r;
+        const ny = pt[1] + Math.sin(ang) * r;
+        if (onSolidGround(nx, ny)) return [nx, ny];
+      }
+    }
+    return null;
+  };
+
   // ---- Extract real footbridges for 3D rendering and canal clearance intersection -----------
   const rawBridges: BridgeData[] = [];
   const bridgeCenters: [number, number][] = [];
@@ -89,9 +145,9 @@ export function buildStreets(
   const canonicalBridges: { name: string; a: Vec2; b: Vec2; style: BridgeStyle; arch: number; width: number }[] = [
     { name: 'Ponte di Rialto', a: p(45.43813, 12.33560), b: p(45.43782, 12.33616), style: 'rialto', arch: 6.8, width: 18.0 },
     { name: "Ponte dell'Accademia", a: p(45.43146, 12.32872), b: p(45.43195, 12.32914), style: 'accademia', arch: 6.2, width: 7.5 },
-    { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44110, 12.32305), style: 'scalzi', arch: 6.6, width: 8.5 },
-    { name: 'Ponte della Costituzione', a: p(45.43839, 12.31868), b: p(45.43912, 12.31954), style: 'costituzione', arch: 6.6, width: 9.0 },
-    { name: 'Ponte delle Guglie', a: p(45.44406, 12.32436), b: p(45.44434, 12.32476), style: 'stone', arch: 5.2, width: 5.6 },
+    { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44088, 12.32312), style: 'scalzi', arch: 6.6, width: 8.5 },
+    { name: 'Ponte della Costituzione', a: p(45.43839, 12.31868), b: p(45.43928, 12.31968), style: 'costituzione', arch: 6.6, width: 9.0 },
+    { name: 'Ponte delle Guglie', a: p(45.44357, 12.32528), b: p(45.44374, 12.32580), style: 'stone', arch: 5.2, width: 6.2 },
     { name: 'Ponte dei Tre Archi', a: p(45.44530, 12.32074), b: p(45.44558, 12.32114), style: 'stone', arch: 5.0, width: 5.4 },
   ];
   for (const cb of canonicalBridges) {
@@ -162,22 +218,62 @@ export function buildStreets(
     });
   }
 
+  const pointOnBridgeDeck = (x: number, y: number, pad = 0.0): boolean => {
+    for (const br of rawBridges) {
+      const halfW = br.width * 0.5 + pad;
+      if (x < Math.min(br.x0, br.x1) - halfW || x > Math.max(br.x0, br.x1) + halfW) continue;
+      if (y < Math.min(br.y0, br.y1) - halfW || y > Math.max(br.y0, br.y1) + halfW) continue;
+      if (closestOnSegment([x, y], [br.x0, br.y0], [br.x1, br.y1]).distance <= halfW) return true;
+    }
+    return false;
+  };
+  const segmentCrossesUnsupportedWater = (pa: Vec2, pb: Vec2, bridgePad = 0.0): boolean => {
+    const len = dist(pa, pb);
+    for (const steps of [Math.max(8, Math.ceil(len)), Math.max(12, Math.ceil(len * 2))]) {
+      for (let s = 0; s <= steps; s += 1) {
+        const t = s / steps;
+        const x = pa[0] + (pb[0] - pa[0]) * t;
+        const y = pa[1] + (pb[1] - pa[1]) * t;
+        if (!onSolidGround(x, y) && !pointOnBridgeDeck(x, y, bridgePad)) return true;
+      }
+    }
+    return false;
+  };
+  const segmentCrossesLandWater = (pa: Vec2, pb: Vec2): boolean => {
+    const len = dist(pa, pb);
+    const steps = Math.max(3, Math.ceil(len / 1.5));
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps;
+      if (!onSolidGround(pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t)) return true;
+    }
+    return false;
+  };
+
   // ---- Build compact walkable pedestrian graph --------------------------------------------
-  // Snap coordinates to a 10 m grid to merge parallel sidewalks, campo corners and micro-segments,
-  // keeping streets.json compact (~550 KiB) and pedestrian routing fast and fully connected.
-  const CELL = 10.8;
-  const nodeKeyToIdx = new Map<string, number>();
+  // Snap coordinates to a 12.8 m grid without EVER merging opposite sides of a canal/rio,
+  // keeping streets.json compact (< 960 KiB) and 100% supported by solid ground or rendered bridges.
+  const CELL = 12.8;
+  const cellBuckets = new Map<string, number[]>();
   const coords: Vec2[] = [];
-  const nodeIndex = (pt: Vec2): number => {
+  const nodeIndex = (pt: Vec2, exactBridge = false): number => {
     const gx = Math.round(pt[0] / CELL);
     const gy = Math.round(pt[1] / CELL);
     const key = `${gx},${gy}`;
-    let idx = nodeKeyToIdx.get(key);
-    if (idx === undefined) {
-      idx = coords.length;
-      nodeKeyToIdx.set(key, idx);
-      coords.push([round1(pt[0]), round1(pt[1])]);
+    let bucket = cellBuckets.get(key);
+    if (!bucket) {
+      bucket = [];
+      cellBuckets.set(key, bucket);
     }
+    const maxSnap = exactBridge ? 0.5 : CELL * 0.9;
+    for (const idx of bucket) {
+      const d = dist(coords[idx], pt);
+      if (d > maxSnap) continue;
+      if (exactBridge) return idx;
+      if (!segmentCrossesLandWater(coords[idx], pt)) return idx;
+    }
+    const idx = coords.length;
+    coords.push([round1(pt[0]), round1(pt[1])]);
+    bucket.push(idx);
     return idx;
   };
 
@@ -214,10 +310,33 @@ export function buildStreets(
     const width = isArea ? 14 : streetWidth(kind, w);
     for (let i = 1; i < pts.length; i += 1) {
       if (!inBounds(pts[i - 1], bounds, 30) && !inBounds(pts[i], bounds, 30)) continue;
-      const a = nodeIndex(pts[i - 1]);
-      const b = nodeIndex(pts[i]);
+      let p0: Vec2 | null = pts[i - 1];
+      let p1: Vec2 | null = pts[i];
+      if (kind !== 'bridge') {
+        p0 = onSolidGround(p0[0], p0[1]) ? p0 : pointOnBridgeDeck(p0[0], p0[1], 1.2) ? p0 : nudgeOntoLand(p0, 4.5);
+        p1 = onSolidGround(p1[0], p1[1]) ? p1 : pointOnBridgeDeck(p1[0], p1[1], 1.2) ? p1 : nudgeOntoLand(p1, 4.5);
+        if (!p0 || !p1) continue;
+      }
+      if (kind === 'bridge') {
+        // Skip fragmented OSM bridge way segments when an extracted canonical BridgeData deck already spans this crossing
+        const mx = (p0[0] + p1[0]) * 0.5;
+        const my = (p0[1] + p1[1]) * 0.5;
+        let nearCanonical = false;
+        for (let bi = 0; bi < canonicalBridges.length; bi += 1) {
+          const cb = rawBridges[bi];
+          if (closestOnSegment([mx, my], [cb.x0, cb.y0], [cb.x1, cb.y1]).distance <= 36) {
+            nearCanonical = true;
+            break;
+          }
+        }
+        // Also skip Ponte della Libertà / Ciclabile parallel viaduct fragments over Tronchetto/Scomenzera
+        if (nearCanonical || (mx < -1240 && my > 420) || pointOnBridgeDeck(mx, my, 12.0)) continue;
+      }
+      const a = nodeIndex(p0, kind === 'bridge');
+      const b = nodeIndex(p1, kind === 'bridge');
       const segLen = dist(coords[a], coords[b]);
       if (segLen > 120) continue;
+      if (kind !== 'bridge' && segmentCrossesUnsupportedWater(coords[a], coords[b], 0.0)) continue;
       addEdge(a, b, segLen, width, kind);
     }
     // For open campi/piazzas, connect perimeter corners through the centre so walkers cross directly
@@ -230,21 +349,64 @@ export function buildStreets(
       }
       cx /= pts.length;
       cy /= pts.length;
-      const center = nodeIndex([cx, cy]);
-      const step = Math.max(1, Math.floor(pts.length / 5));
-      for (let i = 0; i < pts.length; i += step) {
-        const v = nodeIndex(pts[i]);
-        const segLen = dist(coords[center], coords[v]);
-        if (segLen > 2 && segLen < 120) addEdge(center, v, segLen, 14, 'campo');
+      const cLand = nudgeOntoLand([cx, cy], 4.0);
+      if (cLand) {
+        const center = nodeIndex(cLand);
+        const step = Math.max(1, Math.floor(pts.length / 5));
+        for (let i = 0; i < pts.length; i += step) {
+          const pLand = nudgeOntoLand(pts[i], 4.0);
+          if (!pLand) continue;
+          const v = nodeIndex(pLand);
+          const segLen = dist(coords[center], coords[v]);
+          if (segLen > 2 && segLen < 120 && !segmentCrossesUnsupportedWater(coords[center], coords[v], 0.2)) {
+            addEdge(center, v, segLen, 14, 'campo');
+          }
+        }
       }
     }
   }
 
-  // Also link every extracted footbridge's two ends explicitly in the pedestrian graph
+  // Also link every extracted footbridge's two ends explicitly on the exact rendered deck
+  // and tie each bridge abutment cleanly to the nearest solid-land street node.
+  const bridgeEndNodes: number[] = [];
   for (const br of rawBridges) {
-    const a = nodeIndex([br.x0, br.y0]);
-    const b = nodeIndex([br.x1, br.y1]);
+    const a = nodeIndex([br.x0, br.y0], true);
+    const b = nodeIndex([br.x1, br.y1], true);
     addEdge(a, b, dist(coords[a], coords[b]), br.width, 'bridge');
+    bridgeEndNodes.push(a, b);
+  }
+  const landSnapGrid = new Map<string, number[]>();
+  for (let i = 0; i < coords.length; i += 1) {
+    if (!onSolidGround(coords[i][0], coords[i][1])) continue;
+    const key = `${Math.floor(coords[i][0] / 18)},${Math.floor(coords[i][1] / 18)}`;
+    let list = landSnapGrid.get(key);
+    if (!list) {
+      list = [];
+      landSnapGrid.set(key, list);
+    }
+    list.push(i);
+  }
+  for (const bn of bridgeEndNodes) {
+    const pBn = coords[bn];
+    const gx = Math.floor(pBn[0] / 18);
+    const gy = Math.floor(pBn[1] / 18);
+    let best = -1;
+    let bestD = 16;
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const list = landSnapGrid.get(`${gx + dx},${gy + dy}`);
+        if (!list) continue;
+        for (const cand of list) {
+          if (cand === bn) continue;
+          const d = dist(pBn, coords[cand]);
+          if (d >= bestD) continue;
+          if (segmentCrossesUnsupportedWater(pBn, coords[cand], 0.0)) continue;
+          bestD = d;
+          best = cand;
+        }
+      }
+    }
+    if (best !== -1) addEdge(bn, best, bestD, 3.6, 'calle');
   }
 
   // Contract degree-2 non-bridge chains to compact the graph while preserving true distances & shapes
@@ -306,7 +468,7 @@ export function buildStreets(
       removedEdge[nextIdx] = 1;
       totalLen += ne.length;
       const nextNode = ne.a === cur ? ne.b : ne.a;
-      if (totalLen > 52) {
+      if (totalLen > 52 || segmentCrossesUnsupportedWater(coords[start], coords[nextNode], 0.1)) {
         finalEdges.push({ a: start, b: cur, length: totalLen - ne.length, width: e.width, kind: e.kind });
         start = cur;
         totalLen = ne.length;
@@ -319,8 +481,21 @@ export function buildStreets(
     if (!removedEdge[i]) finalEdges.push(rawEdges[i]);
   }
 
-  // Stitch tiny OSM gaps (<= 16 m, e.g. across unmapped sottoporteghi or campo edges) between
-  // separate components on the same landmass so Centro Storico forms one contiguous walking graph.
+  // Stitch tiny OSM gaps (<= 16 m) and fragmented walking components on solid land, emitting a real
+  // rendered BridgeData span whenever any stitched link crosses water (F41).
+  const emitStitchedBridge = (pa: Vec2, pb: Vec2, len: number, width: number): void => {
+    const arch = round1(Math.min(4.2, Math.max(2.0, len * 0.14)));
+    rawBridges.push({
+      id: bridgeId++,
+      x0: round1(pa[0]),
+      y0: round1(pa[1]),
+      x1: round1(pb[0]),
+      y1: round1(pb[1]),
+      width: round1(Math.max(3.2, Math.min(4.2, width))),
+      arch,
+      style: 'stone',
+    });
+  };
   const stitchComponents = (): void => {
     const parent = Int32Array.from({ length: coords.length }, (_, i) => i);
     const find = (x: number): number => {
@@ -337,10 +512,11 @@ export function buildStreets(
     };
     for (const e of finalEdges) unite(e.a, e.b);
 
-    // Spatial hash at 16 m cells to stitch adjacent components cleanly in O(N)
+    // Spatial hash at 16 m cells to stitch adjacent solid-land components cleanly in O(N)
     const CELL_S = 16;
     const grid = new Map<string, number[]>();
     for (let i = 0; i < coords.length; i += 1) {
+      if (!onSolidGround(coords[i][0], coords[i][1])) continue;
       const gx = Math.floor(coords[i][0] / CELL_S);
       const gy = Math.floor(coords[i][1] / CELL_S);
       const key = `${gx},${gy}`;
@@ -352,10 +528,12 @@ export function buildStreets(
       list.push(i);
     }
     for (let i = 0; i < coords.length; i += 1) {
+      if (!onSolidGround(coords[i][0], coords[i][1])) continue;
       const gx = Math.floor(coords[i][0] / CELL_S);
       const gy = Math.floor(coords[i][1] / CELL_S);
       let best = -1;
       let bestD = 16;
+      let bestDry = false;
       for (let dx = -1; dx <= 1; dx += 1) {
         for (let dy = -1; dy <= 1; dy += 1) {
           const bucket = grid.get(`${gx + dx},${gy + dy}`);
@@ -363,58 +541,25 @@ export function buildStreets(
           for (const j of bucket) {
             if (find(i) === find(j)) continue;
             const d = dist(coords[i], coords[j]);
-            if (d < bestD) {
+            if (d >= 16) continue;
+            const dry = !segmentCrossesUnsupportedWater(coords[i], coords[j], 0.1);
+            if (best === -1 || (dry && !bestDry) || (dry === bestDry && d < bestD)) {
               bestD = d;
               best = j;
+              bestDry = dry;
             }
           }
         }
       }
       if (best !== -1) {
-        finalEdges.push({ a: i, b: best, length: bestD, width: 3.5, kind: 'calle' });
+        if (!bestDry) emitStitchedBridge(coords[i], coords[best], bestD, 3.5);
+        finalEdges.push({ a: i, b: best, length: bestD, width: 3.5, kind: bestDry ? 'calle' : 'bridge' });
         unite(i, best);
       }
     }
 
-    // Pass 2: stitch fragmented walking sub-components on the SAME island landmass (up to 140 m across
-    // unmapped courtyards/parking lots like Tronchetto & Ospedale) and across narrow internal island bridges
-    // (Giudecca/Sacca Fisola, Sant'Elena, Santa Marta) WITHOUT ever crossing Giudecca Canal or Bacino San Marco!
-    const islandPolys = land.islands.map((isl) => {
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (let k = 0; k < isl.poly.outer.length; k += 2) {
-        const x = isl.poly.outer[k];
-        const y = isl.poly.outer[k + 1];
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
-      }
-      return { minX, minY, maxX, maxY, outer: isl.poly.outer, holes: isl.poly.holes ?? [] };
-    });
-    const islandOf = new Int32Array(coords.length).fill(-1);
-    for (let i = 0; i < coords.length; i += 1) {
-      const [x, y] = coords[i];
-      for (let pIdx = 0; pIdx < islandPolys.length; pIdx += 1) {
-        const ip = islandPolys[pIdx];
-        if (x < ip.minX || x > ip.maxX || y < ip.minY || y > ip.maxY) continue;
-        if (!pointInFlatRing(x, y, ip.outer)) continue;
-        let inHole = false;
-        for (const h of ip.holes) {
-          if (pointInFlatRing(x, y, h)) {
-            inHole = true;
-            break;
-          }
-        }
-        if (!inHole) {
-          islandOf[i] = pIdx;
-          break;
-        }
-      }
-    }
-    // Classify broad Venetian walkable zones so bridges never jump across Giudecca Canal or to San Giorgio / San Michele
+    // Pass 2: stitch fragmented walking sub-components within the SAME walkable zone, preferring dry
+    // land-only links first and emitting real rendered stone bridges for any water crossing (F41).
     const zoneOf = (x: number, y: number): number => {
       if (x > 680 && x < 1180 && y > -1060 && y < -720) return 3; // San Giorgio Maggiore
       if (y < -980 && x < 680) return 2; // Giudecca + Sacca Fisola
@@ -424,6 +569,7 @@ export function buildStreets(
     };
     const compNodes = new Map<number, number[]>();
     for (let i = 0; i < coords.length; i += 1) {
+      if (!onSolidGround(coords[i][0], coords[i][1])) continue;
       const r = find(i);
       let list = compNodes.get(r);
       if (!list) {
@@ -433,39 +579,49 @@ export function buildStreets(
       list.push(i);
     }
     const bigComps = [...compNodes.entries()].filter(([, list]) => list.length >= 6);
-    const links: { a: number; b: number; d: number; kind: StreetKind }[] = [];
+    const links: { a: number; b: number; d: number; dry: boolean }[] = [];
     for (let ci = 0; ci < bigComps.length; ci += 1) {
       const listA = bigComps[ci][1];
       for (let cj = ci + 1; cj < bigComps.length; cj += 1) {
         const listB = bigComps[cj][1];
-        let bestA = -1;
-        let bestB = -1;
-        let bestD = Infinity;
-        let sameIsl = false;
+        let bestDryA = -1;
+        let bestDryB = -1;
+        let bestDryD = Infinity;
+        let bestWetA = -1;
+        let bestWetB = -1;
+        let bestWetD = Infinity;
         for (const a of listA) {
           const za = zoneOf(coords[a][0], coords[a][1]);
           for (const b of listB) {
             if (za !== zoneOf(coords[b][0], coords[b][1])) continue;
             const d = dist(coords[a], coords[b]);
-            const si = islandOf[a] !== -1 && islandOf[a] === islandOf[b];
-            const limit = si ? 160 : za === 2 ? 75 : 55;
-            if (d <= limit && d < bestD) {
-              bestD = d;
-              bestA = a;
-              bestB = b;
-              sameIsl = si;
+            const maxDry = 140;
+            const maxWet = za === 2 ? 75 : 48;
+            if (d > maxDry) continue;
+            if (d < bestDryD && !segmentCrossesUnsupportedWater(coords[a], coords[b], 0.1)) {
+              bestDryD = d;
+              bestDryA = a;
+              bestDryB = b;
+            } else if (d <= maxWet && d < bestWetD) {
+              bestWetD = d;
+              bestWetA = a;
+              bestWetB = b;
             }
           }
         }
-        if (bestA !== -1) {
-          links.push({ a: bestA, b: bestB, d: bestD, kind: sameIsl ? 'calle' : 'bridge' });
+        if (bestDryA !== -1) {
+          links.push({ a: bestDryA, b: bestDryB, d: bestDryD, dry: true });
+        } else if (bestWetA !== -1) {
+          links.push({ a: bestWetA, b: bestWetB, d: bestWetD, dry: false });
         }
       }
     }
-    links.sort((u, v) => u.d - v.d);
+    links.sort((u, v) => (u.dry !== v.dry ? (u.dry ? -1 : 1) : u.d - v.d));
     for (const lk of links) {
       if (find(lk.a) === find(lk.b)) continue;
-      finalEdges.push({ a: lk.a, b: lk.b, length: lk.d, width: 3.8, kind: lk.kind });
+      const wet = segmentCrossesUnsupportedWater(coords[lk.a], coords[lk.b], 0.1);
+      if (wet) emitStitchedBridge(coords[lk.a], coords[lk.b], lk.d, 3.8);
+      finalEdges.push({ a: lk.a, b: lk.b, length: lk.d, width: 3.8, kind: wet ? 'bridge' : 'calle' });
       unite(lk.a, lk.b);
     }
   };
@@ -555,12 +711,62 @@ export function buildStreets(
     const prev = dedupFinal.get(key);
     if (!prev || edge.length < prev.length) dedupFinal.set(key, edge);
   }
-  const edges = [...dedupFinal.values()];
+  const rawFinalEdges = [...dedupFinal.values()];
+  // Final hard invariant (F41): ZERO edges may cross unsupported open water!
+  // Any edge that still crosses water without a rendered bridge deck is dropped if redundant,
+  // or promoted to a real rendered stone BridgeData span if needed to keep the walking graph connected.
+  const keepEdgeFlags = new Uint8Array(rawFinalEdges.length).fill(1);
+  const edgeAdj: number[][] = Array.from({ length: keptCoords.length }, () => []);
+  rawFinalEdges.forEach((e, idx) => {
+    edgeAdj[e.a].push(idx);
+    edgeAdj[e.b].push(idx);
+  });
+  const stillConnectedWithout = (skipIdx: number, start: number, goal: number): boolean => {
+    const seen = new Uint8Array(keptCoords.length);
+    const q = [start];
+    seen[start] = 1;
+    let h = 0;
+    while (h < q.length) {
+      const u = q[h++];
+      for (const ei of edgeAdj[u]) {
+        if (ei === skipIdx || !keepEdgeFlags[ei]) continue;
+        const ed = rawFinalEdges[ei];
+        const v = ed.a === u ? ed.b : ed.a;
+        if (v === goal) return true;
+        if (!seen[v]) {
+          seen[v] = 1;
+          q.push(v);
+        }
+      }
+    }
+    return false;
+  };
+  let droppedWaterEdges = 0;
+  let bridgedWaterEdges = 0;
+  for (let ei = 0; ei < rawFinalEdges.length; ei += 1) {
+    const e = rawFinalEdges[ei];
+    const pa = keptCoords[e.a];
+    const pb = keptCoords[e.b];
+    if (!segmentCrossesUnsupportedWater(pa, pb, 0.0)) continue;
+    if (stillConnectedWithout(ei, e.a, e.b)) {
+      keepEdgeFlags[ei] = 0;
+      droppedWaterEdges += 1;
+    } else {
+      e.kind = 'bridge';
+      emitStitchedBridge(pa, pb, e.length, Math.max(3.2, e.width));
+      bridgedWaterEdges += 1;
+    }
+  }
+  const edges = rawFinalEdges.filter((_, idx) => keepEdgeFlags[idx] === 1);
+  if (droppedWaterEdges > 0 || bridgedWaterEdges > 0) {
+    log(`streets water-support audit: dropped ${droppedWaterEdges} redundant water-clip edges, added ${bridgedWaterEdges} stone footbridge spans`);
+  }
 
   const nearestNode = (target: Vec2): number => {
     let best = 0;
     let bestD = Infinity;
     for (let i = 0; i < keptCoords.length; i += 1) {
+      if (!onSolidGround(keptCoords[i][0], keptCoords[i][1])) continue;
       const d = dist(keptCoords[i], target);
       if (d < bestD) {
         bestD = d;
@@ -588,8 +794,8 @@ export function buildStreets(
     sestiere: sestiereAt(d.pt[0], d.pt[1]),
   }));
 
-  // ---- Railway tracks approaching Santa Lucia ---------------------------------------------
-  const rails = [...osm.taggedWays('railway', /^(rail|monorail|funicular|tram)$/)]
+  // ---- Railway tracks approaching Santa Lucia over Ponte della Libertà (exclude elevated Tronchetto People Mover monorail) ----
+  const rails = [...osm.taggedWays('railway', /^rail$/)]
     .map((w) => simplify(osm.wayPoints(w), 1.2))
     .filter((pts) => pts.length >= 2 && polylineLength(pts) > 25 && pts.some((pt) => inBounds(pt, bounds, 80)))
     .map(flat);

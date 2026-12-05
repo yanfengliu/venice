@@ -78,6 +78,7 @@ export function createHud(root: HTMLElement, presets: readonly CameraPreset[], a
   const panelBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-panel]')];
   let lastClock = '';
   let lastTide = '';
+  let lastAlert = false;
   let lastSummary = '';
   let lastSpeed: Speed | -1 = -1;
   let lastPreset = '\0';
@@ -117,6 +118,9 @@ export function createHud(root: HTMLElement, presets: readonly CameraPreset[], a
       if (tideText !== lastTide) {
         lastTide = tideText;
         tideEl.textContent = tideText;
+      }
+      if (alert !== lastAlert) {
+        lastAlert = alert;
         tideEl.classList.toggle('is-alert', alert);
       }
       const summaryText = extraSummary ?? `${tide.weather.label}${tide.passerelleDeployed ? ' · Passerelle out' : ''}`;

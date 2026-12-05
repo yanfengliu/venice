@@ -215,7 +215,8 @@ describe('Venice OSM layout', async () => {
     expect(buildingHits).toBe(0);
     expect(narrowSpines).toBe(0);
 
-    // F32: every ACTV pier pontoon sits in open water within 18 m of its canalNode and <= 38 m of its streetNode
+    // F32: every ACTV pier pontoon's ALL 4 corners sit strictly in open water within 18 m of its canalNode,
+    // and every pier/wharf/stazio streetNode sits strictly on solid ground (never over water!)
     for (const pier of layout.canals.piers) {
       const cn = layout.canals.nodes[pier.canalNode];
       const psx = layout.streets.nodes[pier.streetNode * 3];
@@ -223,13 +224,78 @@ describe('Venice OSM layout', async () => {
       expect(dist([pier.x, pier.y], [cn.x, cn.y]), `pier ${pier.id} canalNode distance`).toBeLessThanOrEqual(18);
       expect(dist([pier.x, pier.y], [psx, psy]), `pier ${pier.id} streetNode handoff distance`).toBeLessThanOrEqual(38);
       expect(isOpenWater(pier.x, pier.y), `pier ${pier.id} open water`).toBe(true);
+      for (const dx of [-5.75, 5.75]) {
+        for (const dy of [-2.2, 2.2]) {
+          expect(isOpenWater(pier.x + dx, pier.y + dy), `pier ${pier.id} pontoon corner wet`).toBe(true);
+        }
+      }
+      expect(isOpenWater(psx, psy), `pier ${pier.id} streetNode on solid land`).toBe(false);
       expect(clearOfBuildings(pier.x, pier.y, 0.5), `pier ${pier.id} clear of buildings`).toBe(true);
     }
     for (const wharf of layout.canals.wharves) {
       const sx = layout.streets.nodes[wharf.streetNode * 3];
       const sy = layout.streets.nodes[wharf.streetNode * 3 + 1];
       expect(dist([wharf.x, wharf.y], [sx, sy]), `wharf ${wharf.id} streetNode distance`).toBeLessThanOrEqual(70);
+      expect(isOpenWater(sx, sy), `wharf ${wharf.id} streetNode on solid land`).toBe(false);
     }
+    for (const st of layout.canals.stazi) {
+      const cn = layout.canals.nodes[st.canalNode];
+      const sx = layout.streets.nodes[st.streetNode * 3];
+      const sy = layout.streets.nodes[st.streetNode * 3 + 1];
+      expect(isOpenWater(st.x, st.y), `stazio ${st.id} marker wet`).toBe(true);
+      expect(clearOfBuildings(st.x, st.y, 0.4), `stazio ${st.id} marker clear of buildings`).toBe(true);
+      expect(dist([st.x, st.y], [cn.x, cn.y]), `stazio ${st.id} near canalNode`).toBeLessThanOrEqual(15);
+      expect(isOpenWater(sx, sy), `stazio ${st.id} streetNode on solid land`).toBe(false);
+    }
+    // F7: every business site AND assigned door sits strictly on solid ground (never over water!)
+    for (const biz of layout.places.businesses) {
+      expect(isOpenWater(biz.x, biz.y), `business ${biz.id} site on solid land`).toBe(false);
+      const bsx = layout.streets.nodes[biz.streetNode * 3];
+      const bsy = layout.streets.nodes[biz.streetNode * 3 + 1];
+      expect(isOpenWater(bsx, bsy), `business ${biz.id} door on solid land`).toBe(false);
+    }
+    // F41: every walking edge stays 100% supported by solid ground or a rendered bridge deck
+    let unsupportedWalkEdges = 0;
+    const onRenderedBridge = (x: number, y: number): boolean => {
+      for (const br of layout.streets.bridges) {
+        const halfW = br.width * 0.5 + 0.05;
+        if (x < Math.min(br.x0, br.x1) - halfW || x > Math.max(br.x0, br.x1) + halfW) continue;
+        if (y < Math.min(br.y0, br.y1) - halfW || y > Math.max(br.y0, br.y1) + halfW) continue;
+        if (closestOnSegment([x, y], [br.x0, br.y0], [br.x1, br.y1]).distance <= halfW) return true;
+      }
+      return false;
+    };
+    for (const e of layout.streets.edges) {
+      const ax = layout.streets.nodes[e.a * 3];
+      const ay = layout.streets.nodes[e.a * 3 + 1];
+      const bx = layout.streets.nodes[e.b * 3];
+      const by = layout.streets.nodes[e.b * 3 + 1];
+      const steps = Math.max(8, Math.ceil(e.length));
+      for (let s = 0; s <= steps; s += 1) {
+        const t = s / steps;
+        const wx = ax + (bx - ax) * t;
+        const wy = ay + (by - ay) * t;
+        if (isOpenWater(wx, wy) && !onRenderedBridge(wx, wy)) {
+          unsupportedWalkEdges += 1;
+          break;
+        }
+      }
+    }
+    expect(unsupportedWalkEdges).toBe(0);
+    // F2: No navigable edge under low Ponte San Tomà reports inflated clearance >= 1.35 m (gondola airDraft+tide),
+    // and real low-soffit arched rio bridges accurately report < 1.35 m clearance
+    const ponteSanToma = layout.streets.bridges.find((b) => b.name && /San Tom/i.test(b.name));
+    if (ponteSanToma) {
+      const bx = (ponteSanToma.x0 + ponteSanToma.x1) * 0.5;
+      const by = (ponteSanToma.y0 + ponteSanToma.y1) * 0.5;
+      for (const e of layout.canals.edges) {
+        const mid = alongFlatPolyline(e.pts, e.length * 0.5);
+        if (Math.hypot(mid.x - bx, mid.y - by) < 25) {
+          expect(e.clearance, `edge ${e.id} under Ponte San Tomà`).toBeLessThan(1.35);
+        }
+      }
+    }
+    expect(layout.canals.edges.some((e) => e.clearance < 1.35)).toBe(true);
   });
 
   it('assigns every stock-using business a freight wharf on its exact walkable island component (F7)', () => {

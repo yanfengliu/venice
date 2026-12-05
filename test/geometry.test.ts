@@ -8,14 +8,16 @@ import * as THREE from 'three';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pickEntity, screenOf } from '../src/app/inspect.ts';
 import { presetById } from '../src/app/presets.ts';
+import { MeshBuilder, fillFlatPolygon, rgb } from '../src/render/builder.ts';
 import { VesselLayer } from '../src/render/dynamic/vessel-layer.ts';
 import { assertRequiredModels, decodeModel, type Model, type ModelInfo } from '../src/render/models/library.ts';
 import { buildBridgesAndRails } from '../src/render/static/bridges.ts';
 import { buildBuildings } from '../src/render/static/buildings.ts';
 import { buildGround } from '../src/render/static/ground.ts';
+import { buildProps } from '../src/render/static/props.ts';
 import { createWaterLayer } from '../src/render/static/water.ts';
 import { buildStaticWorld } from '../src/render/world.ts';
-import { pointInFlatRing, project } from '../src/shared/geo.ts';
+import { closestOnSegment, pointInFlatRing, project } from '../src/shared/geo.ts';
 import { elevationAt } from '../src/shared/sestieri.ts';
 import { WalkNet } from '../src/sim/city/walk-net.ts';
 import { CONFIG } from '../src/sim/config.ts';
@@ -484,6 +486,100 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const inFrustumWakes = wakes.filter((w) => frustum.containsPoint(new THREE.Vector3(w.x, sim.tide.lagoonLevelM, -w.y)));
     expect(inFrustumMoving.length).toBeGreaterThan(0);
     expect(inFrustumWakes.length).toBe(Math.min(48, inFrustumMoving.length));
+
+    // F45: dynamic water uWakeBounds encloses outer-lagoon active wakes beyond the old 2800 m box
+    const waterF45 = createWaterLayer();
+    waterF45.update(0, sim.tide, [0.4, 0.8, 0.4], 1, 0, 0, new THREE.Color(0xc4d8e8), 0.00005, [
+      { x: 2848.03, y: -1334.01, dx: 1, dy: 0, radius: 20, intensity: 1.0 },
+    ]);
+    const wb = (waterF45.mesh.material as THREE.ShaderMaterial).uniforms.uWakeBounds.value as THREE.Vector4;
+    expect(2848.03).toBeGreaterThanOrEqual(wb.x);
+    expect(2848.03).toBeLessThanOrEqual(wb.z);
+    expect(-1334.01).toBeGreaterThanOrEqual(wb.y);
+    expect(-1334.01).toBeLessThanOrEqual(wb.w);
+    waterF45.mesh.geometry.dispose();
+    (waterF45.mesh.material as THREE.Material).dispose();
+
+    // F21: EVERY roof triangle across all 6,223 buildings stays strictly inside its OWN footprint,
+    // and Salute's dome/volutes/towers stay strictly inside Salute's own footprint!
+    let ownRoofOutside = 0;
+    for (const b of layout.buildings) {
+      const mb = new MeshBuilder();
+      fillFlatPolygon(mb, b.poly, undefined, () => b.h, rgb(0xffffff), 0.01);
+      const geo = mb.build();
+      const pos = geo.getAttribute('position');
+      const idx = geo.getIndex();
+      const cnt = idx ? idx.count : pos.count;
+      for (let i = 0; i < cnt; i += 3) {
+        const ia = idx ? idx.getX(i) : i;
+        const ib = idx ? idx.getX(i + 1) : i + 1;
+        const ic = idx ? idx.getX(i + 2) : i + 2;
+        const p0x = pos.getX(ia);
+        const p0y = -pos.getZ(ia);
+        const p1x = pos.getX(ib);
+        const p1y = -pos.getZ(ib);
+        const p2x = pos.getX(ic);
+        const p2y = -pos.getZ(ic);
+        const cx = (p0x + p1x + p2x) / 3;
+        const cy = (p0y + p1y + p2y) / 3;
+        for (const [px, py] of [
+          [cx, cy],
+          [(p0x + p1x) * 0.5, (p0y + p1y) * 0.5],
+          [(p1x + p2x) * 0.5, (p1y + p2y) * 0.5],
+          [(p2x + p0x) * 0.5, (p2y + p0y) * 0.5],
+        ]) {
+          const qx = px + (cx - px) * 0.005;
+          const qy = py + (cy - py) * 0.005;
+          if (!pointInFlatRing(qx, qy, b.poly)) {
+            ownRoofOutside += 1;
+            break;
+          }
+        }
+      }
+      geo.dispose();
+    }
+    expect(ownRoofOutside).toBe(0);
+
+    const saluteB = layout.buildings.find((b) => b.landmark === 'salute')!;
+    const saluteWorld = buildBuildings([saluteB]);
+    let saluteOutside = 0;
+    saluteWorld.group.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const pos = obj.geometry.getAttribute('position');
+      for (let i = 0; i < pos.count; i += 1) {
+        const x = pos.getX(i);
+        const y = -pos.getZ(i);
+        if (pointInFlatRing(x, y, saluteB.poly)) continue;
+        let minD = Infinity;
+        for (let k = 0; k < saluteB.poly.length; k += 2) {
+          const nk = (k + 2) % saluteB.poly.length;
+          const d = closestOnSegment([x, y], [saluteB.poly[k], saluteB.poly[k + 1]], [saluteB.poly[nk], saluteB.poly[nk + 1]]).distance;
+          if (d < minD) minD = d;
+        }
+        if (minD > 0.05) saluteOutside += 1;
+      }
+    });
+    expect(saluteOutside).toBe(0);
+
+    // F22: Ca' Rezzonico pontoon occludes vaporetto hull behind it when picking with exact VesselLayer geometry
+    const propsGroup = buildProps(layout.canals, layout.places).group;
+    const bGroup = buildBuildings(layout.buildings).group;
+    const brGroup = buildBridgesAndRails(layout.streets);
+    propsGroup.updateMatrixWorld(true);
+    bGroup.updateMatrixWorld(true);
+    brGroup.updateMatrixWorld(true);
+    vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 720);
+    vLayer.group.updateMatrixWorld(true);
+    const cr = layout.canals.piers.find((p) => p.id === 'ca-rezzonico')!;
+    const crCam = new THREE.PerspectiveCamera(44, 1920 / 1080, 1.5, 16000);
+    const crTilt = (17 * Math.PI) / 180;
+    const crBear = (272.97 * Math.PI) / 180;
+    crCam.position.set(cr.x + Math.sin(crBear) * Math.cos(crTilt) * 75, Math.sin(crTilt) * 75, -cr.y + Math.cos(crBear) * Math.cos(crTilt) * 75);
+    crCam.lookAt(cr.x, 0, -cr.y);
+    crCam.updateMatrixWorld(true);
+    const crPick = pickEntity(sim, crCam, 944, 515, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
+    expect(crPick?.kind).not.toBe('vessel');
+
     for (const m of models.values()) m.geometry.dispose();
   });
 });
