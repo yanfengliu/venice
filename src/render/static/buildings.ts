@@ -276,7 +276,26 @@ function pointInBuildingFootprint(
   return true;
 }
 
-/** True iff the full chimney disk of radius `rad` around `(x, y)` lies strictly inside the owning building footprint (F21). */
+/** Exact Euclidean distance from `(x, y)` to the closest boundary segment of a flat polygon ring. */
+function distToRing(x: number, y: number, ring: readonly number[]): number {
+  let best2 = Infinity;
+  for (let i = 0, n = ring.length; i < n; i += 2) {
+    const j = (i + 2) % n;
+    const ax = ring[i];
+    const ay = ring[i + 1];
+    const dx = ring[j] - ax;
+    const dy = ring[j + 1] - ay;
+    const l2 = dx * dx + dy * dy;
+    const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+    const px = ax + dx * t - x;
+    const py = ay + dy * t - y;
+    const d2 = px * px + py * py;
+    if (d2 < best2) best2 = d2;
+  }
+  return Math.sqrt(best2);
+}
+
+/** True iff the full continuous disk of radius `rad` around `(x, y)` lies strictly inside the owning building footprint (F21). */
 function chimneyFitsFootprint(
   x: number,
   y: number,
@@ -285,9 +304,11 @@ function chimneyFitsFootprint(
   holes?: readonly (readonly number[])[],
 ): boolean {
   if (!pointInBuildingFootprint(x, y, poly, holes)) return false;
-  for (let k = 0; k < 8; k += 1) {
-    const a = (k / 8) * Math.PI * 2;
-    if (!pointInBuildingFootprint(x + Math.cos(a) * rad, y + Math.sin(a) * rad, poly, holes)) return false;
+  if (distToRing(x, y, poly) < rad) return false;
+  if (holes) {
+    for (let i = 0; i < holes.length; i += 1) {
+      if (distToRing(x, y, holes[i]) < rad) return false;
+    }
   }
   return true;
 }

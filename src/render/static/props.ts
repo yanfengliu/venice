@@ -3,7 +3,8 @@
 // MOSE floodgate barriers at the lagoon channel.
 
 import * as THREE from 'three';
-import type { Canals, Places } from '../../shared/layout.ts';
+import type { BuildingData, Canals, Land, Places } from '../../shared/layout.ts';
+import { resolvePontoons } from '../../shared/pontoons.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import type { TideSim } from '../../sim/water/tide.ts';
 import { MeshBuilder, rgb } from '../builder.ts';
@@ -17,7 +18,12 @@ export interface PropsWorld {
   update(tide: TideSim, nightStrength: number): void;
 }
 
-export function buildProps(canals: Canals, places: Places): PropsWorld {
+export function buildProps(
+  canals: Canals,
+  places: Places,
+  land?: Land,
+  buildings?: readonly BuildingData[],
+): PropsWorld {
   const group = new THREE.Group();
   group.name = 'venice-props';
 
@@ -76,17 +82,19 @@ export function buildProps(canals: Canals, places: Places): PropsWorld {
   group.add(treesMesh);
 
   // ---- Floating ACTV Vaporetto Imbarcaderi pontoons (rise & fall with live tide!) ---------
+  // Shared single-source-of-truth poses aligned parallel to each quay and clear of all travel lanes & berths (F0).
   const pontoonBuilder = new MeshBuilder();
   const pierGlowBuilder = new MeshBuilder();
   const hullDark = rgb(0x2d3c44);
   const actvWhite = rgb(0xf0ece3);
   const actvYellow = rgb(0xe9b63a);
-  for (const pier of canals.piers) {
-    // Pontoon deck + iconic white shelter + yellow ACTV header band
-    pontoonBuilder.box(pier.x, pier.y, -0.35, 0.45, 11.5, 4.4, 0, hullDark, rgb(0xb8b2a6));
-    pontoonBuilder.box(pier.x, pier.y, 0.45, 2.95, 9.2, 3.2, 0, actvWhite, actvWhite);
-    pontoonBuilder.box(pier.x, pier.y, 2.7, 3.25, 9.5, 3.4, 0, actvYellow, actvWhite);
-    pierGlowBuilder.box(pier.x, pier.y, 2.2, 2.65, 8.6, 3.3, 0, rgb(0xfff1c4), rgb(0xfff1c4));
+  const pontoonPoses = resolvePontoons(canals, land, buildings);
+  for (const pt of pontoonPoses) {
+    // Pontoon deck + iconic white shelter + yellow ACTV header band strictly inside (pt.lengthM x pt.widthM)
+    pontoonBuilder.box(pt.x, pt.y, -0.35, 0.45, pt.lengthM, pt.widthM, pt.heading, hullDark, rgb(0xb8b2a6));
+    pontoonBuilder.box(pt.x, pt.y, 0.45, 2.95, pt.lengthM * 0.82, pt.widthM * 0.72, pt.heading, actvWhite, actvWhite);
+    pontoonBuilder.box(pt.x, pt.y, 2.7, 3.25, pt.lengthM * 0.85, pt.widthM * 0.78, pt.heading, actvYellow, actvWhite);
+    pierGlowBuilder.box(pt.x, pt.y, 2.2, 2.65, pt.lengthM * 0.76, pt.widthM * 0.75, pt.heading, rgb(0xfff1c4), rgb(0xfff1c4));
   }
   const pontoons = new THREE.Mesh(pontoonBuilder.build(), new THREE.MeshLambertMaterial({ vertexColors: true }));
   pontoons.renderOrder = 6;

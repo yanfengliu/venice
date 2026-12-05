@@ -140,7 +140,9 @@ export class PeopleLayer {
   private readonly islandGrid = new Map<number, PolyBox[]>();
   private readonly cutoutGrid = new Map<number, PolyBox[]>();
   private readonly bridgeGrid = new Map<number, BridgeRect[]>();
-  /** Exact deduplicated local-space XZ coordinates `[lx0, lz0, ...]` of every low shoe & wheel vertex (F32). */
+  /** Passerella street segments so `surfaceZForModel` preserves +1.48 m plank height ONLY on passerelle (F32). */
+  private readonly passerellaSegs: [number, number, number, number][] = [];
+  /** Exact deduplicated local-space XYZ triples `[lx0, minLy0, lz0, ...]` of every low shoe & wheel vertex (F32). */
   private readonly shoeVerts: number[] = [];
   private readonly cartVerts: number[] = [];
   /** Exact pose cache keyed by person id so stationary/same-tick frames skip polygon queries (R22). */
@@ -217,22 +219,28 @@ export class PeopleLayer {
           maxY: Math.max(br.y0, br.y1) + halfW,
         });
       }
+      const sn = layout.streets.nodes;
+      for (const e of layout.streets.edges) {
+        if (!e.passerella) continue;
+        this.passerellaSegs.push([sn[e.a * 3], sn[e.a * 3 + 1], sn[e.b * 3], sn[e.b * 3 + 1]]);
+      }
     }
     const personModel = models.get('venice-person');
     if (personModel) {
       const pPos = personModel.geometry.getAttribute('position');
       if (pPos && pPos.count > 0) {
-        const seen = new Set<string>();
+        const minYByXZ = new Map<string, [number, number, number]>();
         const yCap = personModel.info.box[1] + 0.4;
         for (let i = 0; i < pPos.count; i += 1) {
-          if (pPos.getY(i) > yCap) continue;
+          const vy = pPos.getY(i);
+          if (vy > yCap) continue;
           const vx = pPos.getX(i);
           const vz = pPos.getZ(i);
           const k = `${vx.toFixed(4)},${vz.toFixed(4)}`;
-          if (seen.has(k)) continue;
-          seen.add(k);
-          this.shoeVerts.push(vx, vz);
+          const prev = minYByXZ.get(k);
+          if (!prev || vy < prev[1]) minYByXZ.set(k, [vx, vy, vz]);
         }
+        for (const [vx, vy, vz] of minYByXZ.values()) this.shoeVerts.push(vx, vy, vz);
       }
       const mesh = new THREE.InstancedMesh(personModel.geometry, paintedSlotMaterial(2), this.maxPeople);
       mesh.name = 'venice-crowd';
@@ -242,6 +250,7 @@ export class PeopleLayer {
       mesh.receiveShadow = true;
       mesh.renderOrder = 6;
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.userData.personIds = [] as number[];
       // Initialize instanceColor buffer
       for (let i = 0; i < this.maxPeople; i += 1) mesh.setColorAt(i, col.setHex(OUTFIT_HEX[i % OUTFIT_HEX.length]));
       if (mesh.instanceColor) mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
@@ -253,17 +262,18 @@ export class PeopleLayer {
     if (cartModel) {
       const cPos = cartModel.geometry.getAttribute('position');
       if (cPos && cPos.count > 0) {
-        const seen = new Set<string>();
+        const minYByXZ = new Map<string, [number, number, number]>();
         const yCap = cartModel.info.box[1] + 0.45;
         for (let i = 0; i < cPos.count; i += 1) {
-          if (cPos.getY(i) > yCap) continue;
+          const vy = cPos.getY(i);
+          if (vy > yCap) continue;
           const vx = cPos.getX(i);
           const vz = cPos.getZ(i);
           const k = `${vx.toFixed(4)},${vz.toFixed(4)}`;
-          if (seen.has(k)) continue;
-          seen.add(k);
-          this.cartVerts.push(vx, vz);
+          const prev = minYByXZ.get(k);
+          if (!prev || vy < prev[1]) minYByXZ.set(k, [vx, vy, vz]);
         }
+        for (const [vx, vy, vz] of minYByXZ.values()) this.cartVerts.push(vx, vy, vz);
       }
       const mesh = new THREE.InstancedMesh(cartModel.geometry, flatModelMaterial(), this.maxCarts);
       mesh.name = 'venice-handcarts';
@@ -273,6 +283,7 @@ export class PeopleLayer {
       mesh.receiveShadow = true;
       mesh.renderOrder = 6;
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.userData.personIds = [] as number[];
       this.cartMesh = mesh;
       this.group.add(mesh);
     }
@@ -336,7 +347,8 @@ export class PeopleLayer {
     return true;
   }
 
-  /** Verify center AND every single decoded low shoe/wheel vertex sits strictly on solid stone or a rendered bridge deck (F32). */
+  /** Verify center AND every single decoded low shoe/wheel vertex sits strictly on solid stone or a rendered bridge deck
+   *  with vertically coherent support (never letting a grazing toe lift an off-bridge walker onto a high bridge deck, F32). */
   private isModelSupported(
     rx: number,
     ry: number,
@@ -346,15 +358,24 @@ export class PeopleLayer {
   ): boolean {
     if (!this.hasSupportIndex) return true;
     if (!this.isSupportedPoint(rx, ry)) return false;
+    const centerDeck = this.deckZAt(rx, ry);
+    const groundZ = centerDeck === -Infinity ? elevationAt(rx, ry) : centerDeck;
     const theta = heading + Math.PI / 2;
     const cT = Math.cos(theta);
     const sT = Math.sin(theta);
     // Matches Three.js setFromAxisAngle(Y, theta) mapped from (wx, y, -wy):
     // worldX = rx + (lx*cos(theta) + lz*sin(theta))*s, worldY = ry + (lx*sin(theta) - lz*cos(theta))*s
-    for (let i = 0; i < verts.length; i += 2) {
+    for (let i = 0; i < verts.length; i += 3) {
       const lx = verts[i] * s;
-      const lz = verts[i + 1] * s;
-      if (!this.isSupportedPoint(rx + lx * cT + lz * sT, ry + lx * sT - lz * cT)) return false;
+      const ly = verts[i + 1] * s;
+      const lz = verts[i + 2] * s;
+      const vx = rx + lx * cT + lz * sT;
+      const vy = ry + lx * sT - lz * cT;
+      if (!this.isSupportedPoint(vx, vy)) return false;
+      if (centerDeck === -Infinity) {
+        const vd = this.deckZAt(vx, vy);
+        if (vd > -Infinity && vd - ly > groundZ + 0.15) return false;
+      }
     }
     return true;
   }
@@ -368,11 +389,11 @@ export class PeopleLayer {
     let best = -Infinity;
     for (let i = 0; i < bList.length; i += 1) {
       const br = bList[i];
-      if (x < br.minX - 0.05 || x > br.maxX + 0.05 || y < br.minY - 0.05 || y > br.maxY + 0.05) continue;
+      if (x < br.minX - 0.001 || x > br.maxX + 0.001 || y < br.minY - 0.001 || y > br.maxY + 0.001) continue;
       const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
-      if (proj < -0.02 || proj > br.len + 0.02) continue;
+      if (proj < -0.001 || proj > br.len + 0.001) continue;
       const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
-      if (perp <= br.halfW + 0.05) {
+      if (perp <= br.halfW + 0.001) {
         const u = Math.max(0, Math.min(1, proj / br.len));
         const z = br.baseZ + 0.25 + bridgeArchOffset(u, br.arch);
         if (z > best) best = z;
@@ -381,8 +402,22 @@ export class PeopleLayer {
     return best;
   }
 
+  private isOnPasserella(x: number, y: number): boolean {
+    for (let i = 0; i < this.passerellaSegs.length; i += 1) {
+      const [ax, ay, bx, by] = this.passerellaSegs[i];
+      const dx = bx - ax;
+      const dy = by - ay;
+      const l2 = dx * dx + dy * dy;
+      const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+      const px = ax + dx * t - x;
+      const py = ay + dy * t - y;
+      if (px * px + py * py <= 2.4 * 2.4) return true;
+    }
+    return false;
+  }
+
   /** Compute vertical support height across center and ALL low shoe/wheel vertices so laterally shifted people
-   *  and pushed handcarts ALWAYS rest strictly on top of any rendered bridge deck (never below deck, F32). */
+   *  and pushed handcarts ALWAYS rest strictly on top of rendered bridge decks or bare stone without floating (F32). */
   private surfaceZForModel(
     wx: number,
     wy: number,
@@ -392,20 +427,31 @@ export class PeopleLayer {
     fallbackZ: number,
   ): number {
     if (!this.hasSupportIndex) return fallbackZ;
-    let bestDeck = this.deckZAt(wx, wy);
+    const centerDeck = this.deckZAt(wx, wy);
+    let bestDeck = -Infinity;
     const theta = heading + Math.PI / 2;
     const cT = Math.cos(theta);
     const sT = Math.sin(theta);
-    for (let i = 0; i < verts.length; i += 2) {
+    for (let i = 0; i < verts.length; i += 3) {
       const lx = verts[i] * s;
-      const lz = verts[i + 1] * s;
+      const ly = verts[i + 1] * s;
+      const lz = verts[i + 2] * s;
       const d = this.deckZAt(wx + lx * cT + lz * sT, wy + lx * sT - lz * cT);
-      if (d > bestDeck) bestDeck = d;
+      if (d > -Infinity) {
+        const reqBase = d - ly;
+        if (reqBase > bestDeck) bestDeck = reqBase;
+      }
     }
-    if (bestDeck > -Infinity) return bestDeck;
-    // If unshifted pose was high on a bridge (> passerelle 1.48 m) and model shifted onto stone pavement, seat on pavement
-    if (fallbackZ > 1.5) return elevationAt(wx, wy);
-    return fallbackZ;
+    if (bestDeck > -Infinity) {
+      // Exact minimum non-penetrating elevation: lowest touching wheel/sole rests flush on the deck while
+      // never sinking below bare pavement beneath the model origin when straddling a bridge approach (F32).
+      return Math.max(bestDeck, elevationAt(wx, wy));
+    }
+    if (centerDeck > -Infinity) return centerDeck;
+    // Preserve Acqua Alta timber passerella height (+1.48 m) ONLY when actually over a passerella plank
+    if (Math.abs(fallbackZ - 1.48) < 0.05 && this.isOnPasserella(wx, wy)) return fallbackZ;
+    // Otherwise seat directly on bare stone pavement so carts/walkers never inherit a bridge ramp elevation and float!
+    return elevationAt(wx, wy);
   }
 
   update(people: readonly Person[], animSeconds: number): void {
@@ -574,6 +620,7 @@ export class PeopleLayer {
       mat4.compose(pos, quat, scale);
       this.peopleMesh.setMatrixAt(pCount, mat4);
       this.peopleMesh.setColorAt(pCount, col.setHex(OUTFIT_HEX[p.outfit % OUTFIT_HEX.length]));
+      (this.peopleMesh.userData.personIds as number[])[pCount] = p.id;
       pCount += 1;
 
       // Draw a loaded Venetian handcart (carrello) rolled ahead of active porters with EVERY decoded wheel/chassis
@@ -585,6 +632,7 @@ export class PeopleLayer {
         pos.set(cx, cz, -cy);
         mat4.compose(pos, quat, scale);
         this.cartMesh.setMatrixAt(cCount, mat4);
+        (this.cartMesh.userData.personIds as number[])[cCount] = p.id;
         cCount += 1;
       }
     }
@@ -597,11 +645,13 @@ export class PeopleLayer {
     }
 
     this.peopleMesh.count = pCount;
+    (this.peopleMesh.userData.personIds as number[]).length = pCount;
     this.peopleMesh.instanceMatrix.needsUpdate = true;
     if (this.peopleMesh.instanceColor) this.peopleMesh.instanceColor.needsUpdate = true;
 
     if (this.cartMesh) {
       this.cartMesh.count = cCount;
+      (this.cartMesh.userData.personIds as number[]).length = cCount;
       this.cartMesh.instanceMatrix.needsUpdate = true;
     }
   }

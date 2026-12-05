@@ -436,8 +436,9 @@ export function buildPlaces(
   };
 
   const iconic: { id: string; name: string; kind: BusinessKind; pt: Vec2; capacity: number; tier: 1 | 2 | 3 }[] = [
-    { id: 'rialto-pescheria', name: 'Mercato di Rialto — Pescheria', kind: 'market', pt: p(45.4392, 12.3347), capacity: 80, tier: 1 },
-    { id: 'rialto-erberia', name: 'Mercato di Rialto — Erberia', kind: 'market', pt: p(45.4386, 12.3351), capacity: 70, tier: 1 },
+    // Exact OSM anchors for Loggia della Pescaria (way 489951057) and Erbaria square (way 180119116), F7
+    { id: 'rialto-pescheria', name: 'Mercato di Rialto — Pescheria', kind: 'market', pt: p(45.4398815, 12.3339593), capacity: 80, tier: 1 },
+    { id: 'rialto-erberia', name: 'Mercato di Rialto — Erberia', kind: 'market', pt: p(45.4388734, 12.3356084), capacity: 70, tier: 1 },
     { id: 'caffe-florian', name: 'Caffè Florian', kind: 'cafe', pt: p(45.4339, 12.3381), capacity: 75, tier: 3 },
     { id: 'palazzo-ducale-museum', name: 'Museo di Palazzo Ducale', kind: 'museum', pt: p(45.4337, 12.3404), capacity: 160, tier: 3 },
     { id: 'gallerie-accademia', name: "Gallerie dell'Accademia", kind: 'museum', pt: p(45.4313, 12.3282), capacity: 120, tier: 2 },

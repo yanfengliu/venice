@@ -15,12 +15,12 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const prevX = sim.marine.vessels.map((v) => v.x);
     const prevY = sim.marine.vessels.map((v) => v.y);
     const prevState = sim.marine.vessels.map((v) => v.state);
-    let maxWaitJumpExcess = 0;
-    let maxDockArrJumpExcess = 0;
+    let maxAnyStepExcess = 0;
     let zeroSpdMoves = 0;
     let dryDocked = 0;
     let maxPierDist = 0;
-    // All 82 spawned vessels must start in verified open-water, bridge-clear single-row berth slots (F0)
+    // All 81 spawned vessels must start in verified open-water, bridge-clear, pontoon-clear single-row berth slots (F0)
+    expect(sim.marine.vessels.length).toBe(81);
     expect(sim.marine.vessels.filter((v) => v.berthSlotId === -1).length).toBe(0);
     for (let s = 0; s < 24 * 3600; s += 1) {
       sim.step();
@@ -29,19 +29,8 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         const spec = specFor(v.kind);
         const d = Math.hypot(v.x - prevX[i], v.y - prevY[i]);
         const cap = spec.maxSpeedMs + 0.05;
-        const isWaitOrLaunch =
-          prevState[i] === 'waiting-berth' ||
-          prevState[i] === 'waiting-rio' ||
-          v.state === 'waiting-berth' ||
-          v.state === 'waiting-rio' ||
-          (prevState[i] === 'idle' && v.state === 'underway') ||
-          (prevState[i] === 'docked' && v.state === 'underway');
-        if (isWaitOrLaunch) {
-          if (d > cap && d - cap > maxWaitJumpExcess) maxWaitJumpExcess = d - cap;
-        } else if (prevState[i] === 'underway' && (v.state === 'docked' || v.state === 'idle')) {
-          // F37 arrival symmetry: final mooring pull-in must also obey <= maxSpeedMs per tick
-          if (d > cap && d - cap > maxDockArrJumpExcess) maxDockArrJumpExcess = d - cap;
-        }
+        // F37: EVERY tick of EVERY vessel in EVERY state (launch, arrival, underway edge transitions, astern chains) obeys <= maxSpeedMs!
+        if (d > cap && d - cap > maxAnyStepExcess) maxAnyStepExcess = d - cap;
         // Truthful groundSpeedMs: any moving vessel (> 0.1 m/tick) must report strictly positive speed
         if (d > 0.1 && v.groundSpeedMs <= 0) zeroSpdMoves += 1;
         if (s % 240 === 0 && (v.state === 'docked' || v.state === 'idle')) {
@@ -60,8 +49,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       }
     }
 
-    expect(maxWaitJumpExcess).toBe(0);
-    expect(maxDockArrJumpExcess).toBe(0);
+    expect(maxAnyStepExcess).toBe(0);
     expect(zeroSpdMoves).toBe(0);
     expect(dryDocked).toBe(0);
     expect(maxPierDist).toBeLessThan(40);
@@ -416,10 +404,11 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const hG2 = gSim.checksum();
     expect(hG1).not.toBe(hG2);
     tVessel.idleGlideTarget = null;
-    const hSlot0 = gSim.checksum();
     const origSlot = tVessel.berthSlotId;
-    tVessel.berthSlotId = origSlot + 1;
-    expect(gSim.checksum()).not.toBe(hSlot0);
+    tVessel.berthSlotId = 63;
+    const hSlot63 = gSim.checksum();
+    tVessel.berthSlotId = 63.00000000000001;
+    expect(gSim.checksum()).not.toBe(hSlot63);
     tVessel.berthSlotId = origSlot;
     tVessel.dockingTarget = { x: 12.34, y: -56.78, heading: 0.5 };
     const hDock1 = gSim.checksum();

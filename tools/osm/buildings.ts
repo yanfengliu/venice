@@ -222,16 +222,16 @@ export function buildBuildings(
     if (trimmed.length < 3 || Math.abs(ringArea(trimmed)) < 18) return;
     const flatOuter = flatExact(trimmed);
 
-    // Preserve real Venetian inner courtyard holes (clockwise winding, exact 0.125 m grid, strictly inside outer ring, F21)
+    // Preserve ALL real Venetian inner courtyard holes >= 0.5 m² (clockwise winding, exact 0.125 m grid, F21)
     const cleanHoleRings: Vec2[][] = [];
     const cleanHoles: number[][] = [];
     for (const rawH of rawHoles) {
       const hArea = Math.abs(ringArea(rawH));
-      if (hArea < 6) continue;
-      const hSimple = simplifyRing(rawH, 0.45);
+      if (hArea < 0.5) continue;
+      const hSimple = simplifyRing(rawH, hArea < 12 ? 0.15 : 0.45);
       if (hSimple.length < 3) continue;
-      const hClean = cleanBuildingRing(hSimple.length > 18 ? simplifyRing(hSimple, 1.0) : hSimple);
-      if (hClean.length < 3 || Math.abs(ringArea(hClean)) < 6) continue;
+      const hClean = cleanBuildingRing(hSimple.length > 18 ? simplifyRing(hSimple, hArea < 12 ? 0.4 : 1.0) : hSimple);
+      if (hClean.length < 3 || Math.abs(ringArea(hClean)) < 0.5) continue;
       // Every vertex and edge midpoint of the hole must lie strictly inside the outer ring without crossing outer or other holes
       let insideOuter = true;
       for (let i = 0; i < hClean.length; i += 1) {
@@ -313,6 +313,107 @@ export function buildBuildings(
       landmark: 'campanile-san-marco',
     });
     seenLandmarks.add('campanile-san-marco');
+  }
+
+  // Prevent any neighboring building's simplified/grid-snapped corner from protruding into another building's
+  // preserved empty courtyard hole (e.g. building 2920 encroaching into house 3120's courtyard, F21).
+  const allB = [...west, ...east];
+  const bboxOf = (flat: readonly number[]) => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < flat.length; i += 2) {
+      const x = flat[i], y = flat[i + 1];
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+    return { x0, y0, x1, y1 };
+  };
+  const bBoxes = allB.map((b) => bboxOf(b.poly));
+  let nudgedCourtyardVerts = 0;
+  for (let bi = 0; bi < allB.length; bi += 1) {
+    const owner = allB[bi];
+    if (!owner.holes || owner.holes.length === 0) continue;
+    for (const hFlat of owner.holes) {
+      const hb = bboxOf(hFlat);
+      const hPts: Vec2[] = [];
+      for (let k = 0; k < hFlat.length; k += 2) hPts.push([hFlat[k], hFlat[k + 1]]);
+      for (let ai = 0; ai < allB.length; ai += 1) {
+        if (ai === bi) continue;
+        const ab = bBoxes[ai];
+        if (ab.x1 < hb.x0 - 0.1 || ab.x0 > hb.x1 + 0.1 || ab.y1 < hb.y0 - 0.1 || ab.y0 > hb.y1 + 0.1) continue;
+        const other = allB[ai];
+        const aPts: Vec2[] = [];
+        let insideCnt = 0;
+        let acx = 0;
+        let acy = 0;
+        for (let k = 0; k < other.poly.length; k += 2) {
+          const px = other.poly[k], py = other.poly[k + 1];
+          aPts.push([px, py]);
+          acx += px;
+          acy += py;
+          if (pointInFlatRing(px, py, hFlat)) insideCnt += 1;
+        }
+        acx /= aPts.length;
+        acy /= aPts.length;
+        // Distinct inner courtyard pavilions/annexes whose body sits inside the courtyard stay untouched
+        if (insideCnt === aPts.length || pointInFlatRing(acx, acy, hFlat)) continue;
+        // Nudge any exterior neighbor vertex sitting inside an empty courtyard hole outside the nearest hole boundary edge!
+        if (insideCnt === 0) continue;
+        let changed = false;
+        for (let k = 0; k < aPts.length; k += 1) {
+          const [px, py] = aPts[k];
+          if (!pointInFlatRing(px, py, hFlat)) continue;
+          let bestD2 = Infinity;
+          let projX = px;
+          let projY = py;
+          let outNx = 0;
+          let outNy = 0;
+          for (let e = 0; e < hPts.length; e += 1) {
+            const e0 = hPts[e];
+            const e1 = hPts[(e + 1) % hPts.length];
+            const dx = e1[0] - e0[0];
+            const dy = e1[1] - e0[1];
+            const l2 = dx * dx + dy * dy;
+            if (l2 < 1e-9) continue;
+            const t = Math.max(0, Math.min(1, ((px - e0[0]) * dx + (py - e0[1]) * dy) / l2));
+            const qx = e0[0] + dx * t;
+            const qy = e0[1] + dy * t;
+            const d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              projX = qx;
+              projY = qy;
+              const inv = 1 / Math.sqrt(l2);
+              // Hole ring is clockwise, so left-hand normal (-dy, dx) points OUTWARD from the hole
+              outNx = -dy * inv;
+              outNy = dx * inv;
+            }
+          }
+          // Try outward step distances until snapped 0.125 m vertex lies strictly outside `hFlat`
+          for (const push of [0.15, 0.25, 0.4, 0.65]) {
+            const nx = Math.round((projX + outNx * push) * 8) / 8;
+            const ny = Math.round((projY + outNy * push) * 8) / 8;
+            if (!pointInFlatRing(nx, ny, hFlat)) {
+              aPts[k] = [nx, ny];
+              changed = true;
+              nudgedCourtyardVerts += 1;
+              break;
+            }
+          }
+        }
+        if (changed) {
+          const cleaned = cleanBuildingRing(aPts);
+          if (cleaned.length >= 3 && Math.abs(ringArea(cleaned)) >= 12) {
+            other.poly = flatExact(cleaned);
+            bBoxes[ai] = bboxOf(other.poly);
+          }
+        }
+      }
+    }
+  }
+  if (nudgedCourtyardVerts > 0) {
+    log(`buildings courtyard clearance: nudged ${nudgedCourtyardVerts} encroaching neighbor vertices outside empty courtyards`);
   }
 
   log(`buildings: ${west.length} west + ${east.length} east = ${west.length + east.length} total, ${seenLandmarks.size} landmarks (${[...seenLandmarks].join(', ')})`);

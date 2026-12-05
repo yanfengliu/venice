@@ -33,7 +33,7 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
   const ground = buildGround(layout.land, layout.canals);
   const buildings = buildBuildings(layout.buildings);
   const bridges = buildBridgesAndRails(layout.streets);
-  const props = buildProps(layout.canals, layout.places);
+  const props = buildProps(layout.canals, layout.places, layout.land, layout.buildings);
   const water = createWaterLayer();
 
   group.add(ground.group, buildings.group, bridges, props.group, water.mesh);

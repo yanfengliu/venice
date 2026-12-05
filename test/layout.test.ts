@@ -577,6 +577,13 @@ describe('Venice OSM layout', async () => {
     expect(doorsInsideBldg).toBe(0);
     expect(doorsPiercingOtherBldg).toBe(0);
     expect(unreachable).toBe(0);
+    // F7: Rialto Pescheria & Erberia stay anchored to real OSM Loggia della Pescaria & Erbaria square with close dry doors
+    const pesch = layout.places.businesses.find((b) => b.id === 'rialto-pescheria')!;
+    const erb = layout.places.businesses.find((b) => b.id === 'rialto-erberia')!;
+    expect(dist([pesch.x, pesch.y], [113.3, 264.1])).toBeLessThan(12);
+    expect(dist([pesch.x, pesch.y], [layout.streets.nodes[pesch.streetNode * 3], layout.streets.nodes[pesch.streetNode * 3 + 1]])).toBeLessThan(12);
+    expect(dist([erb.x, erb.y], [242.2, 154.1])).toBeLessThan(12);
+    expect(dist([erb.x, erb.y], [layout.streets.nodes[erb.streetNode * 3], layout.streets.nodes[erb.streetNode * 3 + 1]])).toBeLessThan(12);
   });
 
   it('aligns every passerella-tagged street edge with a rendered land.passerelle corridor (F20)', () => {

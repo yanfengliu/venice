@@ -13,6 +13,7 @@
 import { angleDiff, clamp } from '../behaviour/geometry.ts';
 import { bridgeArchOffset, pointInFlatRing } from '../../shared/geo.ts';
 import type { BuildingData, CanalEdge, Canals, Land, Streets } from '../../shared/layout.ts';
+import { resolvePontoons, type PontoonPose } from '../../shared/pontoons.ts';
 import { elevationAt, railElevationAt, subdividePolyline } from '../../shared/sestieri.ts';
 import { CONFIG } from '../config.ts';
 import type { Rng } from '../rng.ts';
@@ -361,6 +362,8 @@ export class MarineSim {
     holes: { ring: readonly number[]; minX: number; maxX: number; minY: number; maxY: number; slabs: Float64Array[] }[];
   }[] = [];
   private readonly buildingGrid = new Map<string, { ring: readonly number[]; minX: number; maxX: number; minY: number; maxY: number }[]>();
+  /** Shared resolved floating ACTV imbarcaderi pontoon boxes so zero hulls ever clip pontoons (F0). */
+  private readonly pontoons: readonly PontoonPose[];
   private readonly hasTerrainIndex: boolean;
   /** Precomputed rendered bridge deck geometry matching src/render/static/bridges.ts so moored/waiting hulls never clip decks (F2). */
   private readonly bridgeDecks: {
@@ -600,6 +603,7 @@ export class MarineSim {
       }
     }
 
+    this.pontoons = resolvePontoons(canals, land, buildings);
     this.buildJunctionZones();
     this.buildLaneSampleIndex();
     this.buildBerthSlots();
@@ -1739,9 +1743,17 @@ export class MarineSim {
   }
 
   /** Return true iff a dense oriented vessel hull grid sits strictly in open water
-   *  and clear of every bank and building footprint (<= 1.6 m spacing + 0.45 m pad so corners cannot poke in, F0). */
+   *  and clear of every bank, floating ACTV pontoon and building footprint (<= 1.6 m spacing + 0.45 m pad, F0). */
   isHullInOpenWater(x: number, y: number, heading: number, lengthM: number, beamM: number, bldgPad = 0.45): boolean {
     if (!this.hasTerrainIndex) return true;
+    const pontoonPad = Math.max(0.25, bldgPad);
+    for (let i = 0; i < this.pontoons.length; i += 1) {
+      const p = this.pontoons[i];
+      if (Math.abs(x - p.x) > 22 || Math.abs(y - p.y) > 22) continue;
+      if (hullsOverlap(x, y, heading, lengthM, beamM, p.x, p.y, p.heading, p.lengthM, p.widthM, pontoonPad)) {
+        return false;
+      }
+    }
     const hl = lengthM * 0.5 + 0.15;
     const hb = beamM * 0.5 + 0.15;
     const c = Math.cos(heading);
@@ -2307,7 +2319,9 @@ export class MarineSim {
             if (!this.isPointInOpenWater(px, py, 0.45)) continue;
             for (const h of headings) {
               if (!isPoseValid(px, py, h)) continue;
-              let bestPeel = { x: base.x, y: base.y, heading: base.heading, dist: Math.hypot(base.x - px, base.y - py) };
+              let bestPeel = peelEdge
+                ? { x: base.x, y: base.y, heading: base.heading, dist: Math.hypot(base.x - px, base.y - py) }
+                : { x: px, y: py, heading: h, dist: 0 };
               if (peelEdge) {
                 const sProj = clamp(along, 0, peelEdge.edge.length);
                 const sTries = [sProj, Math.min(peelEdge.edge.length, sProj + 8), Math.max(0, sProj - 6), 0, Math.min(peelEdge.edge.length, 16)];
@@ -3833,14 +3847,30 @@ export class MarineSim {
     const chainIds = new Set<number>();
     let cur: Vessel | null = v;
     for (let depth = 0; depth < maxDepth && cur; depth += 1) {
-      if (cur.mergingOntoLane || cur.edgeProgressM <= 0.15) return false;
+      if (cur.mergingOntoLane || cur.edgeProgressM <= 0.15 || backedIds?.has(cur.id)) return false;
+      const specC = specFor(cur.kind);
       const curDe = cur.route[cur.routeIndex];
-      const nextProg = Math.max(0, cur.edgeProgressM - backStep);
-      const backPose = this.net.sampleDirected(curDe, nextProg, this.starboardOf(curDe));
+      const maxBack = Math.min(backStep, specC.maxSpeedMs * 0.92);
+      let nextProg = Math.max(0, cur.edgeProgressM - maxBack);
+      let backPose = this.net.sampleDirected(curDe, nextProg, this.starboardOf(curDe));
+      // Guarantee even a follower on a tight curved bend NEVER exceeds its own class speed cap (F37)!
+      if (Math.hypot(backPose.x - cur.x, backPose.y - cur.y) > specC.maxSpeedMs) {
+        let lo = nextProg;
+        let hi = cur.edgeProgressM;
+        for (let it = 0; it < 8; it += 1) {
+          const mid = (lo + hi) * 0.5;
+          const pm = this.net.sampleDirected(curDe, mid, this.starboardOf(curDe));
+          if (Math.hypot(pm.x - cur.x, pm.y - cur.y) <= specC.maxSpeedMs * 0.95) hi = mid;
+          else lo = mid;
+        }
+        nextProg = hi;
+        backPose = this.net.sampleDirected(curDe, nextProg, this.starboardOf(curDe));
+        if (cur.edgeProgressM - nextProg < 0.1 || Math.hypot(backPose.x - cur.x, backPose.y - cur.y) > specC.maxSpeedMs) {
+          return false;
+        }
+      }
       chain.push({ vessel: cur, nextProg, x: backPose.x, y: backPose.y, heading: backPose.heading });
       chainIds.add(cur.id);
-
-      const specC = specFor(cur.kind);
       let nextBlocker: Vessel | null = null;
       for (const other of this.vessels) {
         if (chainIds.has(other.id)) continue;
@@ -4002,6 +4032,29 @@ export class MarineSim {
           return { targetRouteIndex: 1, mergeS: s1, waypoints: [mp], bypassZone: false };
         }
       }
+      // Tier-2 peel-out for open-quay spurs (e.g. Vallaresso n584 slot 31 beside pontoon & aux taxi):
+      // pull straight forward/sideways keeping berth heading until clear of quay furniture, then turn onto `de1`!
+      const fx = Math.cos(v.heading);
+      const fy = Math.sin(v.heading);
+      const nx = -fy;
+      const ny = fx;
+      const outPivots = [
+        { x: v.x + fx * 12, y: v.y + fy * 12, heading: v.heading },
+        { x: v.x - fx * 12, y: v.y - fy * 12, heading: v.heading },
+        { x: v.x + nx * 12, y: v.y + ny * 12, heading: v.heading },
+        { x: v.x - nx * 12, y: v.y - ny * 12, heading: v.heading },
+        { x: v.x + fx * 18, y: v.y + fy * 18, heading: v.heading },
+        { x: v.x - fx * 18, y: v.y - fy * 18, heading: v.heading },
+      ];
+      for (const wpOut of outPivots) {
+        for (const s1 of s1Cands) {
+          const mp = this.net.sampleDirected(de1, s1, this.starboardOf(de1));
+          if (Math.hypot(mp.x - wpOut.x, mp.y - wpOut.y) > 52) continue;
+          if (pathClearStatic([wpOut, mp])) {
+            return { targetRouteIndex: 1, mergeS: s1, waypoints: [wpOut, mp], bypassZone: false };
+          }
+        }
+      }
     }
 
     // 2. Normal forward merge on `route[0]` (eliminates backward backtracking to s=0!)
@@ -4061,6 +4114,14 @@ export class MarineSim {
     if (Math.hypot(center0.x - mp0.x, center0.y - mp0.y) > 2) {
       peelChains.push([center0]);
       if (slotPeel) peelChains.push([slotPeel, center0]);
+    }
+    // Also allow peeling straight waterward perpendicular to the berth (clears adjacent quay pontoons cleanly!)
+    const pxN = -Math.sin(v.heading);
+    const pyN = Math.cos(v.heading);
+    for (const off of [10, -10, 16, -16]) {
+      const wpOut = { x: v.x + pxN * off, y: v.y + pyN * off, heading: v.heading };
+      peelChains.push([wpOut]);
+      if (cnPivot) peelChains.push([wpOut, cnPivot]);
     }
     for (const chain of peelChains) {
       for (const s0 of sCands) {
@@ -4902,24 +4963,29 @@ export class MarineSim {
             this.releaseJunction(v);
             if (v.route.length > 0 && v.waitSeconds >= 4) {
               let blockerId = this.findLaneEntryBlocker(v, v.route[0]);
-              // If `depPlan === null`, find any stationary/idle non-vaporetto craft blocking the departure chord!
+              // If `depPlan === null`, find any stationary/idle non-vaporetto craft blocking the departure chord (route[0] OR direct spur route[1])!
               if (blockerId === -1 && depPlan === null) {
-                const mp0 = this.net.sampleDirected(v.route[0], 0, this.starboardOf(v.route[0]));
-                const cdx = mp0.x - v.x;
-                const cdy = mp0.y - v.y;
-                const cSteps = Math.max(2, Math.ceil(Math.hypot(cdx, cdy) / 3.0));
-                chordBlockerSearch: for (let k = 1; k <= cSteps; k += 1) {
-                  const t = k / cSteps;
-                  const px = v.x + cdx * t;
-                  const py = v.y + cdy * t;
-                  const ph = this.interpObbHeading(v.heading, mp0.heading, t);
-                  for (const u of this.vessels) {
-                    if (u.id === v.id || u.state === 'underway' || u.kind === 'vaporetto') continue;
-                    const su = specFor(u.kind);
-                    if (Math.abs(px - u.x) > 36 || Math.abs(py - u.y) > 36) continue;
-                    if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.35)) {
-                      blockerId = u.id;
-                      break chordBlockerSearch;
+                const targets = [this.net.sampleDirected(v.route[0], 0, this.starboardOf(v.route[0]))];
+                if (v.route.length >= 2) {
+                  targets.push(this.net.sampleDirected(v.route[1], 0, this.starboardOf(v.route[1])));
+                }
+                chordBlockerSearch: for (const mp0 of targets) {
+                  const cdx = mp0.x - v.x;
+                  const cdy = mp0.y - v.y;
+                  const cSteps = Math.max(2, Math.ceil(Math.hypot(cdx, cdy) / 3.0));
+                  for (let k = 1; k <= cSteps; k += 1) {
+                    const t = k / cSteps;
+                    const px = v.x + cdx * t;
+                    const py = v.y + cdy * t;
+                    const ph = this.interpObbHeading(v.heading, mp0.heading, t);
+                    for (const u of this.vessels) {
+                      if (u.id === v.id || u.state === 'underway' || u.kind === 'vaporetto') continue;
+                      const su = specFor(u.kind);
+                      if (Math.abs(px - u.x) > 36 || Math.abs(py - u.y) > 36) continue;
+                      if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.35)) {
+                        blockerId = u.id;
+                        break chordBlockerSearch;
+                      }
                     }
                   }
                 }
@@ -5849,7 +5915,94 @@ export class MarineSim {
       // Compute candidate world pose and yield cleanly to stand-on vessels at crossings
       if (v.routeIndex < v.route.length) {
         const curDe = v.route[v.routeIndex];
-        const pose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
+        let pose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
+        const maxStep = spec.maxSpeedMs * dt;
+        let stepDist = Math.hypot(pose.x - prevX, pose.y - prevY);
+        // F37: Keep EVERY underway step strictly <= spec.maxSpeedMs * dt!
+        // 1. On a sharp curved bend within the same edge, clamp `nextProgress` via binary search.
+        if (v.routeIndex === prevRouteIdx && stepDist > maxStep + 0.005) {
+          const p0 = this.net.sampleDirected(curDe, prevProgress, this.starboardOf(curDe));
+          if (Math.hypot(p0.x - prevX, p0.y - prevY) <= maxStep - 0.005) {
+            let lo = prevProgress;
+            let hi = nextProgress;
+            for (let it = 0; it < 10; it += 1) {
+              const mid = (lo + hi) * 0.5;
+              const pm = this.net.sampleDirected(curDe, mid, this.starboardOf(curDe));
+              if (Math.hypot(pm.x - prevX, pm.y - prevY) <= maxStep - 0.005) lo = mid;
+              else hi = mid;
+            }
+            nextProgress = lo;
+            pose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
+            stepDist = Math.hypot(pose.x - prevX, pose.y - prevY);
+          }
+        }
+        // 2. Across an edge-to-edge junction lane offset (e.g. wide-canal T-junction e65 -> e37, 15.4 m apart),
+        //    glide smoothly across the junction using `stepMergeOntoLane` instead of jumping in 1 tick (F37)!
+        if (stepDist > maxStep + 0.005) {
+          const wps: { x: number; y: number; heading: number }[] = [];
+          const chordClear = (() => {
+            const steps = Math.max(2, Math.ceil(stepDist / 3.0));
+            for (let k = 1; k <= steps; k += 1) {
+              const t = k / steps;
+              const cx = prevX + (pose.x - prevX) * t;
+              const cy = prevY + (pose.y - prevY) * t;
+              const ch = this.interpObbHeading(v.heading, pose.heading, t);
+              if (
+                !this.isHullInOpenWater(cx, cy, ch, spec.lengthM, spec.beamM, 0.2) ||
+                !this.isHullClearOfBridges(cx, cy, ch, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
+              ) {
+                return false;
+              }
+            }
+            return true;
+          })();
+          if (!chordClear) {
+            const cn = this.net.nodes[curDe.from];
+            if (cn && Math.hypot(cn.x - prevX, cn.y - prevY) > 2 && Math.hypot(cn.x - pose.x, cn.y - pose.y) > 2) {
+              wps.push({ x: cn.x, y: cn.y, heading: pose.heading });
+            }
+          }
+          wps.push(pose);
+          if (this.canStartMerge(v, wps[0], dt, tide.lagoonLevelM)) {
+            if (v.routeIndex > prevRouteIdx) {
+              for (let ri = prevRouteIdx + 1; ri <= v.routeIndex; ri += 1) {
+                this.auditEdgeEntry(v, v.route[ri], tide);
+              }
+            }
+            v.yieldingTo = -1;
+            v.yieldSeconds = 0;
+            v.edgeProgressM = nextProgress;
+            this.launchOntoLane(v, pose, dt, wps, nextProgress);
+            this.stepMergeOntoLane(v, dt, tide);
+            if (Math.hypot(v.x - prevX, v.y - prevY) < 0.05 * dt) {
+              v.stallSeconds += dt;
+              if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
+              if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
+            } else {
+              v.stallSeconds = 0;
+            }
+            continue;
+          }
+          // Blocked on first junction-crossing glide step: roll back cleanly just like a normal yield
+          if (v.heldRioEdge !== prevHeldRio) {
+            this.releaseRioLock(v);
+            if (prevHeldRio !== -1 && prevRouteIdx < v.route.length) {
+              this.acquireRioLock(v, v.route[prevRouteIdx]);
+            }
+          }
+          v.routeIndex = prevRouteIdx;
+          v.edgeProgressM = prevProgress;
+          v.nodeId = prevNode;
+          v.waterSpeedMs = 0;
+          v.groundSpeedMs = 0;
+          v.yieldSeconds += dt;
+          v.stallSeconds += dt;
+          if (v.yieldSeconds > this.maxYieldSeconds) this.maxYieldSeconds = v.yieldSeconds;
+          if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
+          if (v.yieldSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.yieldSeconds;
+          if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
+          continue;
+        }
         const dh = angleDiff(pose.heading, v.heading);
         const candHeading = v.heading + dh * Math.min(1, dt * 8.0);
         const blockerId = this.findYieldBlocker(v, pose.x, pose.y, candHeading);
@@ -6383,17 +6536,19 @@ export class MarineSim {
         const re = v.route[ri];
         h = Math.imul(h ^ ((re.edgeId << 1) | (re.reversed ? 1 : 0)), 2654435761) >>> 0;
       }
-      // F39: Hash full future ACTV stop itinerary, direction, berth slot, merge trajectory & service-clock state
+      // F39: Hash full future ACTV stop itinerary, direction, berth slot (exact float64), merge trajectory & service-clock state
       h = Math.imul(
         h ^
           (v.direction + 2) ^
           (v.scheduledLegPending ? 0x9e3779b1 : 0) ^
           (v.mergingOntoLane ? 0x85ebca6b : 0) ^
           (v.mergeCommitted ? 0xc2b2ae35 : 0) ^
-          Math.imul(v.berthSlotId + 7, 668265263) ^
           Math.imul(v.mergeBlockedTicks + 3, 2246822519),
         1597334677,
       ) >>> 0;
+      HASH_F64[0] = v.berthSlotId;
+      h = Math.imul(h ^ HASH_U32[0], 668265263) >>> 0;
+      h = Math.imul(h ^ HASH_U32[1], 2246822519) >>> 0;
       HASH_F64[0] = v.mergeTargetS;
       h = Math.imul(h ^ HASH_U32[0], 2654435761) >>> 0;
       h = Math.imul(h ^ HASH_U32[1], 1597334677) >>> 0;

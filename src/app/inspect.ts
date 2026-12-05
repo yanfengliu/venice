@@ -12,9 +12,12 @@ export type Selection =
 
 const proj = new THREE.Vector3();
 const raycaster = new THREE.Raycaster();
+const losRaycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 const worldPt = new THREE.Vector3();
 const losDir = new THREE.Vector3();
+const clickOrigin = new THREE.Vector3();
+const clickDir = new THREE.Vector3();
 
 export function screenOf(
   camera: THREE.PerspectiveCamera,
@@ -47,10 +50,10 @@ function isOccluded(
   const dist = losDir.length();
   if (dist <= marginM) return false;
   losDir.multiplyScalar(1 / dist);
-  raycaster.set(camera.position, losDir);
-  raycaster.near = 0.5;
-  raycaster.far = dist - marginM;
-  const hits = raycaster.intersectObjects(occluders, true);
+  losRaycaster.set(camera.position, losDir);
+  losRaycaster.near = 0.5;
+  losRaycaster.far = dist - marginM;
+  const hits = losRaycaster.intersectObjects(occluders, true);
   return hits.length > 0;
 }
 
@@ -63,13 +66,16 @@ export function pickEntity(
   vh: number,
   occluders: THREE.Object3D[] = [],
   vesselGroup?: THREE.Object3D,
+  peopleGroup?: THREE.Object3D,
 ): Selection | null {
   camera.updateMatrixWorld();
-  // Always construct the exact click ray first so occlusion, vessels, pedestrians and businesses share one ray (F22)
+  // Always construct the exact click ray first so occlusion, vessels, pedestrians and businesses share one unmutated ray (F22)
   ndc.set((clientX / Math.max(1, w)) * 2 - 1, -(clientY / Math.max(1, vh)) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   raycaster.near = 0.5;
   raycaster.far = 20_000;
+  clickOrigin.copy(raycaster.ray.origin);
+  clickDir.copy(raycaster.ray.direction);
   // Measure scene occlusion along the actual click ray so roofs/walls block hidden boats/people behind them
   let rayOccluderDist = Infinity;
   if (occluders.length > 0) {
@@ -101,8 +107,8 @@ export function pickEntity(
   if (directMeshPick) {
     return { kind: 'vessel', id: directMeshPick.id };
   }
-  const rayOrigin = raycaster.ray.origin;
-  const rayDir = raycaster.ray.direction;
+  const rayOrigin = clickOrigin;
+  const rayDir = clickDir;
   for (const v of sim.marine.vessels) {
     const h = sim.tide.lagoonLevelM + 1.0;
     const p = screenOf(camera, v.x, v.y, h, w, vh);
@@ -165,18 +171,39 @@ export function pickEntity(
   }
   if (best) return best;
 
-  // 2. Active pedestrians & handcart porters (strict 3D ray-capsule + façade occlusion check, F22)
+  // 2. Active pedestrians & handcart porters (exact per-instance 3D mesh raycast + façade occlusion check, F22)
+  if (peopleGroup && w > 0 && vh > 0) {
+    // Refresh InstancedMesh boundingSphere lazily on click (zero per-frame overhead, never misses moved crowds)
+    peopleGroup.traverse((obj) => {
+      if (obj instanceof THREE.InstancedMesh) {
+        if (obj.count > 0) obj.computeBoundingSphere();
+        else obj.boundingSphere = null;
+      }
+    });
+    const pHits = raycaster.intersectObject(peopleGroup, true);
+    for (const hit of pHits) {
+      const ids = hit.object.userData?.personIds as number[] | undefined;
+      const pid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
+      if (pid === undefined) continue;
+      if (hit.distance < rayOccluderDist - 0.05) {
+        return { kind: 'person', id: pid };
+      }
+    }
+  }
   bestDist = 20;
   bestCamDist = Infinity;
   for (const person of sim.people.people) {
     if (person.state === 'riding-vaporetto' || person.state === 'riding-taxi' || person.state === 'riding-gondola') continue;
+    // When rendered crowd meshes are supplied and the click ray struck an opaque façade without hitting any
+    // person/cart triangle ahead of that façade, NEVER fall back to an off-ray screen-space candidate (F22)!
+    if (peopleGroup && (rayOccluderDist < Infinity || exactHitDistByVessel.size > 0)) continue;
     const h = person.z + 1.1;
     const p = screenOf(camera, person.x, person.y, h, w, vh);
     if (!p.onScreen) continue;
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
     if (d >= bestDist) continue;
-    // Test actual 3D ray intersection against the pedestrian's body capsule (1.15 m porter / 0.85 m walker)
-    const r = person.role === 'porter' ? 1.15 : 0.85;
+    // Test actual 3D ray intersection against a tight body capsule matching the decoded person/cart mesh
+    const r = person.role === 'porter' ? 0.65 : 0.36;
     let pMin = 0.5;
     let pMax = 20_000;
     const pSlab = (o: number, dir: number, loB: number, hiB: number): boolean => {
@@ -190,7 +217,7 @@ export function pickEntity(
     };
     const rayHitsPerson =
       pSlab(rayOrigin.x - person.x, rayDir.x, -r, r) &&
-      pSlab(rayOrigin.y - person.z, rayDir.y, -0.1, 2.2) &&
+      pSlab(rayOrigin.y - person.z, rayDir.y, -0.05, 1.95) &&
       pSlab(rayOrigin.z - -person.y, rayDir.z, -r, r);
     const camDist = worldPt.set(person.x, h, -person.y).distanceTo(camera.position);
     if (rayHitsPerson) {

@@ -2,7 +2,7 @@
 // arched footbridges, Santa Lucia railway approaches and arrival portals.
 
 import { closestOnSegment, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
-import type { BridgeData, BridgeStyle, Land, Portal, StreetEdge, StreetKind, Streets } from '../../src/shared/layout.ts';
+import type { BridgeData, BridgeStyle, BuildingData, Land, Portal, StreetEdge, StreetKind, Streets } from '../../src/shared/layout.ts';
 import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
 import type { OsmData, OsmWay } from './lib/osm.ts';
 import { flat } from './land.ts';
@@ -76,6 +76,7 @@ export function buildStreets(
   osm: OsmData,
   land: Land,
   log: (line: string) => void,
+  buildings: readonly BuildingData[] = [],
 ): Streets {
   const bounds = land.bounds;
   const passerelleLines = land.passerelle;
@@ -798,16 +799,63 @@ export function buildStreets(
   });
 
   // Re-index kept nodes compactly
+  const bldgBoxes = buildings.map((b) => makePolyBox(b.poly, b.holes ?? []));
+  const inAnyBldg = (x: number, y: number): boolean => {
+    for (let i = 0; i < bldgBoxes.length; i += 1) {
+      if (inPolyBox(x, y, bldgBoxes[i])) return true;
+    }
+    return false;
+  };
   const oldToNew = new Int32Array(coords.length).fill(-1);
   const nodes: number[] = [];
   const keptCoords: Vec2[] = [];
   for (let i = 0; i < coords.length; i += 1) {
     if (!keepComp.has(visited[i])) continue;
     oldToNew[i] = keptCoords.length;
-    const [x, y] = coords[i];
-    const elev = elevationAt(x, y);
-    keptCoords.push([x, y]);
-    nodes.push(round1(x), round1(y), elev);
+    // Publish and validate exact round1 coordinates, nudging any shoreline-grazing dry node >= 0.03 m
+    // strictly inside solid stone (and outside all building footprints!) so Float32 canal-stencil triangles
+    // can never clip an endpoint (F41) without pushing narrow-fondamenta doors into façades (F7)!
+    let rx = round1(coords[i][0]);
+    let ry = round1(coords[i][1]);
+    const strictlyDry = (x: number, y: number): boolean =>
+      onSolidGround(x, y) &&
+      onSolidGround(x + 0.03, y) &&
+      onSolidGround(x - 0.03, y) &&
+      onSolidGround(x, y + 0.03) &&
+      onSolidGround(x, y - 0.03);
+    if (!pointOnBridgeDeck(rx, ry, -0.05) && !strictlyDry(rx, ry)) {
+      let nudged = false;
+      nudgeNode: for (const r of [0.1, 0.2, 0.4, 0.7, 1.1]) {
+        for (let a = 0; a < 16; a += 1) {
+          const ang = (a / 16) * Math.PI * 2;
+          const nx = round1(rx + Math.cos(ang) * r);
+          const ny = round1(ry + Math.sin(ang) * r);
+          if (strictlyDry(nx, ny) && !inAnyBldg(nx, ny)) {
+            rx = nx;
+            ry = ny;
+            nudged = true;
+            break nudgeNode;
+          }
+        }
+      }
+      if (!nudged) {
+        nudgeFallback: for (const r of [0.1, 0.2, 0.4, 0.7]) {
+          for (let a = 0; a < 16; a += 1) {
+            const ang = (a / 16) * Math.PI * 2;
+            const nx = round1(rx + Math.cos(ang) * r);
+            const ny = round1(ry + Math.sin(ang) * r);
+            if (strictlyDry(nx, ny)) {
+              rx = nx;
+              ry = ny;
+              break nudgeFallback;
+            }
+          }
+        }
+      }
+    }
+    const elev = elevationAt(rx, ry);
+    keptCoords.push([rx, ry]);
+    nodes.push(rx, ry, elev);
   }
 
   const nearRenderedPasserella = (x: number, y: number): boolean => {
