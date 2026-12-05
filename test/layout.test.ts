@@ -215,10 +215,13 @@ describe('Venice OSM layout', async () => {
     expect(buildingHits).toBe(0);
     expect(narrowSpines).toBe(0);
 
-    // F32: every ACTV pier pontoon sits in open water within 18 m of its canalNode, and every wharf sits within 70 m of its streetNode
+    // F32: every ACTV pier pontoon sits in open water within 18 m of its canalNode and <= 38 m of its streetNode
     for (const pier of layout.canals.piers) {
       const cn = layout.canals.nodes[pier.canalNode];
+      const psx = layout.streets.nodes[pier.streetNode * 3];
+      const psy = layout.streets.nodes[pier.streetNode * 3 + 1];
       expect(dist([pier.x, pier.y], [cn.x, cn.y]), `pier ${pier.id} canalNode distance`).toBeLessThanOrEqual(18);
+      expect(dist([pier.x, pier.y], [psx, psy]), `pier ${pier.id} streetNode handoff distance`).toBeLessThanOrEqual(38);
       expect(isOpenWater(pier.x, pier.y), `pier ${pier.id} open water`).toBe(true);
       expect(clearOfBuildings(pier.x, pier.y, 0.5), `pier ${pier.id} clear of buildings`).toBe(true);
     }
@@ -255,6 +258,10 @@ describe('Venice OSM layout', async () => {
     const wharfById = new Map(layout.canals.wharves.map((w) => [w.id, w]));
     let unreachable = 0;
     for (const b of layout.places.businesses) {
+      // F7: every business door stays on its OWN island within 65 m of its real coordinates (never moved across water)
+      const bsx = layout.streets.nodes[b.streetNode * 3];
+      const bsy = layout.streets.nodes[b.streetNode * 3 + 1];
+      expect(dist([b.x, b.y], [bsx, bsy]), `${b.id} door proximity`).toBeLessThanOrEqual(65);
       if (b.kind === 'museum' || b.kind === 'hospital') continue;
       const w = wharfById.get(b.wharfId);
       if (!w || comp[b.streetNode] !== comp[w.streetNode]) unreachable += 1;

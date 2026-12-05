@@ -113,22 +113,44 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
     feeRow.appendChild(btn);
   }
 
-  el.querySelectorAll<HTMLButtonElement>('[data-weather]').forEach((b) =>
-    b.addEventListener('click', () => cb.onWeather(b.dataset.weather as WeatherPresetId)),
-  );
-  el.querySelectorAll<HTMLButtonElement>('[data-mose]').forEach((b) =>
-    b.addEventListener('click', () => cb.onMose(b.dataset.mose as MoseMode)),
-  );
-  el.querySelectorAll<HTMLButtonElement>('[data-fee]').forEach((b) =>
-    b.addEventListener('click', () => cb.onAccessFee(Number(b.dataset.fee))),
-  );
-  el.querySelectorAll<HTMLButtonElement>('[data-headway]').forEach((b) =>
-    b.addEventListener('click', () => cb.onHeadway(b.dataset.headway as HeadwayMode)),
-  );
-  el.querySelectorAll<HTMLButtonElement>('[data-enforce]').forEach((b) =>
-    b.addEventListener('click', () => cb.onEnforce(b.dataset.enforce as SpeedEnforcement)),
-  );
-  el.querySelector<HTMLButtonElement>('[data-regatta]')?.addEventListener('click', () => cb.onRegatta());
+  const weatherBtns = [...el.querySelectorAll<HTMLButtonElement>('[data-weather]')];
+  const moseBtns = [...el.querySelectorAll<HTMLButtonElement>('[data-mose]')];
+  const feeBtns = [...el.querySelectorAll<HTMLButtonElement>('[data-fee]')];
+  const headwayBtns = [...el.querySelectorAll<HTMLButtonElement>('[data-headway]')];
+  const enforceBtns = [...el.querySelectorAll<HTMLButtonElement>('[data-enforce]')];
+  const regattaBtn = el.querySelector<HTMLButtonElement>('[data-regatta]');
+  let lastUpdateAt = -1;
+  let lastLogCount = -1;
+
+  for (const b of weatherBtns)
+    b.addEventListener('click', () => {
+      lastUpdateAt = -1;
+      cb.onWeather(b.dataset.weather as WeatherPresetId);
+    });
+  for (const b of moseBtns)
+    b.addEventListener('click', () => {
+      lastUpdateAt = -1;
+      cb.onMose(b.dataset.mose as MoseMode);
+    });
+  for (const b of feeBtns)
+    b.addEventListener('click', () => {
+      lastUpdateAt = -1;
+      cb.onAccessFee(Number(b.dataset.fee));
+    });
+  for (const b of headwayBtns)
+    b.addEventListener('click', () => {
+      lastUpdateAt = -1;
+      cb.onHeadway(b.dataset.headway as HeadwayMode);
+    });
+  for (const b of enforceBtns)
+    b.addEventListener('click', () => {
+      lastUpdateAt = -1;
+      cb.onEnforce(b.dataset.enforce as SpeedEnforcement);
+    });
+  regattaBtn?.addEventListener('click', () => {
+    lastUpdateAt = -1;
+    cb.onRegatta();
+  });
 
   const stat = (name: string): HTMLElement => el.querySelector<HTMLElement>(`[data-stat="${name}"]`)!;
 
@@ -136,12 +158,16 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
     el,
     setVisible(open: boolean): void {
       el.classList.toggle('is-open', open);
+      if (open) lastUpdateAt = -1;
     },
     isVisible(): boolean {
       return el.classList.contains('is-open');
     },
     update(sim: Sim): void {
       if (!el.classList.contains('is-open')) return;
+      const now = performance.now();
+      if (lastUpdateAt >= 0 && now - lastUpdateAt < 180) return;
+      lastUpdateAt = now;
       const t = sim.tide;
       const e = sim.economy;
       const m = sim.marine;
@@ -163,23 +189,15 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
       stat('people').textContent = `${sim.people.people.length} (${sim.people.totalVaporettoBoardings} rides)`;
       stat('boats').textContent = `${m.vessels.filter((v) => v.state === 'underway').length} / ${m.vessels.length}`;
 
-      el.querySelectorAll<HTMLButtonElement>('[data-weather]').forEach((b) =>
-        b.classList.toggle('is-active', b.dataset.weather === t.weather.id),
-      );
-      el.querySelectorAll<HTMLButtonElement>('[data-mose]').forEach((b) =>
-        b.classList.toggle('is-active', b.dataset.mose === t.moseMode),
-      );
-      el.querySelectorAll<HTMLButtonElement>('[data-fee]').forEach((b) =>
-        b.classList.toggle('is-active', Number(b.dataset.fee) === e.accessFeeEur),
-      );
-      el.querySelectorAll<HTMLButtonElement>('[data-headway]').forEach((b) =>
-        b.classList.toggle('is-active', b.dataset.headway === m.headwayMode),
-      );
-      el.querySelectorAll<HTMLButtonElement>('[data-enforce]').forEach((b) =>
-        b.classList.toggle('is-active', b.dataset.enforce === m.speedEnforcement),
-      );
-      el.querySelector<HTMLButtonElement>('[data-regatta]')?.classList.toggle('is-active', m.regattaClosure);
+      for (const b of weatherBtns) b.classList.toggle('is-active', b.dataset.weather === t.weather.id);
+      for (const b of moseBtns) b.classList.toggle('is-active', b.dataset.mose === t.moseMode);
+      for (const b of feeBtns) b.classList.toggle('is-active', Number(b.dataset.fee) === e.accessFeeEur);
+      for (const b of headwayBtns) b.classList.toggle('is-active', b.dataset.headway === m.headwayMode);
+      for (const b of enforceBtns) b.classList.toggle('is-active', b.dataset.enforce === m.speedEnforcement);
+      regattaBtn?.classList.toggle('is-active', m.regattaClosure);
 
+      if (sim.eventLog.length === lastLogCount) return;
+      lastLogCount = sim.eventLog.length;
       const logEl = stat('log');
       const entries = sim.eventLog.slice(-6).reverse();
       const frag = document.createDocumentFragment();

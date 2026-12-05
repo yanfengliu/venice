@@ -14,6 +14,7 @@ import { buildBridgesAndRails } from '../src/render/static/bridges.ts';
 import { buildBuildings } from '../src/render/static/buildings.ts';
 import { buildGround } from '../src/render/static/ground.ts';
 import { createWaterLayer } from '../src/render/static/water.ts';
+import { buildStaticWorld } from '../src/render/world.ts';
 import { pointInFlatRing, project } from '../src/shared/geo.ts';
 import { elevationAt } from '../src/shared/sestieri.ts';
 import { WalkNet } from '../src/sim/city/walk-net.ts';
@@ -67,6 +68,13 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(hits.length).toBeGreaterThan(0);
     // Highest surface hit at Piazza San Marco must stay below +0.85 m so water at +0.87..+1.35 m physically submerges it
     expect(hits[0].point.y).toBeLessThan(0.85);
+    // F14: venice-surfaces must NOT use negative polygonOffset that pushes dry Piazza paving in front of +87 cm flood water
+    const surfMesh = ground.group.getObjectByName('venice-surfaces') as THREE.Mesh;
+    expect(surfMesh).toBeDefined();
+    expect((surfMesh.material as THREE.MeshLambertMaterial).polygonOffset).toBe(false);
+    // F22: opaque ACTV pier shelters are registered as picking occluders
+    const fullWorld = buildStaticWorld(layout);
+    expect(fullWorld.occluders.some((o) => o.name === 'actv-imbarcaderi')).toBe(true);
   });
 
   it('builds outward front-facing bridge decks on Ponte di Rialto and Venetian footbridges (F15)', () => {
@@ -102,11 +110,30 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const vessels = index.models.filter((m) => m.category === 'vessel');
     expect(vessels.length).toBe(7);
 
+    // F1: every shipped vessel .bin model's 3D vertices stay strictly inside its CONFIG OBB (beamM, lengthM, airDraftM)
+    const modelToKind: Record<string, keyof typeof CONFIG.marine.classes> = {
+      'venice-vaporetto': 'vaporetto',
+      'venice-gondola': 'gondola',
+      'venice-traghetto': 'traghetto',
+      'venice-water-taxi': 'waterTaxi',
+      'venice-cargo-barge': 'cargoBarge',
+      'venice-waste-barge': 'wasteBarge',
+      'venice-emergency': 'emergency',
+    };
     const mat = new THREE.MeshBasicMaterial({ side: THREE.FrontSide });
     for (const info of vessels) {
       const buf = readFileSync(join(repoRoot, 'public/models', info.file));
       const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
       const model = decodeModel(info, ab);
+      model.geometry.computeBoundingBox();
+      const bb = model.geometry.boundingBox!;
+      const kind = modelToKind[info.id];
+      if (kind) {
+        const spec = CONFIG.marine.classes[kind];
+        expect(Math.max(Math.abs(bb.min.x), Math.abs(bb.max.x)), `${info.id} beam <= beamM/2`).toBeLessThanOrEqual(spec.beamM * 0.5 + 1e-3);
+        expect(Math.max(Math.abs(bb.min.z), Math.abs(bb.max.z)), `${info.id} length <= lengthM/2`).toBeLessThanOrEqual(spec.lengthM * 0.5 + 1e-3);
+        expect(bb.max.y, `${info.id} height <= airDraftM`).toBeLessThanOrEqual(spec.airDraftM + 1e-3);
+      }
       const mesh = new THREE.Mesh(model.geometry, mat);
       mesh.updateMatrixWorld(true);
 
@@ -133,7 +160,14 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(() => decodeModel({ ...sampleInfo, vertices: 0 }, new ArrayBuffer(1024))).toThrow(/Invalid model header/);
     const offset = Math.ceil((sampleInfo.vertices * 6 + sampleInfo.vertices) / 4) * 4;
     const zeroBuf = new ArrayBuffer(offset + sampleInfo.triangles * 6);
-    expect(() => decodeModel(sampleInfo, zeroBuf)).toThrow(/Degenerate model geometry/);
+    expect(() => decodeModel(sampleInfo, zeroBuf)).toThrow(/degenerate model geometry/i);
+    // F23: partially zeroing a real vessel binary leaving only 1 surviving triangle MUST also throw!
+    const vapInfo = vessels.find((m) => m.id === 'venice-vaporetto')!;
+    const partialZero = new Uint8Array(readFileSync(join(repoRoot, 'public/models', vapInfo.file)));
+    for (let i = 2190; i <= 3119 && i < partialZero.length; i += 1) partialZero[i] = 0;
+    expect(() => decodeModel(vapInfo, partialZero.buffer.slice(partialZero.byteOffset, partialZero.byteOffset + partialZero.byteLength))).toThrow(
+      /degenerate model geometry/i,
+    );
     const corrupt = new ArrayBuffer(offset + sampleInfo.triangles * 6);
     new Uint16Array(corrupt, offset, 3).set([0, 1, sampleInfo.vertices + 5]);
     expect(() => decodeModel(sampleInfo, corrupt)).toThrow(/Corrupt index/);
@@ -313,6 +347,23 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const zTop = elevationAt(zcx, zcy) + zane.h;
     allWorld.group.updateMatrixWorld(true);
     const zRay = new THREE.Raycaster(new THREE.Vector3(zcx, zTop + 10, -zcy), new THREE.Vector3(0, -1, 0));
+    // F21: campanile base footprints are 100% roof-capped and spires stay strictly inside their own footprint
+    const camp4377 = buildBuildings([layout.buildings[4377]]);
+    camp4377.group.updateMatrixWorld(true);
+    let c4x = 0;
+    let c4y = 0;
+    const p4 = layout.buildings[4377].poly;
+    for (let i = 0; i < p4.length; i += 2) {
+      c4x += p4[i];
+      c4y += p4[i + 1];
+    }
+    c4x /= p4.length / 2;
+    c4y /= p4.length / 2;
+    const c4Ray = new THREE.Raycaster(new THREE.Vector3(c4x + 4.5, 120, -(c4y + 2.0)), new THREE.Vector3(0, -1, 0));
+    const c4Hits = c4Ray.intersectObject(camp4377.group, true);
+    expect(c4Hits.length).toBeGreaterThan(0);
+    expect(c4Hits[0].point.y).toBeGreaterThan(45);
+
     const zHits = zRay.intersectObject(allRoofs, true);
     expect(zHits.length).toBeGreaterThan(0);
     expect(Math.abs(zHits[0].point.y - zTop)).toBeLessThan(0.02);
@@ -426,14 +477,11 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const dx = Math.cos(v.heading);
       const dy = Math.sin(v.heading);
       const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
-      const r = v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9;
       const wx = v.x - dx * back;
       const wy = v.y - dy * back;
-      return frustum.intersectsSphere(new THREE.Sphere(new THREE.Vector3(wx - dx * r, sim.tide.lagoonLevelM, -(wy - dy * r)), r * 2.6));
+      return frustum.containsPoint(new THREE.Vector3(wx, sim.tide.lagoonLevelM, -wy));
     });
-    const inFrustumWakes = wakes.filter((w) =>
-      frustum.intersectsSphere(new THREE.Sphere(new THREE.Vector3(w.x - w.dx * w.radius, sim.tide.lagoonLevelM, -(w.y - w.dy * w.radius)), w.radius * 2.6)),
-    );
+    const inFrustumWakes = wakes.filter((w) => frustum.containsPoint(new THREE.Vector3(w.x, sim.tide.lagoonLevelM, -w.y)));
     expect(inFrustumMoving.length).toBeGreaterThan(0);
     expect(inFrustumWakes.length).toBe(Math.min(48, inFrustumMoving.length));
     for (const m of models.values()) m.geometry.dispose();

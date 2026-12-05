@@ -7,6 +7,19 @@ import { daylight, goldenHour, sunAt } from '../shared/sun.ts';
 import type { WeatherState } from '../sim/water/weather.ts';
 
 const DEG = Math.PI / 180;
+const tmpNightZenith = new THREE.Vector3();
+const tmpCaigoAdd = new THREE.Vector3();
+const tmpWarmSun = new THREE.Color();
+const tmpGoldSun = new THREE.Color(0xff9b54);
+const tmpSkyDay = new THREE.Color();
+const tmpSkyGold = new THREE.Color(0xf6b984);
+const tmpSkyNight = new THREE.Color(0x1f304d);
+const tmpGndDay = new THREE.Color(0x6b5c4d);
+const tmpGndNight = new THREE.Color(0x2b211a);
+const tmpFogClear = new THREE.Color();
+const tmpFogGold = new THREE.Color(0xdfa577);
+const tmpFogCaigo = new THREE.Color(0xd2dce2);
+const tmpFogNight = new THREE.Color(0x0c1624);
 
 export function hazeFor(weather: WeatherState): number {
   const vis = THREE.MathUtils.clamp((15 - weather.visibilityKm) / 14.3, 0, 1);
@@ -37,6 +50,11 @@ export class Stage {
   private readonly rainPoints: THREE.Points;
   private readonly rainMat: THREE.PointsMaterial;
   private readonly listeners: (() => void)[] = [];
+  private shadowFrame = 0;
+  private lastShadowX = Number.NaN;
+  private lastShadowY = Number.NaN;
+  private lastShadowSpan = Number.NaN;
+  private lastShadowSun = Number.NaN;
 
   constructor(options: StageOptions) {
     this.renderer = new THREE.WebGLRenderer({
@@ -52,6 +70,8 @@ export class Stage {
     this.renderer.toneMappingExposure = 0.72;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
 
     this.camera = new THREE.PerspectiveCamera(42, 1, 3.0, 20_000);
     this.scene.fog = this.fog;
@@ -126,23 +146,26 @@ export class Stage {
     u.mieDirectionalG.value = 0.82;
     u.sunPosition.value.set(sx, Math.max(-0.08, pos.dir[2]), sz).multiplyScalar(1000);
     u.skyGain.value = THREE.MathUtils.lerp(0.14, 0.78, this.day) * (1 - this.haze * 0.25);
-    const nightZenith = new THREE.Vector3(0.015, 0.028, 0.062).multiplyScalar(1 - this.day);
-    const caigoAdd = new THREE.Vector3(0.45, 0.49, 0.52).multiplyScalar(this.haze * this.day * 0.42);
-    u.skyAdd.value.copy(nightZenith).add(caigoAdd);
+    tmpNightZenith.set(0.015, 0.028, 0.062).multiplyScalar(1 - this.day);
+    tmpCaigoAdd.set(0.45, 0.49, 0.52).multiplyScalar(this.haze * this.day * 0.42);
+    u.skyAdd.value.copy(tmpNightZenith).add(tmpCaigoAdd);
 
-    // Directional sun / moon light
+    // Directional sun / moon light — refresh shadow map when camera/sun moves or every 3rd frame (20 Hz dynamic boat shadows)
     const sunSpan = THREE.MathUtils.clamp(distance * 1.15, 280, 2200);
-    this.sun.shadow.camera.left = -sunSpan;
-    this.sun.shadow.camera.right = sunSpan;
-    this.sun.shadow.camera.top = sunSpan;
-    this.sun.shadow.camera.bottom = -sunSpan;
-    this.sun.shadow.camera.updateProjectionMatrix();
+    const spanChanged = !(Math.abs(sunSpan - this.lastShadowSpan) < 2.0);
+    if (spanChanged) {
+      this.sun.shadow.camera.left = -sunSpan;
+      this.sun.shadow.camera.right = sunSpan;
+      this.sun.shadow.camera.top = sunSpan;
+      this.sun.shadow.camera.bottom = -sunSpan;
+      this.sun.shadow.camera.updateProjectionMatrix();
+    }
 
     if (pos.elevation > -4 * DEG) {
       this.sun.position.set(focusX + sx * 1800, sy * 1800, -focusY + sz * 1800);
       this.sun.target.position.set(focusX, 0, -focusY);
-      const warm = new THREE.Color(0xfff5e4).lerp(new THREE.Color(0xff9b54), this.golden * 0.85);
-      this.sun.color.copy(warm);
+      tmpWarmSun.setHex(0xfff5e4).lerp(tmpGoldSun, this.golden * 0.85);
+      this.sun.color.copy(tmpWarmSun);
       this.sun.intensity = THREE.MathUtils.lerp(0.25, 3.1, this.day) * (1 - weather.clouds * 0.58);
     } else {
       // Soft moonlight across Venice rooftops at night
@@ -152,24 +175,34 @@ export class Stage {
       this.sun.intensity = 0.48;
     }
 
+    this.shadowFrame += 1;
+    const sunKey = sx * 3 + sy * 5 + sz * 7;
+    if (
+      spanChanged ||
+      !(Math.abs(focusX - this.lastShadowX) < 1.5 && Math.abs(focusY - this.lastShadowY) < 1.5) ||
+      !(Math.abs(sunKey - this.lastShadowSun) < 0.004) ||
+      this.shadowFrame % 3 === 0
+    ) {
+      this.renderer.shadowMap.needsUpdate = true;
+      this.lastShadowX = focusX;
+      this.lastShadowY = focusY;
+      this.lastShadowSpan = sunSpan;
+      this.lastShadowSun = sunKey;
+    }
+
     // Hemisphere ambient fill (warm terracotta ground bounce + Adriatic sky)
-    const skyDayCol = new THREE.Color(0xbcd8f6).lerp(new THREE.Color(0xf6b984), this.golden * 0.55);
-    const skyNightCol = new THREE.Color(0x1f304d);
-    this.hemisphere.color.copy(skyNightCol).lerp(skyDayCol, this.day);
-    const gndDayCol = new THREE.Color(0x6b5c4d);
-    const gndNightCol = new THREE.Color(0x2b211a);
-    this.hemisphere.groundColor.copy(gndNightCol).lerp(gndDayCol, this.day);
+    tmpSkyDay.setHex(0xbcd8f6).lerp(tmpSkyGold, this.golden * 0.55);
+    this.hemisphere.color.copy(tmpSkyNight).lerp(tmpSkyDay, this.day);
+    this.hemisphere.groundColor.copy(tmpGndNight).lerp(tmpGndDay, this.day);
     this.hemisphere.intensity = THREE.MathUtils.lerp(0.45, 1.15, this.day);
 
     // Exposure gently opens at dusk/night so lit Venetian palazzi and lanterns gleam warmly
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(1.42, 0.72, this.day);
 
     // Fog blends seamlessly with water & distant lagoon (thickens poetically in caigo!)
-    const clearFog = new THREE.Color(0xc4d8e8).lerp(new THREE.Color(0xdfa577), this.golden * 0.65);
-    const caigoFog = new THREE.Color(0xd2dce2);
-    const nightFog = new THREE.Color(0x0c1624);
-    const dayFog = clearFog.clone().lerp(caigoFog, this.haze);
-    this.fog.color.copy(nightFog).lerp(dayFog, this.day);
+    tmpFogClear.setHex(0xc4d8e8).lerp(tmpFogGold, this.golden * 0.65);
+    tmpFogClear.lerp(tmpFogCaigo, this.haze);
+    this.fog.color.copy(tmpFogNight).lerp(tmpFogClear, this.day);
     this.fog.density = 0.000042 + Math.pow(this.haze, 2.2) * 0.00145;
 
     // Stars fade in cleanly at night

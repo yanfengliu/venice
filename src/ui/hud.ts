@@ -73,43 +73,65 @@ export function createHud(root: HTMLElement, presets: readonly CameraPreset[], a
     });
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach((btn) => {
+  const speedBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-speed]')];
+  const presetBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-preset]')];
+  const panelBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-panel]')];
+  let lastClock = '';
+  let lastTide = '';
+  let lastSummary = '';
+  let lastSpeed: Speed | -1 = -1;
+  let lastPreset = '\0';
+
+  for (const btn of speedBtns) {
     btn.addEventListener('click', () => {
       cb.onSpeed(Number(btn.dataset.speed) as Speed);
     });
-  });
+  }
 
-  root.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
+  for (const btn of presetBtns) {
     btn.addEventListener('click', () => {
       if (btn.dataset.preset) cb.onPreset(btn.dataset.preset);
     });
-  });
+  }
 
-  root.querySelectorAll<HTMLButtonElement>('[data-panel]').forEach((btn) => {
+  for (const btn of panelBtns) {
     btn.addEventListener('click', () => {
       const id = btn.dataset.panel as 'ops' | 'boards' | 'map';
       cb.onTogglePanel?.(id);
     });
-  });
+  }
 
   return {
     update(secondsOfDay, tide, speed, activePreset, extraSummary): void {
-      clockEl.textContent = formatClock(secondsOfDay);
+      const clockText = formatClock(secondsOfDay);
+      if (clockText !== lastClock) {
+        lastClock = clockText;
+        clockEl.textContent = clockText;
+      }
       const cm = Math.round(tide.lagoonLevelM * 100);
       const sign = cm >= 0 ? '+' : '';
       const arrow = tide.trend === 'rising' ? '↑' : tide.trend === 'falling' ? '↓' : '•';
       const mose = tide.moseElevation > 0.35 ? ' · MOSE UP' : '';
       const alert = tide.lagoonLevelM >= 0.85;
-      tideEl.textContent = `Tide ${sign}${cm} cm ${arrow}${mose}`;
-      tideEl.classList.toggle('is-alert', alert);
-      summaryEl.textContent = extraSummary ?? `${tide.weather.label}${tide.passerelleDeployed ? ' · Passerelle out' : ''}`;
-
-      root.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach((btn) => {
-        btn.classList.toggle('is-active', Number(btn.dataset.speed) === speed);
-      });
-      root.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
-        btn.classList.toggle('is-active', btn.dataset.preset === activePreset);
-      });
+      const tideText = `Tide ${sign}${cm} cm ${arrow}${mose}`;
+      if (tideText !== lastTide) {
+        lastTide = tideText;
+        tideEl.textContent = tideText;
+        tideEl.classList.toggle('is-alert', alert);
+      }
+      const summaryText = extraSummary ?? `${tide.weather.label}${tide.passerelleDeployed ? ' · Passerelle out' : ''}`;
+      if (summaryText !== lastSummary) {
+        lastSummary = summaryText;
+        summaryEl.textContent = summaryText;
+      }
+      if (speed !== lastSpeed) {
+        lastSpeed = speed;
+        for (const btn of speedBtns) btn.classList.toggle('is-active', Number(btn.dataset.speed) === speed);
+      }
+      if (activePreset !== lastPreset) {
+        lastPreset = activePreset;
+        for (const btn of presetBtns) btn.classList.toggle('is-active', btn.dataset.preset === activePreset);
+      }
     },
     setHidden(next: boolean): void {
       hidden = next;
@@ -120,9 +142,7 @@ export function createHud(root: HTMLElement, presets: readonly CameraPreset[], a
       return hidden;
     },
     setActivePanel(id): void {
-      root.querySelectorAll<HTMLButtonElement>('[data-panel]').forEach((btn) => {
-        btn.classList.toggle('is-active', btn.dataset.panel === id);
-      });
+      for (const btn of panelBtns) btn.classList.toggle('is-active', btn.dataset.panel === id);
     },
   };
 }

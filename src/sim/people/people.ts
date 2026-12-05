@@ -64,6 +64,8 @@ export interface Person {
   pendingCheckinHotelId: string | null;
   /** Morning checkout hour for departing overnight guests (null if staying multi-night, F12). */
   checkoutHour: number | null;
+  /** Simulated day index on or after which `checkoutHour` triggers (F12). */
+  checkoutDay: number;
   /** Last simulated day index whose hotel night this guest already paid (F12). */
   hotelNightPaidDay: number;
   portalNode: number;
@@ -151,18 +153,28 @@ export class PeopleSim {
     this.lastSecondsOfDay = startSecondsOfDay;
   }
 
-  private nearestCentroStreetNode(x: number, y: number): number {
-    let bestNode = this.layout.streets.portals[0].streetNode;
-    let bestD = Infinity;
+  private nearestStreetNodeAny(x: number, y: number): number {
+    let bestCentro = this.layout.streets.portals[0].streetNode;
+    let bestCentroD = Infinity;
+    let bestAny = bestCentro;
+    let bestAnyD = Infinity;
     for (let i = 0; i < this.walkNet.nodeCount; i += 1) {
-      if (this.walkNet.component[i] !== this.centroComp) continue;
       const d = Math.hypot(this.walkNet.x(i) - x, this.walkNet.y(i) - y);
-      if (d < bestD) {
-        bestD = d;
-        bestNode = i;
+      if (d < bestAnyD) {
+        bestAnyD = d;
+        bestAny = i;
+      }
+      if (this.walkNet.component[i] === this.centroComp && d < bestCentroD) {
+        bestCentroD = d;
+        bestCentro = i;
       }
     }
-    return bestNode;
+    // Prefer Centro Storico ONLY when it sits right beside the boat (<= 80 m); otherwise disembark on the nearest bank (F13)
+    return bestCentroD <= bestAnyD + 20 && bestCentroD <= 80 ? bestCentro : bestAny;
+  }
+
+  private nearestCentroStreetNode(x: number, y: number): number {
+    return this.nearestStreetNodeAny(x, y);
   }
 
   private randomCentroNode(): number {
@@ -223,6 +235,7 @@ export class PeopleSim {
       homeHotelId: null,
       pendingCheckinHotelId: null,
       checkoutHour: null,
+      checkoutDay: this.dayIndex,
       hotelNightPaidDay: this.dayIndex,
       portalNode,
       dwellRemainingS: this.rng.range(5, 120),
@@ -253,12 +266,19 @@ export class PeopleSim {
       (w) => (w.kind === 'wharf' || w.kind === 'market') && this.walkNet.component[w.streetNode] === this.centroComp,
     );
     const giudeccaWharf = this.layout.canals.wharves.find((w) => w.id === 'wharf-giudecca');
+    const tronchettoWharf = this.layout.canals.wharves.find((w) => w.id === 'wharf-tronchetto');
 
-    // 1. Dedicated Venetian handcart porters (Facchini): 44 in Centro Storico + 4 on Giudecca
+    // 1. Dedicated Venetian handcart porters (Facchini): 4 on Giudecca + 2 on Tronchetto + 42 in Centro Storico
+    // so 100% of freight-served islands (including Tronchetto businesses) have local porters (F7)!
     const giudeccaCount = giudeccaWharf ? 4 : 0;
+    const tronchettoCount = tronchettoWharf && this.walkNet.component[tronchettoWharf.streetNode] !== this.centroComp ? 2 : 0;
     for (let i = 0; i < CONFIG.people.porters; i += 1) {
-      const useGiudecca = i < giudeccaCount && giudeccaWharf;
-      const w = useGiudecca ? giudeccaWharf : centroWharves[(i - giudeccaCount) % Math.max(1, centroWharves.length)];
+      const w =
+        i < giudeccaCount && giudeccaWharf
+          ? giudeccaWharf
+          : i < giudeccaCount + tronchettoCount && tronchettoWharf
+            ? tronchettoWharf
+            : centroWharves[(i - giudeccaCount - tronchettoCount) % Math.max(1, centroWharves.length)];
       const node = w ? w.streetNode : this.randomCentroNode();
       this.spawnPerson('porter', node, node, node, {
         assignedWharfId: w?.id ?? null,
@@ -286,14 +306,16 @@ export class PeopleSim {
       // ~35% of morning overnight guests check out between 08:30 and 11:30; ~65% stay multi-night (F12)
       const departingToday = i % 3 === 0;
       const guest = this.spawnPerson('overnight', start, home, portal, {
-        homeHotelId: hotel?.site.id ?? null,
+        homeHotelId: null,
         checkoutHour: departingToday ? this.rng.range(8.5, 11.5) : null,
+        checkoutDay: 0,
         hotelNightPaidDay: 0,
         dwellRemainingS: this.rng.range(5, 110),
       });
       if (hotel) {
         const booking = this.economy.bookHotelNight(hotel, guest.budgetCents, this.marine, true);
         if (booking.ok) {
+          guest.homeHotelId = hotel.site.id;
           this.debitWallet(guest, booking.totalChargedCents);
           this.totalHotelBookings += 1;
         }
@@ -612,8 +634,10 @@ export class PeopleSim {
           this.totalHotelCheckinsLive += 1;
           p.homeHotelId = hotel.site.id;
           p.homeNode = hotel.site.streetNode;
-          // Paid for tonight's stay (dayIndex + 1 covers tonight's midnight rollover)
+          // Paid for tonight's stay (dayIndex + 1 covers tonight's midnight rollover) and scheduled real checkout (F12)
           p.hotelNightPaidDay = this.dayIndex + 1;
+          p.checkoutHour = this.rng.range(8.5, 11.5);
+          p.checkoutDay = this.dayIndex + (this.rng.next() < 0.5 ? 1 : 2);
         }
         p.stopsDone += 1;
         p.state = 'visiting';
@@ -693,8 +717,8 @@ export class PeopleSim {
       p.pendingCheckinHotelId = null;
     }
 
-    // Morning hotel checkout & departure for departing overnight guests (08:30–11:30, F12)
-    if (p.role === 'overnight' && p.checkoutHour !== null && hour >= p.checkoutHour && p.homeHotelId !== null) {
+    // Morning hotel checkout & departure for departing overnight guests (08:30–11:30 on checkoutDay, F12)
+    if (p.role === 'overnight' && p.checkoutHour !== null && this.dayIndex >= p.checkoutDay && hour >= p.checkoutHour && p.homeHotelId !== null) {
       const hotel = this.economy.byId.get(p.homeHotelId);
       if (hotel) {
         this.economy.checkoutHotelGuest(hotel);
@@ -1053,9 +1077,12 @@ export class PeopleSim {
     // Detect midnight rollover for multi-night hotel billing (F12)
     if (this.lastSecondsOfDay >= 0 && secondsOfDay < this.lastSecondsOfDay - 3600) {
       this.dayIndex += 1;
-      // Night audit: bill continuing multi-night guests occupying rooms for the new night (room rate + Imposta di Soggiorno)
+      // Night audit: bill continuing multi-night guests occupying rooms for the new night (room rate + Imposta di Soggiorno).
+      // Any guest whose midnight renewal fails (insufficient funds or closed hotel) checks out immediately and NEVER holds an unpaid room (F12)!
       for (const p of this.people) {
-        if (p.role === 'overnight' && p.homeHotelId && p.checkoutHour === null && p.hotelNightPaidDay < this.dayIndex) {
+        if (p.role === 'overnight' && p.homeHotelId && p.hotelNightPaidDay < this.dayIndex) {
+          const departingThisMorning = p.checkoutHour !== null && this.dayIndex >= p.checkoutDay;
+          if (departingThisMorning) continue;
           const hotel = this.economy.byId.get(p.homeHotelId);
           if (hotel) {
             const rollover = this.economy.bookHotelNight(hotel, p.budgetCents, this.marine, false);
@@ -1064,6 +1091,12 @@ export class PeopleSim {
               this.totalHotelBookings += 1;
               this.totalHotelRollovers += 1;
               p.hotelNightPaidDay = this.dayIndex;
+            } else {
+              this.economy.checkoutHotelGuest(hotel);
+              this.totalHotelCheckouts += 1;
+              p.homeHotelId = null;
+              p.checkoutHour = null;
+              p.goal = 'depart';
             }
           }
         }
@@ -1235,12 +1268,14 @@ export class PeopleSim {
       for (let k = 0; k < p.path.length; k += 1) {
         ph = Math.imul(ph ^ (p.path[k] + k * 7), 16777619);
       }
+      const coBits = p.checkoutHour === null ? -1 : Math.round(p.checkoutHour * 1000) + p.checkoutDay * 100_000;
       h = (
         Math.imul(
           h ^
             ph ^
             Math.imul(Math.round(p.x * 10), 19349663) ^
             Math.imul(Math.round(p.y * 10), 83492791) ^
+            Math.imul(coBits ^ (p.hotelNightPaidDay * 997), 1597334677) ^
             (p.budgetCents + p.nodeId * 31 + p.pathIdx * 13 + STATE_CODES[p.state] * 97 + (p.checkedInBizId ? 5 : 0)),
           2654435761,
         )

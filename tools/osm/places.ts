@@ -109,9 +109,14 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
   // ---- Seed iconic Venetian economic anchors first so they are always represented ----------
   const businesses: BusinessSite[] = [];
   const usedPositions: [number, number][] = [];
-  const addBiz = (id: string, name: string, kind: BusinessKind, x: number, y: number, capacity: number, priceTier: 1 | 2 | 3): void => {
-    // Snap every business onto a street component served by a real cargo wharf so 100% of orders are deliverable (F7)
-    const streetNode = nearestStreetNode(streets, x, y, wharfComps.size > 0 ? wharfComps : undefined, streetComp);
+  const addBiz = (id: string, name: string, kind: BusinessKind, x: number, y: number, capacity: number, priceTier: 1 | 2 | 3): boolean => {
+    // Keep EVERY business door strictly on its OWN island's street network (<= 65 m, never jumping across water, F7).
+    // Stock-using establishments require a real cargo wharf on that same walking component; non-stock museums/hospitals
+    // (such as Basilica di San Giorgio Maggiore) stay on their own island's streets.
+    const needsFreight = kind !== 'museum' && kind !== 'hospital';
+    const streetNode = nearestStreetNode(streets, x, y, needsFreight && wharfComps.size > 0 ? wharfComps : undefined, streetComp);
+    const doorDist = Math.hypot(streets.nodes[streetNode * 3] - x, streets.nodes[streetNode * 3 + 1] - y);
+    if (doorDist > 65) return false;
     const wharfId = nearestWharfIdOnComponent(canals, x, y, streetComp[streetNode], streetComp);
     businesses.push({
       id,
@@ -126,6 +131,7 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
       streetNode,
     });
     usedPositions.push([x, y]);
+    return true;
   };
 
   const iconic: { id: string; name: string; kind: BusinessKind; pt: Vec2; capacity: number; tier: 1 | 2 | 3 }[] = [
@@ -238,10 +244,11 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
             }
           }
           if (tooClose) continue;
-          kindCounts[kind] += 1;
-          const id = `biz-${kind}-${kindCounts[kind]}`;
+          const nextIdx = kindCounts[kind] + 1;
+          const id = `biz-${kind}-${nextIdx}`;
           const tier: 1 | 2 | 3 = bucket.sestiere === 'san-marco' && c.priceTier < 3 ? ((c.priceTier + 1) as 2 | 3) : c.priceTier;
-          addBiz(id, c.name, kind, c.x, c.y, c.capacity, tier);
+          if (!addBiz(id, c.name, kind, c.x, c.y, c.capacity, tier)) continue;
+          kindCounts[kind] = nextIdx;
           progressed = true;
           break;
         }

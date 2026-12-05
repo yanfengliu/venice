@@ -93,31 +93,34 @@ const FRAG = /* glsl */ `
     vec2 mapPos = vec2(vWorldPos.x, -vWorldPos.z);
     vec3 N = waveNormal(mapPos, uTime, uCurrent, uWind, uWaveHeight);
 
-    // Dynamic directional Kelvin V-wakes (diverging ~19.5° V-arms + turbulent stern wash)
+    // Dynamic directional Kelvin V-wakes (diverging ~19.5° V-arms + turbulent stern wash).
+    // Skip loop completely for outer Adriatic lagoon pixels outside Venice's navigable envelope.
     float foam = 0.0;
-    for (int i = 0; i < ${MAX_WAKES}; i += 1) {
-      vec4 wk = uWakes[i];
-      if (wk.w <= 0.001) continue;
-      vec2 d = mapPos - wk.xy;
-      float trailLen = wk.z * 3.4;
-      if (dot(d, d) > trailLen * trailLen) continue;
-      vec2 fwd = uWakeDirs[i];
-      vec2 side = vec2(fwd.y, -fwd.x);
-      float along = -dot(d, fwd); // positive astern behind vessel
-      if (along < -2.0 || along > trailLen) continue;
-      float across = abs(dot(d, side));
-      float decay = exp(-max(0.0, along) / max(5.0, wk.z * 1.45)) * smoothstep(-2.0, 2.0, along);
-      // Diverging Kelvin V-arms at half-angle arctan(0.355) ~= 19.5 deg
-      float armOffset = 1.2 + max(0.0, along) * 0.355;
-      float armBand = exp(-pow((across - armOffset) / max(1.3, 1.0 + along * 0.055), 2.0));
-      // Turbulent propeller stern wash directly astern
-      float sternWash = exp(-pow(across / max(1.4, wk.z * 0.16), 2.0)) * exp(-max(0.0, along) / max(4.0, wk.z * 0.9));
-      float pattern = (armBand * 0.85 + sternWash * 0.65) * decay * wk.w;
-      foam += pattern * 0.56;
-      if (pattern > 0.01) {
-        float wave = sin(along * 1.15 - across * 1.8 - uTime * 5.2) * pattern;
-        vec2 outDir = side * sign(dot(d, side));
-        N = normalize(N + vec3(outDir.x * wave * 0.42, 0.0, -outDir.y * wave * 0.42));
+    if (abs(mapPos.x) < 2800.0 && abs(mapPos.y) < 2000.0) {
+      for (int i = 0; i < ${MAX_WAKES}; i += 1) {
+        vec4 wk = uWakes[i];
+        if (wk.w <= 0.001) continue;
+        vec2 d = mapPos - wk.xy;
+        float trailLen = wk.z * 3.4;
+        if (dot(d, d) > trailLen * trailLen) continue;
+        vec2 fwd = uWakeDirs[i];
+        vec2 side = vec2(fwd.y, -fwd.x);
+        float along = -dot(d, fwd); // positive astern behind vessel
+        if (along < -2.0 || along > trailLen) continue;
+        float across = abs(dot(d, side));
+        float decay = exp(-max(0.0, along) / max(5.0, wk.z * 1.45)) * smoothstep(-2.0, 2.0, along);
+        // Diverging Kelvin V-arms at half-angle arctan(0.355) ~= 19.5 deg
+        float armOffset = 1.2 + max(0.0, along) * 0.355;
+        float armBand = exp(-pow((across - armOffset) / max(1.3, 1.0 + along * 0.055), 2.0));
+        // Turbulent propeller stern wash directly astern
+        float sternWash = exp(-pow(across / max(1.4, wk.z * 0.16), 2.0)) * exp(-max(0.0, along) / max(4.0, wk.z * 0.9));
+        float pattern = (armBand * 0.85 + sternWash * 0.65) * decay * wk.w;
+        foam += pattern * 0.56;
+        if (pattern > 0.01) {
+          float wave = sin(along * 1.15 - across * 1.8 - uTime * 5.2) * pattern;
+          vec2 outDir = side * sign(dot(d, side));
+          N = normalize(N + vec3(outDir.x * wave * 0.42, 0.0, -outDir.y * wave * 0.42));
+        }
       }
     }
 

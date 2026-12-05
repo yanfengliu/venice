@@ -304,10 +304,31 @@ export function fillFlatPolygon(
     const a = all[ia];
     const b = all[ib];
     const c = all[ic];
-    // Reject degenerate/inverted earcut slivers from self-touching OSM building footprints (F21)
+    // Reject degenerate/inverted earcut slivers and any concave bridge triangle crossing outside its footprint (F21)
     const cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     if (cross <= 1e-5) continue;
-    if ((!holes || holes.length === 0) && !pointInFlatRing((a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3, outer)) continue;
+    if (!holes || holes.length === 0) {
+      const mx = (a.x + b.x + c.x) / 3;
+      const my = (a.y + b.y + c.y) / 3;
+      if (!pointInFlatRing(mx, my, outer)) continue;
+      // Also test nudged edge midpoints & vertex-to-centroid midpoints so no earcut diagonal cuts outside a reflex corner
+      const pts: [number, number][] = [
+        [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5],
+        [(b.x + c.x) * 0.5, (b.y + c.y) * 0.5],
+        [(c.x + a.x) * 0.5, (c.y + a.y) * 0.5],
+        [a.x, a.y],
+        [b.x, b.y],
+        [c.x, c.y],
+      ];
+      let inside = true;
+      for (const [px, py] of pts) {
+        if (!pointInFlatRing(px * 0.96 + mx * 0.04, py * 0.96 + my * 0.04, outer)) {
+          inside = false;
+          break;
+        }
+      }
+      if (!inside) continue;
+    }
     emitTri(a.x, a.y, b.x, b.y, c.x, c.y, 0);
   }
 }

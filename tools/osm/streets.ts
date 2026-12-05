@@ -1,8 +1,8 @@
 // Streets & bridges section builder: real OSM Venetian calli, fondamenta, campi paths,
 // arched footbridges, Santa Lucia railway approaches and arrival portals.
 
-import { closestOnSegment, dist, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
-import type { BridgeData, BridgeStyle, Portal, StreetEdge, StreetKind, Streets } from '../../src/shared/layout.ts';
+import { closestOnSegment, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
+import type { BridgeData, BridgeStyle, Land, Portal, StreetEdge, StreetKind, Streets } from '../../src/shared/layout.ts';
 import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
 import type { OsmData, OsmWay } from './lib/osm.ts';
 import { flat } from './land.ts';
@@ -74,10 +74,11 @@ function streetWidth(kind: StreetKind, way: OsmWay): number {
 
 export function buildStreets(
   osm: OsmData,
-  bounds: [number, number, number, number],
-  passerelleLines: readonly (readonly number[])[],
+  land: Land,
   log: (line: string) => void,
 ): Streets {
+  const bounds = land.bounds;
+  const passerelleLines = land.passerelle;
   // ---- Extract real footbridges for 3D rendering and canal clearance intersection -----------
   const rawBridges: BridgeData[] = [];
   const bridgeCenters: [number, number][] = [];
@@ -86,12 +87,12 @@ export function buildStreets(
   // Ensure the 4 iconic Grand Canal bridges always have crisp canonical entries
   const p = (lat: number, lon: number): Vec2 => project(lat, lon);
   const canonicalBridges: { name: string; a: Vec2; b: Vec2; style: BridgeStyle; arch: number; width: number }[] = [
-    { name: 'Ponte di Rialto', a: p(45.43813, 12.33560), b: p(45.43782, 12.33616), style: 'rialto', arch: 6.2, width: 18.0 },
-    { name: "Ponte dell'Accademia", a: p(45.43146, 12.32872), b: p(45.43195, 12.32914), style: 'accademia', arch: 5.8, width: 7.5 },
-    { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44110, 12.32305), style: 'scalzi', arch: 6.2, width: 8.5 },
-    { name: 'Ponte della Costituzione', a: p(45.43839, 12.31868), b: p(45.43912, 12.31954), style: 'costituzione', arch: 6.0, width: 9.0 },
-    { name: 'Ponte delle Guglie', a: p(45.44406, 12.32436), b: p(45.44434, 12.32476), style: 'stone', arch: 4.6, width: 5.6 },
-    { name: 'Ponte dei Tre Archi', a: p(45.44530, 12.32074), b: p(45.44558, 12.32114), style: 'stone', arch: 4.5, width: 5.4 },
+    { name: 'Ponte di Rialto', a: p(45.43813, 12.33560), b: p(45.43782, 12.33616), style: 'rialto', arch: 6.8, width: 18.0 },
+    { name: "Ponte dell'Accademia", a: p(45.43146, 12.32872), b: p(45.43195, 12.32914), style: 'accademia', arch: 6.2, width: 7.5 },
+    { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44110, 12.32305), style: 'scalzi', arch: 6.6, width: 8.5 },
+    { name: 'Ponte della Costituzione', a: p(45.43839, 12.31868), b: p(45.43912, 12.31954), style: 'costituzione', arch: 6.6, width: 9.0 },
+    { name: 'Ponte delle Guglie', a: p(45.44406, 12.32436), b: p(45.44434, 12.32476), style: 'stone', arch: 5.2, width: 5.6 },
+    { name: 'Ponte dei Tre Archi', a: p(45.44530, 12.32074), b: p(45.44558, 12.32114), style: 'stone', arch: 5.0, width: 5.4 },
   ];
   for (const cb of canonicalBridges) {
     const cx = (cb.a[0] + cb.b[0]) / 2;
@@ -164,7 +165,7 @@ export function buildStreets(
   // ---- Build compact walkable pedestrian graph --------------------------------------------
   // Snap coordinates to a 10 m grid to merge parallel sidewalks, campo corners and micro-segments,
   // keeping streets.json compact (~550 KiB) and pedestrian routing fast and fully connected.
-  const CELL = 10.0;
+  const CELL = 10.8;
   const nodeKeyToIdx = new Map<string, number>();
   const coords: Vec2[] = [];
   const nodeIndex = (pt: Vec2): number => {
@@ -275,7 +276,7 @@ export function buildStreets(
     const l0 = Math.hypot(v0x, v0y) || 1;
     const l1 = Math.hypot(v1x, v1y) || 1;
     const dot = (v0x * v1x + v0y * v1y) / (l0 * l1);
-    return dot < 0.84;
+    return dot < 0.8;
   };
 
   const anchor = new Uint8Array(coords.length);
@@ -305,7 +306,7 @@ export function buildStreets(
       removedEdge[nextIdx] = 1;
       totalLen += ne.length;
       const nextNode = ne.a === cur ? ne.b : ne.a;
-      if (totalLen > 40) {
+      if (totalLen > 52) {
         finalEdges.push({ a: start, b: cur, length: totalLen - ne.length, width: e.width, kind: e.kind });
         start = cur;
         totalLen = ne.length;
@@ -374,10 +375,103 @@ export function buildStreets(
         unite(i, best);
       }
     }
+
+    // Pass 2: stitch fragmented walking sub-components on the SAME island landmass (up to 140 m across
+    // unmapped courtyards/parking lots like Tronchetto & Ospedale) and across narrow internal island bridges
+    // (Giudecca/Sacca Fisola, Sant'Elena, Santa Marta) WITHOUT ever crossing Giudecca Canal or Bacino San Marco!
+    const islandPolys = land.islands.map((isl) => {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (let k = 0; k < isl.poly.outer.length; k += 2) {
+        const x = isl.poly.outer[k];
+        const y = isl.poly.outer[k + 1];
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+      return { minX, minY, maxX, maxY, outer: isl.poly.outer, holes: isl.poly.holes ?? [] };
+    });
+    const islandOf = new Int32Array(coords.length).fill(-1);
+    for (let i = 0; i < coords.length; i += 1) {
+      const [x, y] = coords[i];
+      for (let pIdx = 0; pIdx < islandPolys.length; pIdx += 1) {
+        const ip = islandPolys[pIdx];
+        if (x < ip.minX || x > ip.maxX || y < ip.minY || y > ip.maxY) continue;
+        if (!pointInFlatRing(x, y, ip.outer)) continue;
+        let inHole = false;
+        for (const h of ip.holes) {
+          if (pointInFlatRing(x, y, h)) {
+            inHole = true;
+            break;
+          }
+        }
+        if (!inHole) {
+          islandOf[i] = pIdx;
+          break;
+        }
+      }
+    }
+    // Classify broad Venetian walkable zones so bridges never jump across Giudecca Canal or to San Giorgio / San Michele
+    const zoneOf = (x: number, y: number): number => {
+      if (x > 680 && x < 1180 && y > -1060 && y < -720) return 3; // San Giorgio Maggiore
+      if (y < -980 && x < 680) return 2; // Giudecca + Sacca Fisola
+      if (x < -1680 && y > -50) return 1; // Tronchetto
+      if (y > 900 && x > 500 && x < 1450) return 4; // San Michele
+      return 0; // Centro Storico + Santa Marta + Sant'Elena
+    };
+    const compNodes = new Map<number, number[]>();
+    for (let i = 0; i < coords.length; i += 1) {
+      const r = find(i);
+      let list = compNodes.get(r);
+      if (!list) {
+        list = [];
+        compNodes.set(r, list);
+      }
+      list.push(i);
+    }
+    const bigComps = [...compNodes.entries()].filter(([, list]) => list.length >= 6);
+    const links: { a: number; b: number; d: number; kind: StreetKind }[] = [];
+    for (let ci = 0; ci < bigComps.length; ci += 1) {
+      const listA = bigComps[ci][1];
+      for (let cj = ci + 1; cj < bigComps.length; cj += 1) {
+        const listB = bigComps[cj][1];
+        let bestA = -1;
+        let bestB = -1;
+        let bestD = Infinity;
+        let sameIsl = false;
+        for (const a of listA) {
+          const za = zoneOf(coords[a][0], coords[a][1]);
+          for (const b of listB) {
+            if (za !== zoneOf(coords[b][0], coords[b][1])) continue;
+            const d = dist(coords[a], coords[b]);
+            const si = islandOf[a] !== -1 && islandOf[a] === islandOf[b];
+            const limit = si ? 160 : za === 2 ? 75 : 55;
+            if (d <= limit && d < bestD) {
+              bestD = d;
+              bestA = a;
+              bestB = b;
+              sameIsl = si;
+            }
+          }
+        }
+        if (bestA !== -1) {
+          links.push({ a: bestA, b: bestB, d: bestD, kind: sameIsl ? 'calle' : 'bridge' });
+        }
+      }
+    }
+    links.sort((u, v) => u.d - v.d);
+    for (const lk of links) {
+      if (find(lk.a) === find(lk.b)) continue;
+      finalEdges.push({ a: lk.a, b: lk.b, length: lk.d, width: 3.8, kind: lk.kind });
+      unite(lk.a, lk.b);
+    }
   };
   stitchComponents();
 
-  // Keep connected components of meaningful size (>= 25 nodes: main Venice, Giudecca, San Giorgio, Tronchetto)
+  // Keep connected components of meaningful size (>= 25 nodes), plus San Giorgio Maggiore (>= 8 nodes)
   const compAdj: number[][] = Array.from({ length: coords.length }, () => []);
   for (const e of finalEdges) {
     compAdj[e.a].push(e.b);
@@ -385,14 +479,18 @@ export function buildStreets(
   }
   const visited = new Int32Array(coords.length).fill(-1);
   const compSizes: number[] = [];
+  const compIsSanGiorgio: boolean[] = [];
   for (let i = 0; i < coords.length; i += 1) {
     if (visited[i] !== -1 || compAdj[i].length === 0) continue;
     const cid = compSizes.length;
     const queue = [i];
     visited[i] = cid;
     let head = 0;
+    let hasSanGiorgio = false;
     while (head < queue.length) {
       const u = queue[head++];
+      const [ux, uy] = coords[u];
+      if (ux > 680 && ux < 1180 && uy > -1060 && uy < -720) hasSanGiorgio = true;
       for (const v of compAdj[u]) {
         if (visited[v] === -1) {
           visited[v] = cid;
@@ -401,10 +499,11 @@ export function buildStreets(
       }
     }
     compSizes.push(queue.length);
+    compIsSanGiorgio.push(hasSanGiorgio);
   }
   const keepComp = new Set<number>();
   compSizes.forEach((sz, cid) => {
-    if (sz >= 25) keepComp.add(cid);
+    if (sz >= 25 || (compIsSanGiorgio[cid] && sz >= 8)) keepComp.add(cid);
   });
 
   // Re-index kept nodes compactly

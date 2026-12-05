@@ -78,6 +78,9 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
     new THREE.MeshLambertMaterial({
       vertexColors: true,
       map: pavingMap,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
     }),
   );
   const slabMesh = new THREE.Mesh(slabBuilder.build(), slabMat);
@@ -97,9 +100,6 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
     new THREE.MeshLambertMaterial({
       vertexColors: true,
       map: pavingMap,
-      polygonOffset: true,
-      polygonOffsetFactor: -0.25,
-      polygonOffsetUnits: -0.5,
     }),
   );
   const coverMesh = new THREE.Mesh(coverBuilder.build(), coverMat);

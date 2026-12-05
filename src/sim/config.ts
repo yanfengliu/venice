@@ -68,7 +68,7 @@ export const CONFIG = {
         beamM: 1.4,
         airDraftM: 1.55,
         massKg: 650,
-        maxSpeedMs: 1.35,
+        maxSpeedMs: 1.65,
         accelMs2: 0.35,
         capacity: 5,
         wakeFactor: 0.08,

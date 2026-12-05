@@ -754,8 +754,13 @@ export function buildCanals(
         const deckThick = br.style === 'rialto' ? 1.0 : 0.42;
         const halfBridgeW = br.width * 0.5 + 1.2;
 
-        // Sample centerline and both lanes every 2 m; whenever a lane passes under the bridge deck footprint,
-        // compute exact parabolic soffit height at bridge span parameter u in [0, 1]!
+        // Sample centerline and full vessel beam corridors every 2 m; whenever ANY hull corner passes under
+        // the rendered bridge deck footprint (full span u in [0, 1], no endpoint skip!), record exact soffit height (F2).
+        const halfVesselBeam = laneOff > 0 ? 2.15 : 0.8;
+        const offsets =
+          laneOff > 0
+            ? [-laneOff - halfVesselBeam, -laneOff, -laneOff + halfVesselBeam, 0, laneOff - halfVesselBeam, laneOff, laneOff + halfVesselBeam]
+            : [-halfVesselBeam, 0, halfVesselBeam];
         const cSteps = Math.max(6, Math.ceil(len / 2));
         for (let s = 0; s <= cSteps; s += 1) {
           const distS = (s / cSteps) * len;
@@ -765,17 +770,17 @@ export function buildCanals(
           const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
           const sx = Math.sin(h);
           const sy = -Math.cos(h);
-          const offsets = laneOff > 0 ? [-laneOff, 0, laneOff] : [0];
           for (const o of offsets) {
             const px = sample.x + sx * o;
             const py = sample.y + sy * o;
             const uRaw = ((px - br.x0) * bdx + (py - br.y0) * bdy) / (bLen * bLen);
-            if (uRaw < 0.04 || uRaw > 0.96) continue;
-            const cx = br.x0 + bdx * uRaw;
-            const cy = br.y0 + bdy * uRaw;
+            if (uRaw < -0.02 || uRaw > 1.02) continue;
+            const u = Math.max(0, Math.min(1, uRaw));
+            const cx = br.x0 + bdx * u;
+            const cy = br.y0 + bdy * u;
             if (Math.hypot(px - cx, py - cy) <= halfBridgeW) {
-              const soffit = baseZ + 0.25 + bridgeArchOffset(uRaw, br.arch) - deckThick;
-              if (soffit < clearance) clearance = Math.max(1.2, soffit);
+              const soffit = baseZ + 0.25 + bridgeArchOffset(u, br.arch) - deckThick;
+              if (soffit < clearance) clearance = Math.max(0.5, soffit);
             }
           }
         }
@@ -989,9 +994,9 @@ export function buildCanals(
     return best;
   };
 
-  // ---- ACTV Vaporetto Piers (real Venice imbarcaderi) -------------------------------------
+  // ---- ACTV Vaporetto Piers (real Venice imbarcaderi, positioned on their actual shoreline riva) ----
   const pierSpecs: { id: string; name: string; pt: Vec2; lines: string[]; berths: number }[] = [
-    { id: 'tronchetto', name: 'Tronchetto', pt: p(45.4398, 12.3095), lines: ['2'], berths: 2 },
+    { id: 'tronchetto', name: 'Tronchetto', pt: p(45.4404, 12.3095), lines: ['2'], berths: 2 },
     { id: 'piazzale-roma', name: 'Piazzale Roma', pt: p(45.4387, 12.3183), lines: ['1', '2', '4.1', '4.2'], berths: 3 },
     { id: 'ferrovia', name: 'Ferrovia (Santa Lucia)', pt: p(45.4408, 12.3212), lines: ['1', '2', '4.1', '4.2'], berths: 3 },
     { id: 'riva-di-biasio', name: 'Riva di Biasio', pt: p(45.4411, 12.3257), lines: ['1'], berths: 2 },
@@ -1007,55 +1012,134 @@ export function buildCanals(
     { id: 'accademia', name: 'Accademia', pt: p(45.4317, 12.3289), lines: ['1', '2'], berths: 2 },
     { id: 'giglio', name: 'Santa Maria del Giglio', pt: p(45.4313, 12.3329), lines: ['1'], berths: 1 },
     { id: 'salute', name: 'Salute', pt: p(45.4312, 12.3354), lines: ['1'], berths: 1 },
-    { id: 'san-marco-vallaresso', name: 'San Marco Vallaresso', pt: p(45.4319, 12.3381), lines: ['1', '2'], berths: 3 },
-    { id: 'san-zaccaria', name: 'San Marco San Zaccaria', pt: p(45.4326, 12.3426), lines: ['1', '2', '4.1', '4.2'], berths: 3 },
+    { id: 'san-marco-vallaresso', name: 'San Marco Vallaresso', pt: p(45.4324, 12.3381), lines: ['1', '2'], berths: 3 },
+    { id: 'san-zaccaria', name: 'San Marco San Zaccaria', pt: p(45.4333, 12.3422), lines: ['1', '2', '4.1', '4.2'], berths: 3 },
     { id: 'arsenale', name: 'Arsenale', pt: p(45.4325, 12.3489), lines: ['1', '4.1', '4.2'], berths: 2 },
     { id: 'giardini', name: 'Giardini', pt: p(45.4292, 12.3555), lines: ['1', '4.1', '4.2'], berths: 2 },
     { id: 'sant-elena', name: "Sant'Elena", pt: p(45.4258, 12.3622), lines: ['1', '4.1', '4.2'], berths: 2 },
-    { id: 'san-giorgio', name: 'San Giorgio', pt: p(45.4302, 12.3422), lines: ['2'], berths: 2 },
-    { id: 'zitelle', name: 'Zitelle', pt: p(45.4282, 12.3385), lines: ['2', '4.1', '4.2'], berths: 2 },
-    { id: 'redentore', name: 'Redentore', pt: p(45.4272, 12.3324), lines: ['2', '4.1', '4.2'], berths: 2 },
-    { id: 'palanca', name: 'Giudecca Palanca', pt: p(45.4278, 12.3266), lines: ['2', '4.1', '4.2'], berths: 2 },
-    { id: 'zattere', name: 'Zattere', pt: p(45.4291, 12.3254), lines: ['2', '4.1', '4.2'], berths: 2 },
-    { id: 'san-basilio', name: 'San Basilio', pt: p(45.4307, 12.3183), lines: ['2'], berths: 2 },
-    { id: 'guglie', name: 'Guglie', pt: p(45.4441, 12.3248), lines: ['4.1', '4.2'], berths: 2 },
-    { id: 'fondamente-nove', name: 'Fondamente Nove', pt: p(45.4443, 12.3418), lines: ['4.1', '4.2'], berths: 3 },
+    { id: 'san-giorgio', name: 'San Giorgio', pt: p(45.4295, 12.3428), lines: ['2'], berths: 2 },
+    { id: 'zitelle', name: 'Zitelle', pt: p(45.4267, 12.3385), lines: ['2', '4.1', '4.2'], berths: 2 },
+    { id: 'redentore', name: 'Redentore', pt: p(45.4259, 12.3324), lines: ['2', '4.1', '4.2'], berths: 2 },
+    { id: 'palanca', name: 'Giudecca Palanca', pt: p(45.4266, 12.3266), lines: ['2', '4.1', '4.2'], berths: 2 },
+    { id: 'zattere', name: 'Zattere', pt: p(45.4296, 12.3254), lines: ['2', '4.1', '4.2'], berths: 2 },
+    { id: 'san-basilio', name: 'San Basilio', pt: p(45.4312, 12.3183), lines: ['2'], berths: 2 },
+    { id: 'guglie', name: 'Guglie', pt: p(45.4448, 12.3230), lines: ['4.1', '4.2'], berths: 2 },
+    { id: 'fondamente-nove', name: 'Fondamente Nove', pt: p(45.4437, 12.3414), lines: ['4.1', '4.2'], berths: 3 },
   ];
 
+  /** Check that an oriented full vessel hull box (9 boundary/center points) stays strictly in open water
+   *  and outside every building footprint (F0). */
+  const hullClearsWater = (x: number, y: number, heading: number, halfLen: number, halfBeam: number, bldgPad = 0.4): boolean => {
+    const c = Math.cos(heading);
+    const s = Math.sin(heading);
+    for (const fl of [-halfLen, 0, halfLen]) {
+      for (const fb of [-halfBeam, 0, halfBeam]) {
+        const px = x + c * fl - s * fb;
+        const py = y + s * fl + c * fb;
+        if (!isOpenWater(px, py, bldgPad)) return false;
+      }
+    }
+    return true;
+  };
+
+  const createdSpurNodes = new Set<number>();
+
   /** Add a short open-water quay approach node right beside a shoreline pier/wharf when the main lagoon spine
-   *  passes >30 m offshore, keeping berth, pontoon and street handoff co-located on the real riva (F32). */
-  const resolveQuayCanalNode = (targetPt: Vec2, name: string): number => {
-    const spineNode = nearestCanalNode(targetPt, true);
+   *  passes offshore, keeping berth, pontoon and street handoff co-located on the real riva while guaranteeing
+   *  a full 23.8 m × 4.2 m vaporetto hull clears every shoreline building along the spur (F0, F32). */
+  const resolveQuayCanalNode = (targetPt: Vec2, name: string): { canalNode: number; shorePt: Vec2 } => {
+    const shoreSn = nearestStreetNode(streets, targetPt[0], targetPt[1]);
+    const snPt: Vec2 = [streets.nodes[shoreSn * 3], streets.nodes[shoreSn * 3 + 1]];
+    const shorePt: Vec2 = Math.hypot(snPt[0] - targetPt[0], snPt[1] - targetPt[1]) <= 140 ? snPt : targetPt;
+    const spineNode = nearestCanalNode(shorePt, true);
     const sn = keptNodes[spineNode];
-    if (Math.hypot(sn.x - targetPt[0], sn.y - targetPt[1]) <= 45) return spineNode;
-    // Find nearest open-water point near targetPt (with 6 m wall clearance so both lanes fit!)
-    const quayPt = snapToSafeWater(targetPt, 6.0, 55);
-    if (Math.hypot(quayPt[0] - sn.x, quayPt[1] - sn.y) <= 22) return spineNode;
-    if (!isOpenWater(quayPt[0], quayPt[1], 2.2)) return spineNode;
-    // Route cleanly across open water from spineNode to quayPt
-    const seg = routeWaterGrid([sn.x, sn.y], quayPt);
-    if (!seg || seg.length < 2) return spineNode;
-    const flatSeg = flat(seg);
-    const len = Math.max(4, polylineLength(seg));
-    const steps = Math.max(8, Math.ceil(len));
-    let wideOk = true;
+    if (Math.hypot(sn.x - shorePt[0], sn.y - shorePt[1]) <= 58) return { canalNode: spineNode, shorePt };
+    // Reuse ONLY an already-created wide quay spur node if one sits right beside this shoreline (never a narrow rio node!)
+    for (const nid of createdSpurNodes) {
+      const kn = keptNodes[nid];
+      if (Math.hypot(kn.x - shorePt[0], kn.y - shorePt[1]) <= 36) {
+        return { canalNode: nid, shorePt };
+      }
+    }
+    // Find nearest open-water point near shorePt with full vaporetto bow/building clearance
+    const quayRaw = snapToSafeWater(shorePt, 8.0, 75);
+    if (Math.hypot(quayRaw[0] - sn.x, quayRaw[1] - sn.y) <= 22) return { canalNode: spineNode, shorePt };
+    if (!isOpenWater(quayRaw[0], quayRaw[1], 2.2)) return { canalNode: spineNode, shorePt };
+    // Route cleanly across open water from spineNode to quayRaw
+    const seg = routeWaterGrid([sn.x, sn.y], quayRaw);
+    if (!seg || seg.length < 2) return { canalNode: spineNode, shorePt };
+    const fullFlat = flat(seg);
+    const fullLen = Math.max(4, polylineLength(seg));
     const wideOff = 24 * 0.5 * CONFIG.marine.laneOffsetFraction;
-    for (let s = 0; s <= steps; s += 1) {
-      const distS = (s / steps) * len;
-      const sm = alongFlatPolyline(flatSeg, distS);
-      if (!isOpenWater(sm.x, sm.y, 2.0)) return spineNode;
-      if (wideOk) {
-        const pB = alongFlatPolyline(flatSeg, Math.max(0, distS - 10));
-        const pF = alongFlatPolyline(flatSeg, Math.min(len, distS + 10));
-        const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sm.heading;
+    // Walk from spine toward shore, stopping at the furthest distance where BOTH two-way lanes (if long lagoon
+    // approach) or the centerline hull clears every shoreline building and dry land (F0, F32)!
+    let maxCenterDist = 0;
+    let maxWideDist = 0;
+    let wideAlive = true;
+    const nearExistingEdge = (px: number, py: number): boolean => {
+      for (const oe of keptEdges) {
+        if (oe.a === spineNode || oe.b === spineNode) continue;
+        // Quick bbox check on endpoints
+        const na = keptNodes[oe.a];
+        const nb = keptNodes[oe.b];
+        const minX = Math.min(na.x, nb.x) - 24;
+        const maxX = Math.max(na.x, nb.x) + 24;
+        const minY = Math.min(na.y, nb.y) - 24;
+        const maxY = Math.max(na.y, nb.y) + 24;
+        if (px < minX || px > maxX || py < minY || py > maxY) continue;
+        for (let t = 0; t <= oe.length; t += 4) {
+          const q = alongFlatPolyline(oe.pts, t);
+          if (Math.hypot(px - q.x, py - q.y) < 18) return true;
+        }
+      }
+      return false;
+    };
+    const steps = Math.max(8, Math.ceil(fullLen));
+    for (let s = 1; s <= steps; s += 1) {
+      const distS = (s / steps) * fullLen;
+      const sm = alongFlatPolyline(fullFlat, distS);
+      const pB = alongFlatPolyline(fullFlat, Math.max(0, distS - 8));
+      const pF = alongFlatPolyline(fullFlat, Math.min(fullLen, distS + 8));
+      const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sm.heading;
+      if (!isOpenWater(sm.x, sm.y, 2.0) || !hullClearsWater(sm.x, sm.y, h, 12.1, 2.2, 0.35)) break;
+      if (distS > 12 && nearExistingEdge(sm.x, sm.y)) break;
+      maxCenterDist = distS;
+      if (wideAlive) {
         const sx = Math.sin(h);
         const sy = -Math.cos(h);
-        if (!isOpenWater(sm.x + sx * wideOff, sm.y + sy * wideOff, 1.8) || !isOpenWater(sm.x - sx * wideOff, sm.y - sy * wideOff, 1.8)) {
-          wideOk = false;
+        if (
+          hullClearsWater(sm.x + sx * wideOff, sm.y + sy * wideOff, h, 12.1, 2.2, 0.3) &&
+          hullClearsWater(sm.x - sx * wideOff, sm.y - sy * wideOff, h, 12.1, 2.2, 0.3)
+        ) {
+          maxWideDist = distS;
+        } else {
+          wideAlive = false;
         }
       }
     }
+    // Only create a dedicated quay approach spur when a full 24 m two-way corridor clears land & buildings!
+    const useWide = maxWideDist >= 16 && (maxCenterDist - maxWideDist <= 22 || maxWideDist >= 35);
+    if (!useWide) return { canalNode: spineNode, shorePt };
+    const maxSafeDist = maxWideDist;
+    // Re-sample trimmed safe spur polyline
+    const safePts: Vec2[] = [[sn.x, sn.y]];
+    const segCount = Math.max(2, Math.ceil(maxSafeDist / 12));
+    for (let k = 1; k <= segCount; k += 1) {
+      const pSm = alongFlatPolyline(fullFlat, (k / segCount) * maxSafeDist);
+      safePts.push([round1(pSm.x), round1(pSm.y)]);
+    }
+    const quayPt = safePts[safePts.length - 1];
+    if (Math.hypot(quayPt[0] - sn.x, quayPt[1] - sn.y) < 14) return { canalNode: spineNode, shorePt };
+    // Reuse an existing spur node if trimming landed within 25 m of one
+    for (const nid of createdSpurNodes) {
+      if (Math.hypot(keptNodes[nid].x - quayPt[0], keptNodes[nid].y - quayPt[1]) <= 25) {
+        return { canalNode: nid, shorePt };
+      }
+    }
+    const flatSeg = flat(safePts);
+    const len = Math.max(4, polylineLength(safePts));
     const qId = keptNodes.length;
+    createdSpurNodes.add(qId);
     keptNodes.push({ id: qId, x: round1(quayPt[0]), y: round1(quayPt[1]), kind: 'pier', name });
     keptEdges.push({
       id: keptEdges.length,
@@ -1063,14 +1147,14 @@ export function buildCanals(
       b: qId,
       pts: flatSeg,
       length: round1(len),
-      width: wideOk ? 24 : 16,
+      width: useWide ? 24 : 16,
       depth: 4.5,
       clearance: 99,
       speedLimit: 1.95,
-      kind: 'main',
+      kind: useWide ? 'main' : 'rio',
       name: `${name} Approach`,
     });
-    return qId;
+    return { canalNode: qId, shorePt };
   };
 
   /** Place a pier/wharf pontoon in open water beside its canalNode toward the shoreline (<= 14 m, never on land/buildings). */
@@ -1086,7 +1170,7 @@ export function buildCanals(
     for (let step = 2; step <= limit; step += 2) {
       const tx = cn.x + ux * step;
       const ty = cn.y + uy * step;
-      if (isOpenWater(tx, ty, 2.0)) {
+      if (isOpenWater(tx, ty, 1.8)) {
         best = [tx, ty];
       } else {
         break;
@@ -1095,19 +1179,54 @@ export function buildCanals(
     return best;
   };
 
+  /** Connect a shoreline quay-apron street node directly onto the dry embankment beside a pier/wharf
+   *  when the nearest OSM road sits across a wide port apron (e.g. Tronchetto, Santa Marta, San Basilio),
+   *  keeping passenger/freight handoffs co-located on the real dock face (<= 24 m, F32). */
+  const resolveQuayStreetNode = (px: number, py: number): number => {
+    const baseSn = nearestStreetNode(streets, px, py);
+    const sx = streets.nodes[baseSn * 3];
+    const sy = streets.nodes[baseSn * 3 + 1];
+    const d = Math.hypot(sx - px, sy - py);
+    if (d <= 24) return baseSn;
+    const ux = (sx - px) / d;
+    const uy = (sy - py) / d;
+    let landPt: Vec2 | null = null;
+    for (let step = 6; step <= Math.min(44, d - 2); step += 2) {
+      const tx = px + ux * step;
+      const ty = py + uy * step;
+      if (!isOpenWater(tx, ty, 0) && !hitsBuilding(tx, ty, 0.5)) {
+        landPt = [round1(tx), round1(ty)];
+        break;
+      }
+    }
+    if (!landPt) return baseSn;
+    const newId = streets.nodes.length / 3;
+    const elev = elevationAt(landPt[0], landPt[1]);
+    streets.nodes.push(landPt[0], landPt[1], elev);
+    streets.edges.push({
+      a: Math.min(baseSn, newId),
+      b: Math.max(baseSn, newId),
+      length: round1(Math.max(1, Math.hypot(landPt[0] - sx, landPt[1] - sy))),
+      width: 6.0,
+      kind: 'fondamenta',
+      elevation: Math.min(elev, streets.nodes[baseSn * 3 + 2]),
+    });
+    return newId;
+  };
+
   const piers: Pier[] = pierSpecs.map((s) => {
-    const canalNode = resolveQuayCanalNode(s.pt, s.name);
+    const { canalNode, shorePt } = resolveQuayCanalNode(s.pt, s.name);
     const cn = keptNodes[canalNode];
     cn.kind = 'pier';
     cn.name = s.name;
-    const [px, py] = waterSidePontoon(cn, s.pt, 14);
+    const [px, py] = waterSidePontoon(cn, shorePt, 14);
     return {
       id: s.id,
       name: s.name,
       x: round1(px),
       y: round1(py),
       canalNode,
-      streetNode: nearestStreetNode(streets, px, py),
+      streetNode: resolveQuayStreetNode(px, py),
       sestiere: sestiereAt(px, py),
       lines: s.lines,
       berths: s.berths,
@@ -1148,30 +1267,30 @@ export function buildCanals(
 
   // ---- Logistics Wharves (Rive di Carico) & Mainland/Market Hubs --------------------------
   const wharfSpecs: { id: string; name: string; pt: Vec2; kind: Wharf['kind']; berths: number }[] = [
-    { id: 'wharf-tronchetto', name: 'Tronchetto Freight Hub', pt: p(45.4398, 12.3106), kind: 'hub', berths: 6 },
-    { id: 'wharf-santa-marta', name: 'Santa Marta Logistics Dock', pt: p(45.4310, 12.3178), kind: 'hub', berths: 4 },
+    { id: 'wharf-tronchetto', name: 'Tronchetto Freight Hub', pt: p(45.4404, 12.3106), kind: 'hub', berths: 6 },
+    { id: 'wharf-santa-marta', name: 'Santa Marta Logistics Dock', pt: p(45.4314, 12.3178), kind: 'hub', berths: 4 },
     { id: 'wharf-rialto-mercato', name: 'Rialto Mercato Wholesale Riva', pt: p(45.4390, 12.3358), kind: 'market', berths: 4 },
-    { id: 'wharf-san-marco', name: 'Riva San Marco / San Zaccaria', pt: p(45.4332, 12.3422), kind: 'wharf', berths: 3 },
+    { id: 'wharf-san-marco', name: 'Riva San Marco / San Zaccaria', pt: p(45.4333, 12.3422), kind: 'wharf', berths: 3 },
     { id: 'wharf-dorsoduro', name: 'Zattere / San Basilio Wharf', pt: p(45.4296, 12.3248), kind: 'wharf', berths: 3 },
-    { id: 'wharf-cannaregio', name: 'Riva Guglie & Fondamente Nove', pt: p(45.4442, 12.3254), kind: 'wharf', berths: 3 },
-    { id: 'wharf-fondamente-nove', name: 'Fondamente Nove Supply Wharf', pt: p(45.4435, 12.3414), kind: 'wharf', berths: 3 },
+    { id: 'wharf-cannaregio', name: 'Riva Guglie & Fondamente Nove', pt: p(45.4448, 12.3230), kind: 'wharf', berths: 3 },
+    { id: 'wharf-fondamente-nove', name: 'Fondamente Nove Supply Wharf', pt: p(45.4437, 12.3414), kind: 'wharf', berths: 3 },
     { id: 'wharf-castello', name: 'Arsenale / Via Garibaldi Wharf', pt: p(45.4326, 12.3492), kind: 'wharf', berths: 2 },
-    { id: 'wharf-giudecca', name: 'Giudecca Palanca Wharf', pt: p(45.4267, 12.3266), kind: 'wharf', berths: 2 },
+    { id: 'wharf-giudecca', name: 'Giudecca Palanca Wharf', pt: p(45.4266, 12.3266), kind: 'wharf', berths: 2 },
     { id: 'wharf-veritas-san-polo', name: 'Veritas Refuse Wharf (San Polo)', pt: p(45.4368, 12.3347), kind: 'waste', berths: 2 },
     { id: 'wharf-veritas-castello', name: 'Veritas Refuse Wharf (Castello)', pt: p(45.4336, 12.3468), kind: 'waste', berths: 2 },
   ];
 
   const wharves: Wharf[] = wharfSpecs.map((w) => {
-    const canalNode = resolveQuayCanalNode(w.pt, w.name);
+    const { canalNode, shorePt } = resolveQuayCanalNode(w.pt, w.name);
     const cn = keptNodes[canalNode];
-    const [wx, wy] = waterSidePontoon(cn, w.pt, 14);
+    const [wx, wy] = waterSidePontoon(cn, shorePt, 14);
     return {
       id: w.id,
       name: w.name,
       x: round1(wx),
       y: round1(wy),
       canalNode,
-      streetNode: nearestStreetNode(streets, wx, wy),
+      streetNode: resolveQuayStreetNode(wx, wy),
       kind: w.kind,
       sestiere: sestiereAt(wx, wy),
       berths: w.berths,

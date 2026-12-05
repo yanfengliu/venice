@@ -25,29 +25,30 @@ export class WalkNet {
   readonly edgeOccupancy: Int32Array;
   /** Connected component ID per node so we know instantly if a destination needs a boat. */
   readonly component: Int32Array;
-  /** Real rendered bridge span parameters matched to each street bridge edge (arch=0 when outside rendered span). */
-  readonly edgeBridgeArch: Float32Array;
+  /** Real rendered bridge index matched to each street bridge edge (-1 when outside any rendered bridge, F20). */
+  readonly edgeBridgeIdx: Int32Array;
   readonly edgeBridgeBaseZ: Float32Array;
-  readonly edgeBridgeU0: Float32Array;
-  readonly edgeBridgeU1: Float32Array;
+  /** Sorted unique street flood thresholds (`edge.elevation + 0.04`) for exact threshold-regime cache keying (F17). */
+  private readonly floodThresholds: Float64Array;
   private readonly routeCache = new Map<string, number[] | null>();
 
   constructor(streets: Streets) {
     this.streets = streets;
     this.nodeCount = streets.nodes.length / 3;
     const adj: WalkAdjEdge[][] = Array.from({ length: this.nodeCount }, () => []);
+    const threshSet = new Set<number>();
     streets.edges.forEach((edge, edgeIdx) => {
       adj[edge.a].push({ edgeIdx, to: edge.b, edge });
       adj[edge.b].push({ edgeIdx, to: edge.a, edge });
+      if (edge.kind !== 'bridge') threshSet.add(Math.round((edge.elevation + 0.04) * 10_000) / 10_000);
     });
+    this.floodThresholds = Float64Array.from([...threshSet].sort((a, b) => a - b));
     this.adj = adj;
     this.edgeOccupancy = new Int32Array(streets.edges.length);
 
-    // Project every street bridge edge onto its rendered BridgeData span [u0, u1] so walkers match the exact 3D deck (F20)!
-    this.edgeBridgeArch = new Float32Array(streets.edges.length);
+    // Match each street bridge edge to its rendered BridgeData span so `elevationOnEdge` evaluates exact deck bounds (F20)!
+    this.edgeBridgeIdx = new Int32Array(streets.edges.length).fill(-1);
     this.edgeBridgeBaseZ = new Float32Array(streets.edges.length);
-    this.edgeBridgeU0 = new Float32Array(streets.edges.length);
-    this.edgeBridgeU1 = new Float32Array(streets.edges.length);
     for (let i = 0; i < streets.edges.length; i += 1) {
       const e = streets.edges[i];
       if (e.kind !== 'bridge') continue;
@@ -58,24 +59,21 @@ export class WalkNet {
       const mx = (ax + bx) * 0.5;
       const my = (ay + by) * 0.5;
       let bestPerp = Infinity;
-      for (const br of streets.bridges) {
+      for (let bi = 0; bi < streets.bridges.length; bi += 1) {
+        const br = streets.bridges[bi];
         const dx = br.x1 - br.x0;
         const dy = br.y1 - br.y0;
         const len2 = dx * dx + dy * dy;
         if (len2 < 1) continue;
         const um = ((mx - br.x0) * dx + (my - br.y0) * dy) / len2;
-        if (um < -0.05 || um > 1.05) continue;
+        if (um < -0.1 || um > 1.1) continue;
         const cx = br.x0 + dx * um;
         const cy = br.y0 + dy * um;
         const perp = Math.hypot(mx - cx, my - cy);
-        if (perp <= br.width * 0.5 + 3.0 && perp < bestPerp) {
+        if (perp <= br.width * 0.5 + 4.0 && perp < bestPerp) {
           bestPerp = perp;
-          const u0 = Math.max(0, Math.min(1, ((ax - br.x0) * dx + (ay - br.y0) * dy) / len2));
-          const u1 = Math.max(0, Math.min(1, ((bx - br.x0) * dx + (by - br.y0) * dy) / len2));
-          this.edgeBridgeArch[i] = br.arch;
+          this.edgeBridgeIdx[i] = bi;
           this.edgeBridgeBaseZ[i] = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
-          this.edgeBridgeU0[i] = u0;
-          this.edgeBridgeU1[i] = u1;
         }
       }
     }
@@ -176,10 +174,21 @@ export class WalkNet {
     if (startNode === endNode) return [];
     if (!this.sameIsland(startNode, endNode)) return null;
 
-    // Discretize tide to 2 cm bands so crossing any street elevation threshold immediately invalidates cached costs (F17)
-    const tideBand = avoidFlood && lagoonLevelM > 0.78 ? Math.round(lagoonLevelM * 50) : 0;
-    const passBit = tideBand > 0 && passerelleDeployed ? 1 : 0;
-    const cacheKey = `${tideBand}:${passBit}:${startNode}:${endNode}`;
+    // Exact flood-threshold regime index: binary-search how many street edge flood thresholds lie strictly
+    // below `lagoonLevelM` so crossing ANY edge's exact flood threshold ALWAYS invalidates the cache (F17)!
+    let tideRegime = 0;
+    if (avoidFlood && lagoonLevelM > 0.78) {
+      let lo = 0;
+      let hi = this.floodThresholds.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (this.floodThresholds[mid] < lagoonLevelM) lo = mid + 1;
+        else hi = mid;
+      }
+      tideRegime = lo + 1;
+    }
+    const passBit = tideRegime > 0 && passerelleDeployed ? 1 : 0;
+    const cacheKey = `${tideRegime}:${passBit}:${startNode}:${endNode}`;
     const cached = this.routeCache.get(cacheKey);
     if (cached !== undefined) return cached;
 
@@ -245,7 +254,7 @@ export class WalkNet {
       for (const a of this.adj[u]) {
         if (visited[a.to]) continue;
         let cost = a.edge.length;
-        if (tideBand > 0 && this.isEdgeUnprotectedFlood(a.edgeIdx, lagoonLevelM, passerelleDeployed)) {
+        if (tideRegime > 0 && this.isEdgeUnprotectedFlood(a.edgeIdx, lagoonLevelM, passerelleDeployed)) {
           cost *= 2.8;
         }
         const nd = du + cost;
@@ -279,10 +288,24 @@ export class WalkNet {
   elevationOnEdge(edgeIdx: number, t: number, passerelleDeployed = false): number {
     const e = this.streets.edges[edgeIdx];
     const base = this.elev(e.a) * (1 - t) + this.elev(e.b) * t;
-    const arch = this.edgeBridgeArch[edgeIdx];
-    if (e.kind === 'bridge' && arch > 0) {
-      const u = this.edgeBridgeU0[edgeIdx] + (this.edgeBridgeU1[edgeIdx] - this.edgeBridgeU0[edgeIdx]) * t;
-      return this.edgeBridgeBaseZ[edgeIdx] + 0.25 + bridgeArchOffset(u, arch);
+    const bi = this.edgeBridgeIdx[edgeIdx];
+    if (e.kind === 'bridge' && bi !== -1) {
+      const br = this.streets.bridges[bi];
+      const px = this.x(e.a) + (this.x(e.b) - this.x(e.a)) * t;
+      const py = this.y(e.a) + (this.y(e.b) - this.y(e.a)) * t;
+      const dx = br.x1 - br.x0;
+      const dy = br.y1 - br.y0;
+      const len2 = dx * dx + dy * dy;
+      if (len2 >= 1) {
+        const u = ((px - br.x0) * dx + (py - br.y0) * dy) / len2;
+        if (u >= 0 && u <= 1) {
+          const cx = br.x0 + dx * u;
+          const cy = br.y0 + dy * u;
+          if (Math.hypot(px - cx, py - cy) <= br.width * 0.5) {
+            return this.edgeBridgeBaseZ[edgeIdx] + 0.25 + bridgeArchOffset(u, br.arch);
+          }
+        }
+      }
     }
     if (passerelleDeployed && e.passerella) {
       return Math.max(base, PASSERELLE_DECK_M);

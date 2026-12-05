@@ -93,7 +93,7 @@ export class VesselLayer {
       hasFrustum = true;
     }
 
-    const candidates: { inFrustum: boolean; score: number; emitter: WakeEmitter }[] = [];
+    const candidates: { tier: number; score: number; emitter: WakeEmitter }[] = [];
 
     for (const v of vessels) {
       const mesh = this.meshes.get(v.kind);
@@ -111,7 +111,10 @@ export class VesselLayer {
       mesh.setMatrixAt(idx, mat4);
       counts.set(v.kind, idx + 1);
 
-      // Collect directional Kelvin V-wake candidates and strictly prioritize in-frustum craft (F24)
+      // Collect directional Kelvin V-wake candidates with exact 3-tier frustum priority (F24):
+      // Tier 0: wake origin strictly inside camera frustum (100% of visible wake origins always beat off-screen wakes!)
+      // Tier 1: tight actual shader wake trail intersects frustum (center at 0.5*trailLen astern, radius <= 0.55*trailLen)
+      // Tier 2: completely outside frustum
       if (v.groundSpeedMs > 0.8) {
         const dx = Math.cos(v.heading);
         const dy = Math.sin(v.heading);
@@ -121,11 +124,24 @@ export class VesselLayer {
         const camDist = Math.hypot(v.x - camX, v.y - camY);
         const wx = v.x - dx * back;
         const wy = v.y - dy * back;
-        const inFrustum = hasFrustum
-          ? frustum.intersectsSphere(wakeSphere.set(wakeCenter.set(wx - dx * radius, lagoonLevelM, -(wy - dy * radius)), radius * 2.6))
-          : true;
+        let tier = 0;
+        if (hasFrustum) {
+          const originVisible = frustum.containsPoint(wakeCenter.set(wx, lagoonLevelM, -wy));
+          if (originVisible) {
+            tier = 0;
+          } else {
+            // Exact tight sphere covering shader trail: along in [-2, trailLen = 3.4*radius], max half-width = 1.2 + 0.355*trailLen
+            const trailLen = radius * 3.4;
+            const halfSpan = trailLen * 0.5;
+            const tightR = Math.hypot(halfSpan, 1.2 + trailLen * 0.355);
+            const trailVisible = frustum.intersectsSphere(
+              wakeSphere.set(wakeCenter.set(wx - dx * halfSpan, lagoonLevelM, -(wy - dy * halfSpan)), tightR),
+            );
+            tier = trailVisible ? 1 : 2;
+          }
+        }
         candidates.push({
-          inFrustum,
+          tier,
           score: intensity / (1 + camDist / 320),
           emitter: {
             x: wx,
@@ -140,7 +156,7 @@ export class VesselLayer {
     }
 
     candidates.sort((a, b) => {
-      if (a.inFrustum !== b.inFrustum) return a.inFrustum ? -1 : 1;
+      if (a.tier !== b.tier) return a.tier - b.tier;
       return b.score - a.score;
     });
     this.wakes.length = 0;

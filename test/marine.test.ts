@@ -82,6 +82,15 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(sim.marine.actvCompletedByLine.get('4.1') ?? 0).toBe(0);
     expect(sim.marine.actvScheduleCompletionRate('4.1')).toBeLessThan(0.1);
     expect(sim.marine.maxWaitSeconds).toBeGreaterThan(600);
+
+    // F4 (mid-day outage): running 6h normally then blocking Line 4.1 for 6h MUST drop completion well below 95%!
+    const outage = new Sim(layout, { seed: 7, startTime: 5 * 3600 });
+    outage.run(6 * 3600);
+    const origClear = (outage.marine as unknown as { isLaneEntryClear: (v: unknown, de: unknown) => boolean }).isLaneEntryClear.bind(outage.marine);
+    (outage.marine as unknown as { isLaneEntryClear: (v: { line?: string }, de: unknown) => boolean }).isLaneEntryClear = (v, de) =>
+      v.line === '4.1' ? false : origClear(v, de);
+    outage.run(6 * 3600);
+    expect(outage.marine.actvScheduleCompletionRate('4.1')).toBeLessThan(0.7);
   });
 
   it('finishes current edge smoothly when a water-taxi booking is canceled mid-edge so redispatch never jumps (F34)', () => {
@@ -117,10 +126,10 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const dispatched = sim.marine.requestTrackedWaterTaxi(999_002, dest.canalNode, orig.canalNode, 65, sim.tide.lagoonLevelM);
     expect(dispatched).not.toBeNull();
     if (dispatched!.id === taxi!.id) {
-      // Starting on the canal lane from its berth pocket at nodeId stays within local canal width (<= 22 m), never jumping across an entire edge
+      // F34: Redispatching a settled taxi produces 0.00 m instantaneous jump without advancing time, then glides smoothly!
+      expect(Math.hypot(taxi!.x - beforeRedispX, taxi!.y - beforeRedispY)).toBeLessThan(0.01);
       const cn = layout.canals.nodes[taxi!.nodeId];
-      expect(Math.hypot(beforeRedispX - cn.x, beforeRedispY - cn.y)).toBeLessThan(26);
-      expect(Math.hypot(taxi!.x - cn.x, taxi!.y - cn.y)).toBeLessThan(12);
+      expect(Math.hypot(beforeRedispX - cn.x, beforeRedispY - cn.y)).toBeLessThan(35);
     }
     expect(maxStepJump).toBeLessThan(CONFIG.marine.classes.waterTaxi.maxSpeedMs * 3.5);
   });
@@ -199,6 +208,13 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(sim.marine.closedEdgeViolations).toBe(0);
     expect(sim.marine.totalCollisions).toBe(0);
     expect(sim.marine.totalStopsCompleted).toBeGreaterThan(20);
+
+    // F38: Closing Regatta while docked vaporetti hold pre-planned pending routes (seed 7 @ t=1072 s) produces 0 closed-edge entries!
+    const pendingReg = new Sim(layout, { seed: 7, startTime: 5 * 3600 });
+    pendingReg.run(1072);
+    pendingReg.setRegattaClosure(true);
+    pendingReg.run(1200);
+    expect(pendingReg.marine.closedEdgeViolations).toBe(0);
 
     // Fresh closure from start must produce literally zero closed-edge violations
     const fresh = new Sim(layout, { seed: 23, startTime: 10 * 3600 });

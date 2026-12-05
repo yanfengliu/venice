@@ -236,9 +236,29 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     // Roof silhouette
     const roofCol = b.kind === 'warehouse' ? rgb(0x888177) : ROOF_TONES[idx % ROOF_TONES.length];
     if (b.roof === 'spire' || b.kind === 'campanile') {
-      const r = Math.max(2.5, Math.min(rx, ry, 5.5));
-      stone.box(cx, cy, topZ - 4, topZ, r * 2.1, r * 2.1, 0, istrianTrim, istrianTrim);
-      stone.cylinder(cx, cy, topZ, topZ + Math.min(16, r * 3.1), r * 1.15, 0.05, 4, roofCol, rgb(0xe2b859));
+      // Always cap the ENTIRE tower/campanile base footprint so 0 m² is ever left open (F21)
+      fillFlatPolygon(roofs, b.poly, undefined, () => topZ, tint(roofCol, 0.9), 0.06);
+      // Compute exact inscribed radius from (cx, cy) to every polygon edge so belfry & spire stay 100% inside footprint (F21)
+      let rInscribed = Math.min(rx, ry);
+      const pn = b.poly.length;
+      for (let i = 0; i < pn; i += 2) {
+        const j = (i + 2) % pn;
+        const ax = b.poly[i];
+        const ay = b.poly[i + 1];
+        const bx = b.poly[j];
+        const by = b.poly[j + 1];
+        const edx = bx - ax;
+        const edy = by - ay;
+        const l2 = edx * edx + edy * edy;
+        const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((cx - ax) * edx + (cy - ay) * edy) / l2)) : 0;
+        const d = Math.hypot(cx - (ax + edx * t), cy - (ay + edy * t));
+        if (d < rInscribed) rInscribed = d;
+      }
+      if (pointInFlatRing(cx, cy, b.poly) && rInscribed >= 1.5) {
+        const r = Math.min(5.0, rInscribed * 0.65);
+        stone.box(cx, cy, topZ - 3.5, topZ, r * 1.38, r * 1.38, 0, istrianTrim, istrianTrim);
+        stone.cylinder(cx, cy, topZ, topZ + Math.min(16, r * 3.1), r * 0.92, 0.05, 4, roofCol, rgb(0xe2b859));
+      }
     } else if (b.roof === 'dome') {
       fillFlatPolygon(roofs, b.poly, undefined, () => topZ, roofCol, 0.06);
       const r = Math.min(9, Math.max(3.5, Math.min(rx, ry) * 0.55));
@@ -250,13 +270,28 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
       const ridgeLift = Math.min(3.4, Math.max(1.2, Math.min(rx, ry) * 0.28));
       const poly = b.poly;
       const n = poly.length;
-      // Only fan to centroid if footprint is strictly star-shaped from (cx, cy) (zero inverted/outside triangles)
+      // Only fan to centroid if footprint is strictly star-shaped from (cx, cy) AND every fan triangle's interior lies inside poly (F21)
       let starShaped = n <= 24 && pointInFlatRing(cx, cy, poly);
       if (starShaped) {
         for (let i = 0; i < n; i += 2) {
           const j = (i + 2) % n;
-          const cross = (poly[j] - poly[i]) * (cy - poly[i + 1]) - (poly[j + 1] - poly[i + 1]) * (cx - poly[i]);
+          const ax = poly[i];
+          const ay = poly[i + 1];
+          const bx = poly[j];
+          const by = poly[j + 1];
+          const cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
           if (cross <= 1e-4) {
+            starShaped = false;
+            break;
+          }
+          const tcx = (ax + bx + cx) / 3;
+          const tcy = (ay + by + cy) / 3;
+          // Test centroid and nudged midpoints of spokes (ax->cx, bx->cx) strictly inside footprint
+          if (
+            !pointInFlatRing(tcx, tcy, poly) ||
+            !pointInFlatRing((ax + cx) * 0.5 * 0.98 + tcx * 0.02, (ay + cy) * 0.5 * 0.98 + tcy * 0.02, poly) ||
+            !pointInFlatRing((bx + cx) * 0.5 * 0.98 + tcx * 0.02, (by + cy) * 0.5 * 0.98 + tcy * 0.02, poly)
+          ) {
             starShaped = false;
             break;
           }

@@ -2,6 +2,7 @@
 
 import * as THREE from 'three';
 import { elevationAt } from '../shared/sestieri.ts';
+import { CONFIG } from '../sim/config.ts';
 import type { Sim } from '../sim/sim.ts';
 
 export type Selection =
@@ -78,16 +79,53 @@ export function pickEntity(
   let bestDist = 30;
   let bestCamDist = Infinity;
 
-  // 1. Vessels (must be strictly in front of occluding roofs/buildings/bridges along both click ray and LOS, F22)
+  // 1. Vessels (strict 3D ray/hull + LOS occlusion against buildings, bridges and opaque ACTV shelters, F22)
+  const rayOrigin = raycaster.ray.origin;
+  const rayDir = raycaster.ray.direction;
   for (const v of sim.marine.vessels) {
     const h = sim.tide.lagoonLevelM + 1.0;
     const p = screenOf(camera, v.x, v.y, h, w, vh);
     if (!p.onScreen) continue;
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
     if (d >= bestDist) continue;
+    const spec = CONFIG.marine.classes[v.kind];
+    // Transform click ray into vessel-local space and compute exact 3D OBB entry distance when ray hits hull
+    const ox = rayOrigin.x - v.x;
+    const oy = rayOrigin.y - (sim.tide.lagoonLevelM + v.heaveM);
+    const oz = rayOrigin.z - -v.y;
+    const cH = Math.cos(v.heading);
+    const sH = Math.sin(v.heading);
+    // Vessel forward (+l) in Three world is (cos h, 0, -sin h); beam (+b) is (sin h, 0, cos h)
+    const lo = ox * cH - oz * sH;
+    const bo = ox * sH + oz * cH;
+    const ld = rayDir.x * cH - rayDir.z * sH;
+    const bd = rayDir.x * sH + rayDir.z * cH;
+    const hl = spec.lengthM * 0.5;
+    const hb = spec.beamM * 0.5;
+    let tMin = 0.5;
+    let tMax = 20_000;
+    const slab = (o: number, dir: number, loB: number, hiB: number): boolean => {
+      if (Math.abs(dir) < 1e-8) return o >= loB && o <= hiB;
+      let t0 = (loB - o) / dir;
+      let t1 = (hiB - o) / dir;
+      if (t0 > t1) [t0, t1] = [t1, t0];
+      tMin = Math.max(tMin, t0);
+      tMax = Math.min(tMax, t1);
+      return tMax >= tMin;
+    };
+    const rayHitsHull =
+      slab(lo, ld, -hl, hl) &&
+      slab(bo, bd, -hb, hb) &&
+      slab(oy, rayDir.y, -0.5, spec.airDraftM);
     const camDist = worldPt.set(v.x, h, -v.y).distanceTo(camera.position);
-    if (camDist > rayOccluderDist + 0.35) continue;
-    if (isOccluded(camera, v.x, v.y, h, occluders, 0.5)) continue;
+    if (rayHitsHull) {
+      // Clicked directly on the vessel hull: occluder must lie strictly BEHIND the hit point on the hull!
+      if (tMin >= rayOccluderDist - 0.05) continue;
+    } else {
+      // Near-miss pixel: vessel center must sit strictly in front of any occluder on the click ray AND clear LOS!
+      if (camDist >= rayOccluderDist - 0.05) continue;
+      if (isOccluded(camera, v.x, v.y, h, occluders, 0.08)) continue;
+    }
     if (d < bestDist || camDist < bestCamDist) {
       bestDist = d;
       bestCamDist = camDist;

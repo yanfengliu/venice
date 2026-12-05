@@ -40,7 +40,7 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
 
   return {
     group,
-    occluders: [buildings.group, bridges],
+    occluders: [buildings.group, bridges, props.pontoons],
     update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes): void {
       const nightStrength = Math.max(0, Math.min(1, 1 - day * 1.15 + golden * 0.35));
       // Warm Venetian palazzo window lights fade in through golden hour into night

@@ -186,20 +186,26 @@ try {
         const measured = await perfPage.evaluate(
           (ms) =>
             new Promise((done) => {
-              let frames = 0;
               let longest = 0;
               const start = window.performance.now();
-              let last = start;
+              const startRenderFrame = window.__venice.renderInfo().frame;
+              let lastRenderFrame = startRenderFrame;
+              let lastDrawTime = start;
               const tick = (now) => {
-                frames += 1;
-                longest = Math.max(longest, now - last);
-                last = now;
+                const curRenderFrame = window.__venice.renderInfo().frame;
+                if (curRenderFrame > lastRenderFrame) {
+                  longest = Math.max(longest, now - lastDrawTime);
+                  lastDrawTime = now;
+                  lastRenderFrame = curRenderFrame;
+                }
                 if (now - start < ms) requestAnimationFrame(tick);
                 else {
+                  const elapsedMs = Math.max(1, now - start);
+                  const drawnFrames = curRenderFrame - startRenderFrame;
                   const st = JSON.parse(window.render_game_to_text());
                   done({
-                    fps: ((frames - 1) * 1000) / (now - start),
-                    longest,
+                    fps: (drawnFrames * 1000) / elapsedMs,
+                    longest: Math.max(longest, now - lastDrawTime),
                     activePeople: st.activePeople,
                     vesselsUnderway: st.vesselsUnderway,
                     rendered: window.__venice.renderedInstances(),

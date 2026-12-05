@@ -414,6 +414,9 @@ export class EconomySim {
    *  Set `occupyNewRoom=false` for continuing multi-night billing of an already-occupied room. */
   bookHotelNight(hotel: BusinessState, guestBudgetCents: number, marine: MarineSim, occupyNewRoom = true): SaleResult {
     if (hotel.site.kind !== 'hotel') return { ok: false, reason: 'closed', paidCents: 0, taxCents: 0, totalChargedCents: 0 };
+    if (occupyNewRoom && hotel.occupiedRooms >= hotel.site.capacity) {
+      return { ok: false, reason: 'closed', paidCents: 0, taxCents: 0, totalChargedCents: 0 };
+    }
     const roomCents = toCents(hotel.currentPriceEur);
     const taxCents = toCents(CONFIG.economy.hotelCityTaxEur);
     const total = roomCents + taxCents;

@@ -220,6 +220,22 @@ try {
     true,
   );
 
+  // ACTV Vaporetto headway controls: exercise Peak, Reduced and Normal buttons via real clicks (F40)
+  await page.click('[data-headway="peak"]');
+  await page.waitForTimeout(120);
+  const hwPeak = (await page.evaluate(() => JSON.parse(window.render_game_to_text()))).headwayMode;
+  await page.click('[data-headway="reduced"]');
+  await page.waitForTimeout(120);
+  const hwReduced = (await page.evaluate(() => JSON.parse(window.render_game_to_text()))).headwayMode;
+  await page.click('[data-headway="normal"]');
+  await page.waitForTimeout(120);
+  const hwNormal = (await page.evaluate(() => JSON.parse(window.render_game_to_text()))).headwayMode;
+  await check(
+    'ACTV headway buttons switch between Peak, Reduced and Normal service',
+    hwPeak === 'peak' && hwReduced === 'reduced' && hwNormal === 'normal',
+    `${hwPeak} -> ${hwReduced} -> ${hwNormal}`,
+  );
+
   // Policy interventions: Access Fee €20, Strict Anti-Wake, Regatta Rialto Closure, MOSE Raised
   await page.click('[data-mose="raised"]');
   await page.click('[data-fee="20"]');

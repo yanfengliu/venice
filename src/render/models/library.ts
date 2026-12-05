@@ -109,16 +109,25 @@ export function decodeModel(info: ModelInfo, data: ArrayBuffer): Model {
   geometry.setIndex(new THREE.BufferAttribute(index, 1));
   geometry.computeVertexNormals();
   geometry.computeBoundingSphere();
+  geometry.computeBoundingBox();
 
+  const bb = geometry.boundingBox;
+  const minValidTris = Math.max(4, Math.ceil(info.triangles * 0.9));
   if (
     !geometry.boundingSphere ||
+    !bb ||
     !Number.isFinite(geometry.boundingSphere.radius) ||
     geometry.boundingSphere.radius <= 1e-3 ||
-    nonDegenerateTris === 0 ||
+    bb.max.x - bb.min.x <= 0.05 ||
+    bb.max.y - bb.min.y <= 0.05 ||
+    bb.max.z - bb.min.z <= 0.05 ||
+    nonDegenerateTris < minValidTris ||
     totalArea <= 1e-4
   ) {
     geometry.dispose();
-    throw new Error(`Degenerate model geometry in ${info.file}: radius=${geometry.boundingSphere?.radius ?? 0}, area=${totalArea}`);
+    throw new Error(
+      `Corrupt/degenerate model geometry in ${info.file}: validTris=${nonDegenerateTris}/${info.triangles}, radius=${geometry.boundingSphere?.radius ?? 0}, area=${totalArea}`,
+    );
   }
 
   return { info, geometry };

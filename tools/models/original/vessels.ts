@@ -127,16 +127,16 @@ function makeVaporetto(): AuthoredModel {
   b.hull(
     [
       [-11.8, 1.5, 1.85, -0.5, 0.85],
-      [-8.5, 1.85, 2.1, -0.55, 0.9],
-      [6.5, 1.85, 2.1, -0.55, 0.95],
+      [-8.5, 1.85, 2.04, -0.55, 0.9],
+      [6.5, 1.85, 2.04, -0.55, 0.95],
       [10.2, 1.1, 1.55, -0.45, 1.1],
-      [11.9, 0.15, 0.35, -0.2, 1.25],
+      [11.8, 0.15, 0.35, -0.2, 1.25],
     ],
     hullDark,
     deckGrey,
   );
-  // Iconic yellow ACTV livery band
-  b.box(0, 0.72, -1.0, 4.28, 0.28, 18.0, actvYellow);
+  // Iconic yellow ACTV livery band (strictly within beamM = 4.2 m, F1)
+  b.box(0, 0.72, -1.0, 4.14, 0.28, 18.0, actvYellow);
   // Main passenger cabin (mid-aft)
   b.box(0, 1.85, -3.4, 3.65, 1.7, 13.0, cabinWhite);
   // Panoramic passenger windows (glows warm amber at dusk/night)
@@ -168,18 +168,18 @@ function makeGondola(): AuthoredModel {
 
   b.hull(
     [
-      [-5.3, 0.08, 0.14, 0.15, 0.95],
-      [-3.5, 0.42, 0.56, -0.18, 0.48],
-      [0.0, 0.58, 0.72, -0.22, 0.42],
-      [3.5, 0.4, 0.52, -0.18, 0.52],
-      [5.2, 0.08, 0.14, 0.2, 1.05],
+      [-5.25, 0.08, 0.14, 0.15, 0.95],
+      [-3.5, 0.42, 0.54, -0.18, 0.48],
+      [0.0, 0.56, 0.68, -0.22, 0.42],
+      [3.5, 0.4, 0.5, -0.18, 0.52],
+      [5.0, 0.08, 0.14, 0.2, 1.05],
     ],
     black,
     black,
   );
-  // Iconic silver ferro prow comb at +z bow (max Y <= 1.50 m <= 1.55 m airDraftM, F2)
-  b.box(0, 1.18, 5.25, 0.1, 0.54, 0.42, silver);
-  b.box(0, 1.34, 5.45, 0.08, 0.18, 0.55, silver);
+  // Iconic silver ferro prow comb at +z bow (strictly within lengthM = 10.8 m, beamM = 1.4 m, airDraftM = 1.55 m, F1/F2)
+  b.box(0, 1.18, 5.02, 0.1, 0.54, 0.36, silver);
+  b.box(0, 1.34, 5.16, 0.08, 0.18, 0.4, silver);
   // Velvet crimson passenger bench & brass armrests
   b.box(0, 0.52, -0.3, 1.1, 0.38, 2.2, crimson);
   b.box(0, 0.85, -1.25, 1.12, 0.45, 0.3, crimson);
@@ -206,9 +206,9 @@ function makeTraghetto(): AuthoredModel {
   b.hull(
     [
       [-5.6, 0.12, 0.22, 0.1, 0.92],
-      [-3.6, 0.58, 0.76, -0.2, 0.5],
-      [0.0, 0.72, 0.88, -0.24, 0.48],
-      [3.6, 0.55, 0.72, -0.2, 0.52],
+      [-3.6, 0.58, 0.74, -0.2, 0.5],
+      [0.0, 0.7, 0.83, -0.24, 0.48],
+      [3.6, 0.55, 0.7, -0.2, 0.52],
       [5.6, 0.12, 0.22, 0.15, 0.98],
     ],
     black,
@@ -236,10 +236,10 @@ function makeWaterTaxi(): AuthoredModel {
 
   b.hull(
     [
-      [-4.5, 0.9, 1.1, -0.35, 0.72],
-      [-1.0, 1.0, 1.16, -0.38, 0.78],
+      [-4.5, 0.9, 1.08, -0.35, 0.72],
+      [-1.0, 0.98, 1.12, -0.38, 0.78],
       [2.6, 0.72, 0.92, -0.32, 0.88],
-      [4.6, 0.1, 0.22, -0.1, 0.98],
+      [4.55, 0.1, 0.22, -0.1, 0.98],
     ],
     hullWhite,
     mahogany,

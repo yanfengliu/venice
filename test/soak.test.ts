@@ -113,6 +113,18 @@ describe('24-hour integrated Venice city soak', async () => {
     expect(sim.people.totalHotelCheckinsLive).toBeGreaterThan(50);
     expect(sim.people.totalHotelCheckouts).toBeGreaterThan(50);
     expect(sim.people.totalHotelRollovers).toBeGreaterThan(50);
+    // F12: zero over-capacity hotels, zero live check-ins lacking checkoutHour, zero unpaid continuing rooms!
+    for (const h of sim.economy.businesses) {
+      if (h.site.kind === 'hotel') expect(h.occupiedRooms).toBeLessThanOrEqual(h.site.capacity);
+    }
+    const unpaidContinuing = sim.people.people.filter(
+      (p) =>
+        p.role === 'overnight' &&
+        p.homeHotelId !== null &&
+        p.hotelNightPaidDay < 1 &&
+        !(p.checkoutHour !== null && p.checkoutDay <= 1),
+    );
+    expect(unpaidContinuing.length).toBe(0);
     expect(endHotelRev).toBeGreaterThan(t0HotelRev + 200_000);
     expect(sim.economy.hotelTaxRevenueCents).toBeGreaterThan(t0HotelTax + 10_000);
     expect(sim.economy.hotelTaxRevenueEur).toBeGreaterThan(500);

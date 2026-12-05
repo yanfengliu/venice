@@ -238,12 +238,20 @@ describe('Venice economy, logistics and human behavior', async () => {
     const countFlood = (p: readonly number[]) => p.filter((e) => walk.isEdgeUnprotectedFlood(e, 1.35, false)).length;
     expect(countFlood(floodPath!)).toBeLessThanOrEqual(countFlood(dryPath!));
 
-    // F17 (2 cm tide-band cache resolution): querying 1606->1611 at 0.91 m then 0.99 m MUST NOT return stale 0.91 m route!
-    const p91 = walk.findPath(1606, 1611, true, 0.91, true);
-    const p99 = walk.findPath(1606, 1611, true, 0.99, true);
-    expect(p91).not.toBeNull();
-    expect(p99).not.toBeNull();
-    expect(p99).not.toEqual(p91);
+    // F17 (exact flood-threshold cache invalidation): crossing ANY street flood threshold by 1 mm MUST invalidate cached route!
+    let threshTested = false;
+    for (let ei = 0; ei < layout.streets.edges.length && !threshTested; ei += 1) {
+      const e = layout.streets.edges[ei];
+      if (e.kind === 'bridge' || e.passerella) continue;
+      const t = e.elevation + 0.04;
+      if (t <= 0.85 || t >= 1.35) continue;
+      const below = walk.findPath(e.a, e.b, true, t - 0.001, true);
+      const above = walk.findPath(e.a, e.b, true, t + 0.001, true);
+      if (below && above && below.length === 1 && below[0] === ei && (above.length !== 1 || above[0] !== ei)) {
+        threshTested = true;
+      }
+    }
+    expect(threshTested).toBe(true);
 
     // F20: Ponte di Rialto walking elevation matches rendered arch (> 6.5 m) and deployed passerelle lifts to 1.48 m
     const rialtoBr = layout.streets.bridges.find((b) => b.style === 'rialto')!;
@@ -272,6 +280,22 @@ describe('Venice economy, logistics and human behavior', async () => {
 
     // F18: two-pass crowd occupancy gives symmetric order-independent walking speeds on a shared crowded edge
     const sim = new Sim(layout, { seed: 31, startTime: 10 * 3600 });
+    // F7: every stock-using business across ALL islands (Centro Storico, Giudecca, Tronchetto) has >= 1 seeded porter on its walking component!
+    const porterComps = new Set(
+      sim.people.people.filter((p) => p.role === 'porter').map((p) => sim.people.walkNet.component[p.nodeId]),
+    );
+    for (const b of sim.economy.businesses) {
+      if (b.site.kind === 'museum' || b.site.kind === 'hospital') continue;
+      expect(porterComps.has(sim.people.walkNet.component[b.site.streetNode]), `${b.site.id} has local porter`).toBe(true);
+    }
+    // F12: hotel booking transaction atomically enforces room capacity (never pushes Danieli 64 -> 65!)
+    const danieli = sim.economy.byId.get('hotel-danieli')!;
+    const prevOcc = danieli.occupiedRooms;
+    danieli.occupiedRooms = danieli.site.capacity;
+    const overBook = sim.economy.bookHotelNight(danieli, 999_999, sim.marine, true);
+    expect(overBook.ok).toBe(false);
+    expect(danieli.occupiedRooms).toBe(danieli.site.capacity);
+    danieli.occupiedRooms = prevOcc;
     sim.run(180);
     const narrowIdx = layout.streets.edges.findIndex((e) => e.kind === 'calle' && e.length >= 18 && e.width <= 3.5);
     expect(narrowIdx).toBeGreaterThanOrEqual(0);
@@ -371,5 +395,20 @@ describe('Venice economy, logistics and human behavior', async () => {
     boat.route.reverse();
     expect(a.checksum()).not.toBe(baseBoat);
     boat.route.reverse();
+
+    // F39: mutating a guest's scheduled checkoutHour or reversing an ACTV stop itinerary MUST change checksum!
+    const guest = a.people.people.find((p) => p.role === 'overnight' && p.checkoutHour !== null)!;
+    expect(guest).toBeDefined();
+    const baseGuest = a.checksum();
+    const origCo = guest.checkoutHour;
+    guest.checkoutHour = origCo === 9.0 ? 10.5 : 9.0;
+    expect(a.checksum()).not.toBe(baseGuest);
+    guest.checkoutHour = origCo;
+
+    const vap = a.marine.vessels.find((v) => v.kind === 'vaporetto' && v.stopIds.length > 2)!;
+    const baseStops = a.checksum();
+    vap.stopIds.reverse();
+    expect(a.checksum()).not.toBe(baseStops);
+    vap.stopIds.reverse();
   });
 });

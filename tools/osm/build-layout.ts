@@ -45,7 +45,7 @@ const writeSection = (section: string, data: unknown): void => {
 };
 
 const land = buildLand(osm, manifest.bbox, log('land'));
-const streets = buildStreets(osm, land.bounds, land.passerelle, log('streets'));
+const streets = buildStreets(osm, land, log('streets'));
 // Sync rendered Acqua Alta passerelle planks directly onto every passerella-tagged street edge
 // so 100% of protected pedestrian links physically run on top of a rendered wooden walkway (F20).
 for (const e of streets.edges) {

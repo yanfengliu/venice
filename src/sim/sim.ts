@@ -65,7 +65,14 @@ export class Sim {
       onLog: (text) => this.log(text),
     };
 
-    this.marine = new MarineSim(layout.canals, this.rng.fork('marine'), this.tide.lagoonLevelM, marineCb);
+    this.marine = new MarineSim(
+      layout.canals,
+      this.rng.fork('marine'),
+      this.tide.lagoonLevelM,
+      marineCb,
+      layout.land,
+      layout.buildings,
+    );
     this.people = new PeopleSim(layout, this.rng.fork('people'), this.economy, this.marine, this.secondsOfDay);
     peopleRef = this.people;
   }

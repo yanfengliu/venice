@@ -260,6 +260,7 @@ async function start(): Promise<void> {
       stopsCompleted: sim.marine.totalStopsCompleted,
       cargoCratesDelivered: sim.marine.totalCargoCratesDelivered,
       closedCanalEdges: sim.marine.closedEdges.size,
+      headwayMode: sim.marine.headwayMode,
       speedEnforcement: sim.marine.speedEnforcement,
       wakeEnergy: Math.round(sim.marine.totalWakeEnergy * 10) / 10,
       activePeople: sim.people.people.length,
@@ -279,6 +280,7 @@ async function start(): Promise<void> {
     const secs = Math.max(0, ms / 1000);
     sim.run(secs);
     animSeconds += secs;
+    stage.renderer.shadowMap.needsUpdate = true;
   };
   window.__venice = {
     ready: true,
@@ -311,6 +313,7 @@ async function start(): Promise<void> {
       return rc.intersectObjects(world.occluders, true).length === 0;
     },
     renderInfo: () => ({
+      frame: stage.renderer.info.render.frame,
       calls: stage.renderer.info.render.calls,
       triangles: stage.renderer.info.render.triangles,
     }),
