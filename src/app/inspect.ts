@@ -65,13 +65,14 @@ export function pickEntity(
   vesselGroup?: THREE.Object3D,
 ): Selection | null {
   camera.updateMatrixWorld();
+  // Always construct the exact click ray first so occlusion, vessels, pedestrians and businesses share one ray (F22)
+  ndc.set((clientX / Math.max(1, w)) * 2 - 1, -(clientY / Math.max(1, vh)) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  raycaster.near = 0.5;
+  raycaster.far = 20_000;
   // Measure scene occlusion along the actual click ray so roofs/walls block hidden boats/people behind them
   let rayOccluderDist = Infinity;
   if (occluders.length > 0) {
-    ndc.set((clientX / Math.max(1, w)) * 2 - 1, -(clientY / Math.max(1, vh)) * 2 + 1);
-    raycaster.setFromCamera(ndc, camera);
-    raycaster.near = 0.5;
-    raycaster.far = 20_000;
     const hits = raycaster.intersectObjects(occluders, true);
     if (hits.length > 0) rayOccluderDist = hits[0].distance;
   }
@@ -86,12 +87,6 @@ export function pickEntity(
   const exactHitDistByVessel = new Map<number, number>();
   let directMeshPick: { id: number; dist: number } | null = null;
   if (vesselGroup && w > 0 && vh > 0) {
-    if (occluders.length === 0) {
-      ndc.set((clientX / Math.max(1, w)) * 2 - 1, -(clientY / Math.max(1, vh)) * 2 + 1);
-      raycaster.setFromCamera(ndc, camera);
-      raycaster.near = 0.5;
-      raycaster.far = 20_000;
-    }
     const vHits = raycaster.intersectObject(vesselGroup, true);
     for (const hit of vHits) {
       const ids = hit.object.userData?.vesselIds as number[] | undefined;
@@ -170,7 +165,7 @@ export function pickEntity(
   }
   if (best) return best;
 
-  // 2. Active pedestrians & handcart porters (also occlusion-checked)
+  // 2. Active pedestrians & handcart porters (strict 3D ray-capsule + façade occlusion check, F22)
   bestDist = 20;
   bestCamDist = Infinity;
   for (const person of sim.people.people) {
@@ -180,8 +175,30 @@ export function pickEntity(
     if (!p.onScreen) continue;
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
     if (d >= bestDist) continue;
+    // Test actual 3D ray intersection against the pedestrian's body capsule (1.15 m porter / 0.85 m walker)
+    const r = person.role === 'porter' ? 1.15 : 0.85;
+    let pMin = 0.5;
+    let pMax = 20_000;
+    const pSlab = (o: number, dir: number, loB: number, hiB: number): boolean => {
+      if (Math.abs(dir) < 1e-8) return o >= loB && o <= hiB;
+      let t0 = (loB - o) / dir;
+      let t1 = (hiB - o) / dir;
+      if (t0 > t1) [t0, t1] = [t1, t0];
+      pMin = Math.max(pMin, t0);
+      pMax = Math.min(pMax, t1);
+      return pMax >= pMin;
+    };
+    const rayHitsPerson =
+      pSlab(rayOrigin.x - person.x, rayDir.x, -r, r) &&
+      pSlab(rayOrigin.y - person.z, rayDir.y, -0.1, 2.2) &&
+      pSlab(rayOrigin.z - -person.y, rayDir.z, -r, r);
     const camDist = worldPt.set(person.x, h, -person.y).distanceTo(camera.position);
-    if (camDist > rayOccluderDist + 0.5) continue;
+    if (rayHitsPerson) {
+      if (pMin >= rayOccluderDist - 0.05) continue;
+    } else {
+      // Never accept a distant screen-space near-miss when the click ray actually struck an opaque building/bridge façade (F22)!
+      if (rayOccluderDist < Infinity || exactHitDistByVessel.size > 0) continue;
+    }
     if (isOccluded(camera, person.x, person.y, h, occluders, 0.5)) continue;
     bestDist = d;
     bestCamDist = camDist;
@@ -189,7 +206,9 @@ export function pickEntity(
   }
   if (best) return best;
 
-  // 3. Real Venetian businesses (closest visible storefront/building to click ray)
+  // 3. Real Venetian businesses (closest visible storefront/building actually struck by the click ray)
+  const hitWorldX = rayOccluderDist < Infinity ? rayOrigin.x + rayDir.x * rayOccluderDist : 0;
+  const hitWorldY = rayOccluderDist < Infinity ? -(rayOrigin.z + rayDir.z * rayOccluderDist) : 0;
   bestDist = 28;
   bestCamDist = Infinity;
   for (const b of sim.economy.businesses) {
@@ -197,13 +216,18 @@ export function pickEntity(
     const p = screenOf(camera, b.site.x, b.site.y, h, w, vh);
     if (!p.onScreen) continue;
     const d = Math.hypot(p.sx - clientX, p.sy - clientY);
+    if (d >= bestDist) continue;
     const camDist = worldPt.set(b.site.x, h, -b.site.y).distanceTo(camera.position);
-    if (camDist > rayOccluderDist + 24.0) continue;
-    if (d < bestDist) {
-      bestDist = d;
-      bestCamDist = camDist;
-      best = { kind: 'business', id: b.site.id };
+    if (rayOccluderDist < Infinity) {
+      // Only select a business if the struck façade actually belongs to that business's building (<= 20 m in 3D, F22)
+      if (Math.hypot(hitWorldX - b.site.x, hitWorldY - b.site.y) > 20) continue;
+    } else if (exactHitDistByVessel.size > 0) {
+      continue;
     }
+    if (camDist > rayOccluderDist + 24.0) continue;
+    bestDist = d;
+    bestCamDist = camDist;
+    best = { kind: 'business', id: b.site.id };
   }
   return best;
 }

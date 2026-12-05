@@ -190,8 +190,10 @@ export type LandmarkId =
   | 'arsenale';
 
 export interface BuildingData {
-  /** Flat [x0, y0, ...] outer ring. */
+  /** Flat [x0, y0, ...] counter-clockwise outer ring. */
   poly: number[];
+  /** Optional flat clockwise inner courtyard hole rings. */
+  holes?: number[][];
   /** Eave height in metres. */
   h: number;
   roof: RoofKind;

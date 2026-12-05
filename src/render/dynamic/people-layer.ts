@@ -3,8 +3,9 @@
 // across alleys and arched bridges in just two WebGL draw calls.
 
 import * as THREE from 'three';
-import { pointInFlatRing } from '../../shared/geo.ts';
+import { bridgeArchOffset, pointInFlatRing } from '../../shared/geo.ts';
 import type { Layout } from '../../shared/layout.ts';
+import { elevationAt } from '../../shared/sestieri.ts';
 import type { Person } from '../../sim/people/people.ts';
 import { flatModelMaterial, paintedSlotMaterial, type Models } from '../models/library.ts';
 
@@ -28,15 +29,19 @@ interface PolyBox {
 interface CachedPose {
   px: number;
   py: number;
+  pz: number;
   ph: number;
   s: number;
   moving: boolean;
   hasCart: boolean;
   rx: number;
   ry: number;
+  rz: number;
   cx: number;
   cy: number;
+  cz: number;
   ch: number;
+  seenTick: number;
 }
 
 const GRID_CELL = 80;
@@ -101,6 +106,8 @@ interface BridgeRect {
   dy: number;
   len: number;
   halfW: number;
+  baseZ: number;
+  arch: number;
   minX: number;
   maxX: number;
   minY: number;
@@ -138,6 +145,7 @@ export class PeopleLayer {
   private readonly cartVerts: number[] = [];
   /** Exact pose cache keyed by person id so stationary/same-tick frames skip polygon queries (R22). */
   private readonly poseCache = new Map<number, CachedPose>();
+  private frameTick = 0;
 
   constructor(models: Models, layout?: Layout) {
     this.group.name = 'venice-people-and-carts';
@@ -193,6 +201,7 @@ export class PeopleLayer {
         const len = Math.hypot(dx, dy);
         if (len < 1) continue;
         const halfW = br.width * 0.5;
+        const baseZ = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
         addBoxToGrid(this.bridgeGrid, {
           x0: br.x0,
           y0: br.y0,
@@ -200,6 +209,8 @@ export class PeopleLayer {
           dy,
           len,
           halfW,
+          baseZ,
+          arch: br.arch,
           minX: Math.min(br.x0, br.x1) - halfW,
           maxX: Math.max(br.x0, br.x1) + halfW,
           minY: Math.min(br.y0, br.y1) - halfW,
@@ -271,7 +282,7 @@ export class PeopleLayer {
     return { people: this.peopleMesh?.count ?? 0, carts: this.cartMesh?.count ?? 0 };
   }
 
-  /** Return true iff `(x, y)` sits on solid stone pavement or a rendered square-ended bridge deck (F32). */
+  /** Return true iff `(x, y)` sits strictly inside solid stone pavement or a rendered bridge deck (2 cm Float32 margin, F32). */
   private isSupportedPoint(x: number, y: number): boolean {
     if (!this.hasSupportIndex) return true;
     const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
@@ -281,9 +292,9 @@ export class PeopleLayer {
         const br = bList[i];
         if (x < br.minX || x > br.maxX || y < br.minY || y > br.maxY) continue;
         const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
-        if (proj < 0 || proj > br.len) continue;
+        if (proj < 0.02 || proj > br.len - 0.02) continue;
         const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
-        if (perp <= br.halfW) return true;
+        if (perp <= br.halfW - 0.02) return true;
       }
     }
     const iList = this.islandGrid.get(key);
@@ -348,8 +359,59 @@ export class PeopleLayer {
     return true;
   }
 
+  /** Exact rendered bridge deck top elevation at `(x, y)`, or `-Infinity` if outside all bridge decks (F32). */
+  private deckZAt(x: number, y: number): number {
+    if (!this.hasSupportIndex) return -Infinity;
+    const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
+    const bList = this.bridgeGrid.get(key);
+    if (!bList) return -Infinity;
+    let best = -Infinity;
+    for (let i = 0; i < bList.length; i += 1) {
+      const br = bList[i];
+      if (x < br.minX - 0.05 || x > br.maxX + 0.05 || y < br.minY - 0.05 || y > br.maxY + 0.05) continue;
+      const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
+      if (proj < -0.02 || proj > br.len + 0.02) continue;
+      const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
+      if (perp <= br.halfW + 0.05) {
+        const u = Math.max(0, Math.min(1, proj / br.len));
+        const z = br.baseZ + 0.25 + bridgeArchOffset(u, br.arch);
+        if (z > best) best = z;
+      }
+    }
+    return best;
+  }
+
+  /** Compute vertical support height across center and ALL low shoe/wheel vertices so laterally shifted people
+   *  and pushed handcarts ALWAYS rest strictly on top of any rendered bridge deck (never below deck, F32). */
+  private surfaceZForModel(
+    wx: number,
+    wy: number,
+    heading: number,
+    s: number,
+    verts: readonly number[],
+    fallbackZ: number,
+  ): number {
+    if (!this.hasSupportIndex) return fallbackZ;
+    let bestDeck = this.deckZAt(wx, wy);
+    const theta = heading + Math.PI / 2;
+    const cT = Math.cos(theta);
+    const sT = Math.sin(theta);
+    for (let i = 0; i < verts.length; i += 2) {
+      const lx = verts[i] * s;
+      const lz = verts[i + 1] * s;
+      const d = this.deckZAt(wx + lx * cT + lz * sT, wy + lx * sT - lz * cT);
+      if (d > bestDeck) bestDeck = d;
+    }
+    if (bestDeck > -Infinity) return bestDeck;
+    // If unshifted pose was high on a bridge (> passerelle 1.48 m) and model shifted onto stone pavement, seat on pavement
+    if (fallbackZ > 1.5) return elevationAt(wx, wy);
+    return fallbackZ;
+  }
+
   update(people: readonly Person[], animSeconds: number): void {
     if (!this.peopleMesh) return;
+    this.frameTick += 1;
+    const tick = this.frameTick;
     let pCount = 0;
     let cCount = 0;
 
@@ -369,8 +431,10 @@ export class PeopleLayer {
 
       let rx = p.x;
       let ry = p.y;
+      let rz = p.z;
       let cx = 0;
       let cy = 0;
+      let cz = p.z;
       let ch = p.heading;
 
       const cached = this.poseCache.get(p.id);
@@ -378,6 +442,7 @@ export class PeopleLayer {
         cached &&
         cached.px === p.x &&
         cached.py === p.y &&
+        cached.pz === p.z &&
         cached.ph === p.heading &&
         cached.s === s &&
         cached.moving === moving &&
@@ -385,9 +450,12 @@ export class PeopleLayer {
       ) {
         rx = cached.rx;
         ry = cached.ry;
+        rz = cached.rz;
         cx = cached.cx;
         cy = cached.cy;
+        cz = cached.cz;
         ch = cached.ch;
+        cached.seenTick = tick;
       } else {
         // Subtle lateral jitter so walking crowds spread across calle width, strictly clamped onto solid stone / bridges
         // so neither the rendered center nor ANY decoded shoe-sole vertex EVER hangs over open canal water (F32)!
@@ -417,6 +485,8 @@ export class PeopleLayer {
             }
           }
         }
+        rz = this.surfaceZForModel(rx, ry, p.heading, s, this.shoeVerts, p.z);
+        cz = rz;
         if (wantsCart) {
           const cs = 1.2;
           cx = rx + Math.cos(p.heading) * 1.15;
@@ -458,32 +528,41 @@ export class PeopleLayer {
               }
             }
           }
+          cz = this.surfaceZForModel(cx, cy, ch, cs, this.cartVerts, rz);
         }
         if (cached) {
           cached.px = p.x;
           cached.py = p.y;
+          cached.pz = p.z;
           cached.ph = p.heading;
           cached.s = s;
           cached.moving = moving;
           cached.hasCart = wantsCart;
           cached.rx = rx;
           cached.ry = ry;
+          cached.rz = rz;
           cached.cx = cx;
           cached.cy = cy;
+          cached.cz = cz;
           cached.ch = ch;
+          cached.seenTick = tick;
         } else {
           this.poseCache.set(p.id, {
             px: p.x,
             py: p.y,
+            pz: p.z,
             ph: p.heading,
             s,
             moving,
             hasCart: wantsCart,
             rx,
             ry,
+            rz,
             cx,
             cy,
+            cz,
             ch,
+            seenTick: tick,
           });
         }
       }
@@ -491,22 +570,29 @@ export class PeopleLayer {
 
       scale.set(s, s, s);
       quat.setFromAxisAngle(yAxis, p.heading + Math.PI / 2);
-      pos.set(rx, p.z + strideBob, -ry);
+      pos.set(rx, rz + strideBob, -ry);
       mat4.compose(pos, quat, scale);
       this.peopleMesh.setMatrixAt(pCount, mat4);
       this.peopleMesh.setColorAt(pCount, col.setHex(OUTFIT_HEX[p.outfit % OUTFIT_HEX.length]));
       pCount += 1;
 
       // Draw a loaded Venetian handcart (carrello) rolled ahead of active porters with EVERY decoded wheel/chassis
-      // vertex verified on solid stone or rendered bridge decks (F32)!
+      // vertex verified both horizontally and vertically on solid stone or rendered bridge decks (F32)!
       if (wantsCart && this.cartMesh && cCount < this.maxCarts) {
         const cs = 1.2;
         scale.set(cs, cs, cs);
         quat.setFromAxisAngle(yAxis, ch + Math.PI / 2);
-        pos.set(cx, p.z, -cy);
+        pos.set(cx, cz, -cy);
         mat4.compose(pos, quat, scale);
         this.cartMesh.setMatrixAt(cCount, mat4);
         cCount += 1;
+      }
+    }
+
+    // Prune departed / boarded person IDs so poseCache never retains stale entries over long runs (F32)
+    if (this.poseCache.size > pCount) {
+      for (const [id, entry] of this.poseCache) {
+        if (entry.seenTick !== tick) this.poseCache.delete(id);
       }
     }
 

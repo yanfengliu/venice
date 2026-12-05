@@ -132,6 +132,7 @@ export function buildPlaces(
     maxX: number;
     maxY: number;
     poly: readonly number[];
+    holes?: readonly (readonly number[])[];
   }
   const bldgBoxes: BldgBox[] = [];
   const bldgGrid = new Map<string, BldgBox[]>();
@@ -149,7 +150,7 @@ export function buildPlaces(
       if (py < minY) minY = py;
       if (py > maxY) maxY = py;
     }
-    const bb: BldgBox = { idx: i, minX, minY, maxX, maxY, poly };
+    const bb: BldgBox = { idx: i, minX, minY, maxX, maxY, poly, holes: buildings[i].holes };
     bldgBoxes.push(bb);
     for (let gx = Math.floor(minX / BCELL); gx <= Math.floor(maxX / BCELL); gx += 1) {
       for (let gy = Math.floor(minY / BCELL); gy <= Math.floor(maxY / BCELL); gy += 1) {
@@ -164,6 +165,19 @@ export function buildPlaces(
     }
   }
   const bldgAt = (x: number, y: number): number => {
+    const arr = bldgGrid.get(`${Math.floor(x / BCELL)},${Math.floor(y / BCELL)}`);
+    if (!arr) return -1;
+    for (let i = 0; i < arr.length; i += 1) {
+      const bb = arr[i];
+      if (x < bb.minX || x > bb.maxX || y < bb.minY || y > bb.maxY) continue;
+      if (!pointInFlatRing(x, y, bb.poly)) continue;
+      if (bb.holes?.some((h) => pointInFlatRing(x, y, h))) continue;
+      return bb.idx;
+    }
+    return -1;
+  };
+  /** Outer-ring check (excluding interior courtyards) so street freight doors sit on public streets outside every building block (F7). */
+  const bldgOuterAt = (x: number, y: number): number => {
     const arr = bldgGrid.get(`${Math.floor(x / BCELL)},${Math.floor(y / BCELL)}`);
     if (!arr) return -1;
     for (let i = 0; i < arr.length; i += 1) {
@@ -264,11 +278,15 @@ export function buildPlaces(
     isOnLand(x, y) && isOnLand(x + pad, y) && isOnLand(x - pad, y) && isOnLand(x, y + pad) && isOnLand(x, y - pad);
 
   const landStreetMask = new Uint8Array(streets.nodes.length / 3);
+  const anyLandStreetMask = new Uint8Array(streets.nodes.length / 3);
   for (let i = 0; i < landStreetMask.length; i += 1) {
     const nx = streets.nodes[i * 3];
     const ny = streets.nodes[i * 3 + 1];
-    // Street door nodes must sit strictly on solid stone ground AND outside every building footprint (F7)
-    if (isSolidLand(nx, ny, 0.5) && bldgAt(nx, ny) === -1) landStreetMask[i] = 1;
+    // Street door nodes must sit strictly on solid stone ground AND outside every building footprint/courtyard (F7)
+    if (bldgOuterAt(nx, ny) === -1 && isOnLand(nx, ny)) {
+      anyLandStreetMask[i] = 1;
+      if (isSolidLand(nx, ny, 0.5)) landStreetMask[i] = 1;
+    }
   }
 
   const p = (lat: number, lon: number): Vec2 => project(lat, lon);
@@ -308,13 +326,26 @@ export function buildPlaces(
       }
       return true;
     };
+    const compFilter = needsFreight && wharfComps.size > 0 ? wharfComps : undefined;
+    const solidDoor = nearestStreetNode(
+      streets,
+      x,
+      y,
+      compFilter,
+      streetComp,
+      landStreetMask,
+      clearAccess,
+      65.1,
+    );
+    if (solidDoor !== -1) return solidDoor;
+    // Allow genuine waterfront fondamenta street nodes (strictly on solid land & outside all buildings, e.g. Campo S. Maria del Giglio at Gritti Palace, F7)
     return nearestStreetNode(
       streets,
       x,
       y,
-      needsFreight && wharfComps.size > 0 ? wharfComps : undefined,
+      compFilter,
       streetComp,
-      landStreetMask,
+      anyLandStreetMask,
       clearAccess,
       65.1,
     );
@@ -350,8 +381,10 @@ export function buildPlaces(
       }
       if (!found) return false;
     }
+    const origBldg = receivingBldg(x, y);
     let streetNode = findClearDoorFor(x, y, needsFreight);
     // For iconic Venetian landmarks whose nominal point lies behind a courtyard wall, nudge <= 22 m to the street-facing side
+    // WITHOUT ever migrating out of the landmark's original OSM building footprint (F7)!
     if (streetNode === -1 && isIconic) {
       let bestDoor = -1;
       let bestX = x;
@@ -363,6 +396,7 @@ export function buildPlaces(
           const tx = rawX + Math.cos(ang) * r;
           const ty = rawY + Math.sin(ang) * r;
           if (!isSolidLand(tx, ty, 0.5)) continue;
+          if (origBldg !== -1 && receivingBldg(tx, ty) !== origBldg) continue;
           const candDoor = findClearDoorFor(tx, ty, needsFreight);
           if (candDoor === -1) continue;
           const sc = r + Math.hypot(streets.nodes[candDoor * 3] - tx, streets.nodes[candDoor * 3 + 1] - ty) * 0.25;
@@ -381,7 +415,7 @@ export function buildPlaces(
         streetNode = bestDoor;
       }
     }
-    if (streetNode === -1 || !landStreetMask[streetNode]) return false;
+    if (streetNode === -1 || !anyLandStreetMask[streetNode]) return false;
     const doorDist = Math.hypot(streets.nodes[streetNode * 3] - x, streets.nodes[streetNode * 3 + 1] - y);
     if (doorDist > 65) return false;
     const wharfId = nearestWharfIdOnComponent(canals, x, y, streetComp[streetNode], streetComp);
@@ -410,7 +444,7 @@ export function buildPlaces(
     { id: 'peggy-guggenheim', name: 'Collezione Peggy Guggenheim', kind: 'museum', pt: p(45.4309, 12.3315), capacity: 100, tier: 2 },
     { id: 'ospedale-civile', name: 'Ospedale Civile SS. Giovanni e Paolo', kind: 'hospital', pt: p(45.4404, 12.3435), capacity: 120, tier: 1 },
     { id: 'hotel-danieli', name: 'Hotel Danieli', kind: 'hotel', pt: p(45.4336, 12.3422), capacity: 64, tier: 3 },
-    { id: 'hotel-gritti', name: 'The Gritti Palace', kind: 'hotel', pt: p(45.4318, 12.3333), capacity: 48, tier: 3 },
+    { id: 'hotel-gritti', name: 'The Gritti Palace', kind: 'hotel', pt: p(45.4316384, 12.3331068), capacity: 48, tier: 3 },
   ];
   for (const ic of iconic) addBiz(ic.id, ic.name, ic.kind, ic.pt[0], ic.pt[1], ic.capacity, ic.tier, true);
 

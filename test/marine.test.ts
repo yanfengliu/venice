@@ -16,20 +16,43 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const prevY = sim.marine.vessels.map((v) => v.y);
     const prevState = sim.marine.vessels.map((v) => v.state);
     let maxWaitJumpExcess = 0;
+    let maxDockArrJumpExcess = 0;
+    let zeroSpdMoves = 0;
+    let dryDocked = 0;
+    let maxPierDist = 0;
+    // All 82 spawned vessels must start in verified open-water, bridge-clear single-row berth slots (F0)
+    expect(sim.marine.vessels.filter((v) => v.berthSlotId === -1).length).toBe(0);
     for (let s = 0; s < 24 * 3600; s += 1) {
       sim.step();
       for (let i = 0; i < sim.marine.vessels.length; i += 1) {
         const v = sim.marine.vessels[i];
-        const isWaitOrIdleLaunch =
+        const spec = specFor(v.kind);
+        const d = Math.hypot(v.x - prevX[i], v.y - prevY[i]);
+        const cap = spec.maxSpeedMs + 0.05;
+        const isWaitOrLaunch =
           prevState[i] === 'waiting-berth' ||
           prevState[i] === 'waiting-rio' ||
           v.state === 'waiting-berth' ||
           v.state === 'waiting-rio' ||
-          (prevState[i] === 'idle' && v.state === 'underway');
-        if (isWaitOrIdleLaunch) {
-          const d = Math.hypot(v.x - prevX[i], v.y - prevY[i]);
-          const cap = specFor(v.kind).maxSpeedMs + 0.05;
+          (prevState[i] === 'idle' && v.state === 'underway') ||
+          (prevState[i] === 'docked' && v.state === 'underway');
+        if (isWaitOrLaunch) {
           if (d > cap && d - cap > maxWaitJumpExcess) maxWaitJumpExcess = d - cap;
+        } else if (prevState[i] === 'underway' && (v.state === 'docked' || v.state === 'idle')) {
+          // F37 arrival symmetry: final mooring pull-in must also obey <= maxSpeedMs per tick
+          if (d > cap && d - cap > maxDockArrJumpExcess) maxDockArrJumpExcess = d - cap;
+        }
+        // Truthful groundSpeedMs: any moving vessel (> 0.1 m/tick) must report strictly positive speed
+        if (d > 0.1 && v.groundSpeedMs <= 0) zeroSpdMoves += 1;
+        if (s % 240 === 0 && (v.state === 'docked' || v.state === 'idle')) {
+          if (!sim.marine.isHullInOpenWater(v.x, v.y, v.heading, spec.lengthM, spec.beamM, 0.05)) dryDocked += 1;
+          if (v.kind === 'vaporetto' && v.state === 'docked') {
+            const pier = layout.canals.piers.find((p) => p.canalNode === v.nodeId);
+            if (pier) {
+              const pd = Math.hypot(v.x - pier.x, v.y - pier.y);
+              if (pd > maxPierDist) maxPierDist = pd;
+            }
+          }
         }
         prevX[i] = v.x;
         prevY[i] = v.y;
@@ -38,6 +61,10 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     }
 
     expect(maxWaitJumpExcess).toBe(0);
+    expect(maxDockArrJumpExcess).toBe(0);
+    expect(zeroSpdMoves).toBe(0);
+    expect(dryDocked).toBe(0);
+    expect(maxPierDist).toBeLessThan(40);
     expect(sim.marine.totalCollisions).toBe(0);
     expect(sim.marine.maxWaitSeconds).toBeLessThan(180);
     expect(sim.marine.maxYieldSeconds).toBeLessThan(180);
@@ -209,16 +236,41 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(strict.marine.totalWakeEnergy).toBeLessThan(standard.marine.totalWakeEnergy);
   });
 
-  it('dynamically blocks over-height craft under low bridges during extreme Acqua Alta with zero clearance violations (F2)', () => {
-    const sim = new Sim(layout, { seed: 13, startTime: 8 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
-    sim.run(4 * 3600);
-
-    // Low inner-canal edge clearance check: with lagoon > 1.2 m, a 2.6 m bridge leaves < 1.4 m (blocks cargo barge airDraft 2.35 m)
-    const lowEdge = layout.canals.edges.find((e) => e.clearance < 3.0);
-    expect(lowEdge).toBeDefined();
-    expect(sim.marine.net.canPass(lowEdge!, 2.35, 3.4, 1.35)).toBe(false);
-    expect(sim.marine.clearanceViolations).toBe(0);
-    expect(sim.marine.totalCollisions).toBe(0);
+  it('dynamically blocks over-height craft under low bridges and keeps 100% of berthed hulls in open water during extreme Acqua Alta (F0, F2)', () => {
+    for (const seed of [13, 7]) {
+      const sim = new Sim(layout, { seed, startTime: 8 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
+      let dryBerthPoses = 0;
+      let bridgeBerthHits = 0;
+      const durS = seed === 13 ? 4 * 3600 : 2 * 3600;
+      for (let s = 0; s < durS; s += 1) {
+        sim.step();
+        for (const v of sim.marine.vessels) {
+          if (v.state === 'underway') continue;
+          const sp = specFor(v.kind);
+          if (!sim.marine.isHullInOpenWater(v.x, v.y, v.heading, sp.lengthM, sp.beamM, 0.01)) {
+            dryBerthPoses += 1;
+          }
+          if (
+            s % 30 === 0 &&
+            !(sim.marine as unknown as {
+              isHullClearOfBridges: (x: number, y: number, h: number, l: number, b: number, a: number, lvl: number) => boolean;
+            }).isHullClearOfBridges(v.x, v.y, v.heading, sp.lengthM, sp.beamM, sp.airDraftM, sim.tide.lagoonLevelM)
+          ) {
+            bridgeBerthHits += 1;
+          }
+        }
+      }
+      expect(dryBerthPoses, `seed ${seed} natural Acqua Alta dry berth hull poses`).toBe(0);
+      expect(bridgeBerthHits, `seed ${seed} natural Acqua Alta berthed hull bridge hits`).toBe(0);
+      expect(sim.marine.clearanceViolations).toBe(0);
+      expect(sim.marine.totalCollisions).toBe(0);
+      if (seed === 13) {
+        // Low inner-canal edge clearance check: with lagoon > 1.2 m, a 2.6 m bridge leaves < 1.4 m (blocks cargo barge airDraft 2.35 m)
+        const lowEdge = layout.canals.edges.find((e) => e.clearance < 3.0);
+        expect(lowEdge).toBeDefined();
+        expect(sim.marine.net.canPass(lowEdge!, 2.35, 3.4, 1.35)).toBe(false);
+      }
+    }
   });
 
   it('handles mid-transit Grand Canal Regatta closure without entering closed edges or colliding (F2)', () => {
@@ -356,7 +408,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     actvBoat.sinceLastCallS += 1;
     expect(gSim.marine.checksum()).not.toBe(hBeforeClk);
 
-    // F39: Exact float64 hashing of idleGlideTarget distinguishes 6.620 vs 6.628
+    // F39: Exact float64 hashing of idleGlideTarget, berthSlotId, mergeWaypoints & dockingTarget
     const tVessel = gSim.marine.vessels.find((v) => v.kind === 'waterTaxi')!;
     tVessel.idleGlideTarget = { x: 6.62, y: 10, heading: 0 };
     const hG1 = gSim.checksum();
@@ -364,6 +416,21 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const hG2 = gSim.checksum();
     expect(hG1).not.toBe(hG2);
     tVessel.idleGlideTarget = null;
+    const hSlot0 = gSim.checksum();
+    const origSlot = tVessel.berthSlotId;
+    tVessel.berthSlotId = origSlot + 1;
+    expect(gSim.checksum()).not.toBe(hSlot0);
+    tVessel.berthSlotId = origSlot;
+    tVessel.dockingTarget = { x: 12.34, y: -56.78, heading: 0.5 };
+    const hDock1 = gSim.checksum();
+    tVessel.dockingTarget = { x: 12.345, y: -56.78, heading: 0.5 };
+    expect(gSim.checksum()).not.toBe(hDock1);
+    tVessel.dockingTarget = null;
+    tVessel.mergeWaypoints = [{ x: 1, y: 2, heading: 0.1 }];
+    const hMerge1 = gSim.checksum();
+    tVessel.mergeWaypoints = [{ x: 1.005, y: 2, heading: 0.1 }];
+    expect(gSim.checksum()).not.toBe(hMerge1);
+    tVessel.mergeWaypoints = [];
 
     // F13: Displaced gondolas do NOT count toward their home-stazio reserve and launch immediately home
     const st = layout.canals.stazi.find((s) => s.id === 'stazio-san-toma')!;

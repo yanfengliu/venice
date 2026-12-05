@@ -249,12 +249,38 @@ describe('Venice OSM layout', async () => {
       expect(dist([st.x, st.y], [cn.x, cn.y]), `stazio ${st.id} near canalNode`).toBeLessThanOrEqual(15);
       expect(isOpenWater(sx, sy), `stazio ${st.id} streetNode on solid land`).toBe(false);
     }
-    // F7: every business site AND assigned door sits strictly on solid ground on the SAME dry bank (never across water!)
+    // F7: every business site AND assigned door sits strictly on solid ground on the SAME dry bank (never across water!),
+    // every door sits strictly OUTSIDE all buildings (accounting for courtyards), Gritti Palace stays in Palazzo Pisani Gritti,
+    // and door-to-receiving-façade routes never pierce a different building!
+    const bldgAt = (x: number, y: number): number => {
+      for (let bi = 0; bi < layout.buildings.length; bi += 1) {
+        const b = layout.buildings[bi];
+        if (!pointInFlatRing(x, y, b.poly)) continue;
+        if (b.holes?.some((h) => pointInFlatRing(x, y, h))) continue;
+        return bi;
+      }
+      return -1;
+    };
+    const nearestFacade = (x: number, y: number, poly: readonly number[]): { x: number; y: number; d: number } => {
+      let bestD = Infinity;
+      let bx = x;
+      let by = y;
+      for (let i = 0, j = poly.length - 2; i < poly.length; j = i, i += 2) {
+        const x0 = poly[j], y0 = poly[j + 1], x1 = poly[i], y1 = poly[i + 1];
+        const dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy;
+        const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / l2)) : 0;
+        const px = x0 + dx * t, py = y0 + dy * t;
+        const d = Math.hypot(x - px, y - py);
+        if (d < bestD) { bestD = d; bx = px; by = py; }
+      }
+      return { x: bx, y: by, d: bestD };
+    };
     for (const biz of layout.places.businesses) {
       expect(isOpenWater(biz.x, biz.y), `business ${biz.id} site on solid land`).toBe(false);
       const bsx = layout.streets.nodes[biz.streetNode * 3];
       const bsy = layout.streets.nodes[biz.streetNode * 3 + 1];
       expect(isOpenWater(bsx, bsy), `business ${biz.id} door on solid land`).toBe(false);
+      expect(bldgAt(bsx, bsy), `business ${biz.id} door strictly outside all buildings`).toBe(-1);
       const d = Math.hypot(bsx - biz.x, bsy - biz.y);
       const st = Math.max(8, Math.ceil(d * 3));
       for (let k = 0; k <= st; k += 1) {
@@ -264,8 +290,29 @@ describe('Venice OSM layout', async () => {
           `business ${biz.id} same-bank access to door`,
         ).toBe(false);
       }
+      const ownB = bldgAt(biz.x, biz.y);
+      if (ownB !== -1) {
+        const fp = nearestFacade(bsx, bsy, layout.buildings[ownB].poly);
+        const fSteps = Math.max(10, Math.ceil(fp.d * 4));
+        let otherM = 0;
+        for (let k = 0; k <= fSteps; k += 1) {
+          const frac = k / fSteps;
+          const hitB = bldgAt(bsx + (fp.x - bsx) * frac, bsy + (fp.y - bsy) * frac);
+          if (hitB !== -1 && hitB !== ownB) otherM += fp.d / fSteps;
+        }
+        expect(otherM, `business ${biz.id} door->façade pierces another building`).toBeLessThanOrEqual(0.15);
+      }
     }
+    const gritti = layout.places.businesses.find((b) => b.id === 'hotel-gritti');
+    expect(gritti).toBeDefined();
+    const grittiBldg = bldgAt(gritti!.x, gritti!.y);
+    expect(grittiBldg).toBeGreaterThanOrEqual(0);
+    expect(layout.buildings[grittiBldg].name).toContain('Gritti');
+    const grx = layout.streets.nodes[gritti!.streetNode * 3];
+    const gry = layout.streets.nodes[gritti!.streetNode * 3 + 1];
+    expect(nearestFacade(grx, gry, layout.buildings[grittiBldg].poly).d).toBeLessThan(1.0);
     // F41: every bridge renders (len >= 1 m) and every walking edge stays 100% supported by solid ground or square-ended bridge deck
+    // using analytically exact boundary-crossing interval checks (catches even 0.1 mm shoreline slivers!)
     for (const br of layout.streets.bridges) {
       expect(Math.hypot(br.x1 - br.x0, br.y1 - br.y0), `bridge ${br.id} rendered length >= 1 m`).toBeGreaterThanOrEqual(1);
     }
@@ -286,17 +333,62 @@ describe('Venice OSM layout', async () => {
       }
       return false;
     };
+    const allShoreRings: { minX: number; maxX: number; minY: number; maxY: number; ring: readonly number[] }[] = [];
+    const pushShoreRing = (ring: readonly number[]): void => {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (let i = 0; i < ring.length; i += 2) {
+        if (ring[i] < minX) minX = ring[i];
+        if (ring[i] > maxX) maxX = ring[i];
+        if (ring[i + 1] < minY) minY = ring[i + 1];
+        if (ring[i + 1] > maxY) maxY = ring[i + 1];
+      }
+      allShoreRings.push({ minX, maxX, minY, maxY, ring });
+    };
+    for (const isl of layout.land.islands) {
+      pushShoreRing(isl.poly.outer);
+      for (const h of isl.poly.holes ?? []) pushShoreRing(h);
+    }
+    for (const cut of layout.land.canalCutouts) {
+      pushShoreRing(cut.outer);
+      for (const h of cut.holes ?? []) pushShoreRing(h);
+    }
     for (const e of layout.streets.edges) {
       const ax = layout.streets.nodes[e.a * 3];
       const ay = layout.streets.nodes[e.a * 3 + 1];
       const bx = layout.streets.nodes[e.b * 3];
       const by = layout.streets.nodes[e.b * 3 + 1];
-      const len = Math.hypot(bx - ax, by - ay);
-      const steps = Math.max(20, Math.ceil(len * 8));
-      for (let s = 0; s <= steps; s += 1) {
-        const t = s / steps;
-        const wx = ax + (bx - ax) * t;
-        const wy = ay + (by - ay) * t;
+      const sdx = bx - ax;
+      const sdy = by - ay;
+      const len = Math.hypot(sdx, sdy);
+      if ((isOpenWater(ax, ay) && !onRenderedBridge(ax, ay)) || (isOpenWater(bx, by) && !onRenderedBridge(bx, by))) {
+        unsupportedWalkEdges += 1;
+        continue;
+      }
+      const ts: number[] = [0, 1];
+      const eMinX = Math.min(ax, bx) - 0.1, eMaxX = Math.max(ax, bx) + 0.1;
+      const eMinY = Math.min(ay, by) - 0.1, eMaxY = Math.max(ay, by) + 0.1;
+      for (const sr of allShoreRings) {
+        if (sr.maxX < eMinX || sr.minX > eMaxX || sr.maxY < eMinY || sr.minY > eMaxY) continue;
+        const r = sr.ring;
+        for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+          const x0 = r[j], y0 = r[j + 1], x1 = r[i], y1 = r[i + 1];
+          const rdx = x1 - x0, rdy = y1 - y0;
+          const denom = sdx * rdy - sdy * rdx;
+          if (Math.abs(denom) <= 1e-12) continue;
+          const t = ((x0 - ax) * rdy - (y0 - ay) * rdx) / denom;
+          if (t <= 1e-9 || t >= 1 - 1e-9) continue;
+          const u = ((x0 - ax) * sdy - (y0 - ay) * sdx) / denom;
+          if (u >= -1e-9 && u <= 1 + 1e-9) ts.push(t);
+        }
+      }
+      const steps = Math.max(10, Math.ceil(len * 4));
+      for (let s = 1; s < steps; s += 1) ts.push(s / steps);
+      ts.sort((u, v) => u - v);
+      for (let k = 0; k + 1 < ts.length; k += 1) {
+        if ((ts[k + 1] - ts[k]) * len <= 1e-4) continue;
+        const tm = (ts[k] + ts[k + 1]) * 0.5;
+        const wx = ax + sdx * tm;
+        const wy = ay + sdy * tm;
         if (isOpenWater(wx, wy) && !onRenderedBridge(wx, wy)) {
           unsupportedWalkEdges += 1;
           break;
@@ -304,9 +396,10 @@ describe('Venice OSM layout', async () => {
       }
     }
     expect(unsupportedWalkEdges).toBe(0);
-    // F41: EVERY walking edge (calle, campo, OR bridge) crossing water over a rendered bridge deck must
-    // match rendered bridge deck elevation (never walking 2.4 m below Ponte Papadopoli or any other span!)
+    // F41: EVERY walking node AND edge (calle, campo, OR bridge) crossing water over a rendered bridge deck must
+    // match rendered bridge deck elevation (never spawning or walking 2.2 m below Ponte Papadopoli or any other span!)
     const walkNet = new WalkNet(layout.streets);
+    let belowBridgeDeckNodes = 0;
     let belowBridgeDeckEdges = 0;
     const maxBridgeDeckZ = (x: number, y: number): number => {
       let bestZ = -1e9;
@@ -316,14 +409,20 @@ describe('Venice OSM layout', async () => {
         const len = Math.hypot(dx, dy);
         if (len < 1) continue;
         const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
-        if (proj < 0 || proj > len) continue;
+        if (proj < -1e-4 || proj > len + 1e-4) continue;
         const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
-        if (perp > br.width * 0.5) continue;
-        const z = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5) + 0.25 + bridgeArchOffset(proj / len, br.arch);
+        if (perp > br.width * 0.5 + 1e-4) continue;
+        const u = Math.max(0, Math.min(1, proj / len));
+        const z = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5) + 0.25 + bridgeArchOffset(u, br.arch);
         if (z > bestZ) bestZ = z;
       }
       return bestZ;
     };
+    for (let ni = 0; ni < walkNet.nodeCount; ni += 1) {
+      const dz = maxBridgeDeckZ(walkNet.x(ni), walkNet.y(ni));
+      if (dz > -1e8 && dz - walkNet.elev(ni) > 0.05) belowBridgeDeckNodes += 1;
+    }
+    expect(belowBridgeDeckNodes).toBe(0);
     for (let ei = 0; ei < layout.streets.edges.length; ei += 1) {
       const e = layout.streets.edges[ei];
       const ax = walkNet.x(e.a);

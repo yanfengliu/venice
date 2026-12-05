@@ -1,7 +1,7 @@
 // Buildings section builder: real Venetian palazzi, townhouses, churches, campanili and
 // iconic landmarks from OpenStreetMap, split west/east of Rialto so each JSON stays well under 1 MiB.
 
-import { project, ringArea, ringCentroid, round1, simplifyRing, type Vec2 } from '../../src/shared/geo.ts';
+import { pointInFlatRing, project, ringArea, ringCentroid, round1, simplifyRing, type Vec2 } from '../../src/shared/geo.ts';
 import type { BuildingData, BuildingKind, LandmarkId, RoofKind } from '../../src/shared/layout.ts';
 import { sestiereAt } from '../../src/shared/sestieri.ts';
 import { numberTag, type OsmData, type Tags } from './lib/osm.ts';
@@ -190,7 +190,22 @@ export function buildBuildings(
 
   const rialtoCenter = p(45.43798, 12.33588);
 
-  const pushPoly = (ring: Vec2[], tags: Tags): void => {
+  const ringsCrossOrTouch = (a: readonly Vec2[], b: readonly Vec2[]): boolean => {
+    for (let i = 0; i < a.length; i += 1) {
+      const a0 = a[i];
+      const a1 = a[(i + 1) % a.length];
+      for (let j = 0; j < b.length; j += 1) {
+        const b0 = b[j];
+        const b1 = b[(j + 1) % b.length];
+        if (segsProperlyCross(a0, a1, b0, b1)) return true;
+        if (pointToSegDist(a0[0], a0[1], b0[0], b0[1], b1[0], b1[1]) < 0.08) return true;
+        if (pointToSegDist(b0[0], b0[1], a0[0], a0[1], a1[0], a1[1]) < 0.08) return true;
+      }
+    }
+    return false;
+  };
+
+  const pushPoly = (ring: Vec2[], tags: Tags, rawHoles: readonly Vec2[][] = []): void => {
     const area = Math.abs(ringArea(ring));
     if (area < 18 || area > 55_000) return;
     const [cx, cy] = ringCentroid(ring);
@@ -205,12 +220,54 @@ export function buildBuildings(
     // Cap super-noisy rings while keeping architectural silhouette, then untangle any self-intersections (F21)
     const trimmed = cleanBuildingRing(simple.length > 26 ? simplifyRing(simple, 1.3) : simple);
     if (trimmed.length < 3 || Math.abs(ringArea(trimmed)) < 18) return;
+    const flatOuter = flatExact(trimmed);
+
+    // Preserve real Venetian inner courtyard holes (clockwise winding, exact 0.125 m grid, strictly inside outer ring, F21)
+    const cleanHoleRings: Vec2[][] = [];
+    const cleanHoles: number[][] = [];
+    for (const rawH of rawHoles) {
+      const hArea = Math.abs(ringArea(rawH));
+      if (hArea < 6) continue;
+      const hSimple = simplifyRing(rawH, 0.45);
+      if (hSimple.length < 3) continue;
+      const hClean = cleanBuildingRing(hSimple.length > 18 ? simplifyRing(hSimple, 1.0) : hSimple);
+      if (hClean.length < 3 || Math.abs(ringArea(hClean)) < 6) continue;
+      // Every vertex and edge midpoint of the hole must lie strictly inside the outer ring without crossing outer or other holes
+      let insideOuter = true;
+      for (let i = 0; i < hClean.length; i += 1) {
+        const cur = hClean[i];
+        const nxt = hClean[(i + 1) % hClean.length];
+        if (!pointInFlatRing(cur[0], cur[1], flatOuter) || !pointInFlatRing((cur[0] + nxt[0]) * 0.5, (cur[1] + nxt[1]) * 0.5, flatOuter)) {
+          insideOuter = false;
+          break;
+        }
+      }
+      if (!insideOuter || ringsCrossOrTouch(hClean, trimmed)) continue;
+      let overlapsPrev = false;
+      for (const prevH of cleanHoleRings) {
+        const flatPrev = flatExact(prevH);
+        if (
+          ringsCrossOrTouch(hClean, prevH) ||
+          pointInFlatRing(hClean[0][0], hClean[0][1], flatPrev) ||
+          pointInFlatRing(prevH[0][0], prevH[0][1], flatExact(hClean))
+        ) {
+          overlapsPrev = true;
+          break;
+        }
+      }
+      if (overlapsPrev) continue;
+      // Store inner courtyard holes in clockwise winding (opposite of CCW outer ring)
+      const cwHole = [...hClean].reverse();
+      cleanHoleRings.push(hClean);
+      cleanHoles.push(flatExact(cwHole));
+    }
 
     const info = area < 34 ? { kind: 'warehouse' as BuildingKind, roof: 'flat' as RoofKind, h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 } : classifyBuilding(tags, area, cx, cy);
     if (info.landmark) seenLandmarks.add(info.landmark);
 
     const entry: BuildingData = {
-      poly: flatExact(trimmed),
+      poly: flatOuter,
+      ...(cleanHoles.length > 0 ? { holes: cleanHoles } : {}),
       h: info.h,
       roof: info.roof,
       tone: info.tone,
@@ -232,7 +289,7 @@ export function buildBuildings(
   for (const r of osm.taggedRelations('building')) {
     if (!r.tags || r.tags.building === 'no') continue;
     for (const poly of osm.relationPolygons(r)) {
-      pushPoly(poly.outer, r.tags);
+      pushPoly(poly.outer, r.tags, poly.holes);
     }
   }
 

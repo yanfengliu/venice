@@ -30,6 +30,8 @@ export class WalkNet {
   readonly edgeBridgeBaseZ: Float32Array;
   private readonly bridgeGrid = new Map<string, number[]>();
   private readonly bridgeBaseZ: Float32Array;
+  /** Precomputed walking surface elevation per node: max of ground elevation and any covering rendered bridge deck (F41). */
+  private readonly nodeSurfaceZ: Float32Array;
   /** Sorted unique street flood thresholds (`edge.elevation + 0.04`) for exact threshold-regime cache keying (F17). */
   private readonly floodThresholds: Float64Array;
   private readonly routeCache = new Map<string, number[] | null>();
@@ -70,6 +72,14 @@ export class WalkNet {
           arr.push(bi);
         }
       }
+    }
+
+    // Precompute exact walking surface elevation at every node (including rendered bridge decks over open water, F41)
+    this.nodeSurfaceZ = new Float32Array(this.nodeCount);
+    for (let i = 0; i < this.nodeCount; i += 1) {
+      const raw = streets.nodes[i * 3 + 2];
+      const deckZ = this.maxBridgeDeckZAt(streets.nodes[i * 3], streets.nodes[i * 3 + 1]);
+      this.nodeSurfaceZ[i] = deckZ > raw ? deckZ : raw;
     }
 
     // Match each street bridge edge to its rendered BridgeData span so `elevationOnEdge` evaluates exact deck bounds (F20)!
@@ -131,8 +141,36 @@ export class WalkNet {
     return this.streets.nodes[node * 3 + 1];
   }
 
-  elev(node: number): number {
+  private rawElev(node: number): number {
     return this.streets.nodes[node * 3 + 2];
+  }
+
+  elev(node: number): number {
+    return this.nodeSurfaceZ[node];
+  }
+
+  private maxBridgeDeckZAt(px: number, py: number): number {
+    let best = -Infinity;
+    const bList = this.bridgeGrid.get(`${Math.floor(px / 32)},${Math.floor(py / 32)}`);
+    if (!bList) return best;
+    for (let i = 0; i < bList.length; i += 1) {
+      const bi = bList[i];
+      const br = this.streets.bridges[bi];
+      const dx = br.x1 - br.x0;
+      const dy = br.y1 - br.y0;
+      const len2 = dx * dx + dy * dy;
+      if (len2 < 1) continue;
+      const u = ((px - br.x0) * dx + (py - br.y0) * dy) / len2;
+      if (u < -1e-4 || u > 1 + 1e-4) continue;
+      const uc = u < 0 ? 0 : u > 1 ? 1 : u;
+      const cx = br.x0 + dx * uc;
+      const cy = br.y0 + dy * uc;
+      if (Math.hypot(px - cx, py - cy) <= br.width * 0.5 + 0.05) {
+        const deckZ = this.bridgeBaseZ[bi] + 0.25 + bridgeArchOffset(uc, br.arch);
+        if (deckZ > best) best = deckZ;
+      }
+    }
+    return best;
   }
 
   sameIsland(a: number, b: number): boolean {
@@ -313,28 +351,11 @@ export class WalkNet {
   /** Shared 3D walking surface elevation matching rendered bridge arches and deployed Acqua Alta passerelle. */
   elevationOnEdge(edgeIdx: number, t: number, passerelleDeployed = false): number {
     const e = this.streets.edges[edgeIdx];
-    let z = this.elev(e.a) * (1 - t) + this.elev(e.b) * t;
+    let z = this.rawElev(e.a) * (1 - t) + this.rawElev(e.b) * t;
     const px = this.x(e.a) + (this.x(e.b) - this.x(e.a)) * t;
     const py = this.y(e.a) + (this.y(e.b) - this.y(e.a)) * t;
-    const bList = this.bridgeGrid.get(`${Math.floor(px / 32)},${Math.floor(py / 32)}`);
-    if (bList) {
-      for (let i = 0; i < bList.length; i += 1) {
-        const bi = bList[i];
-        const br = this.streets.bridges[bi];
-        const dx = br.x1 - br.x0;
-        const dy = br.y1 - br.y0;
-        const len2 = dx * dx + dy * dy;
-        if (len2 < 1) continue;
-        const u = ((px - br.x0) * dx + (py - br.y0) * dy) / len2;
-        if (u < 0 || u > 1) continue;
-        const cx = br.x0 + dx * u;
-        const cy = br.y0 + dy * u;
-        if (Math.hypot(px - cx, py - cy) <= br.width * 0.5 + 0.05) {
-          const deckZ = this.bridgeBaseZ[bi] + 0.25 + bridgeArchOffset(u, br.arch);
-          if (deckZ > z) z = deckZ;
-        }
-      }
-    }
+    const deckZ = this.maxBridgeDeckZAt(px, py);
+    if (deckZ > z) z = deckZ;
     if (passerelleDeployed && e.passerella && PASSERELLE_DECK_M > z) {
       z = PASSERELLE_DECK_M;
     }

@@ -243,14 +243,126 @@ export function buildStreets(
     }
     return false;
   };
-  const segmentCrossesUnsupportedWater = (pa: Vec2, pb: Vec2, bridgePad = -0.05, density = 25): boolean => {
-    const len = dist(pa, pb);
-    const steps = Math.max(24, Math.ceil(len * density));
-    for (let s = 0; s <= steps; s += 1) {
-      const t = s / steps;
-      const x = pa[0] + (pb[0] - pa[0]) * t;
-      const y = pa[1] + (pb[1] - pa[1]) * t;
-      if (!onSolidGround(x, y) && !pointOnBridgeDeck(x, y, bridgePad)) return true;
+  /** Analytically exact 1D clipper: tests endpoints AND the exact midpoint of every interval > 0.01 mm
+   *  partitioned by island rings, canal cutouts, and bridge deck edges so not even a 0.1 mm water gap slips past (F41). */
+  const segmentCrossesUnsupportedWater = (pa: Vec2, pb: Vec2, bridgePad = -0.05): boolean => {
+    const ax = pa[0];
+    const ay = pa[1];
+    const sdx = pb[0] - ax;
+    const sdy = pb[1] - ay;
+    const len = Math.hypot(sdx, sdy);
+    if (!onSolidGround(ax, ay) && !pointOnBridgeDeck(ax, ay, bridgePad)) return true;
+    if (!onSolidGround(pb[0], pb[1]) && !pointOnBridgeDeck(pb[0], pb[1], bridgePad)) return true;
+    if (len <= 1e-5) return false;
+
+    const minX = Math.min(ax, pb[0]) - 0.1;
+    const maxX = Math.max(ax, pb[0]) + 0.1;
+    const minY = Math.min(ay, pb[1]) - 0.1;
+    const maxY = Math.max(ay, pb[1]) + 0.1;
+    const ts: number[] = [0, 1];
+
+    let collinearOnShore = false;
+    const addSegHit = (x0: number, y0: number, x1: number, y1: number, isShore: boolean): void => {
+      if (Math.max(x0, x1) < minX || Math.min(x0, x1) > maxX || Math.max(y0, y1) < minY || Math.min(y0, y1) > maxY) return;
+      const rdx = x1 - x0;
+      const rdy = y1 - y0;
+      const rLen = Math.hypot(rdx, rdy);
+      if (rLen <= 1e-6) return;
+      const denom = sdx * rdy - sdy * rdx;
+      if (Math.abs(denom) <= 1e-6 * len * rLen) {
+        if (!isShore) return;
+        const perp = Math.abs((ax - x0) * rdy - (ay - y0) * rdx) / rLen;
+        if (perp <= 1e-3) {
+          const t0 = ((x0 - ax) * sdx + (y0 - ay) * sdy) / (len * len);
+          const t1 = ((x1 - ax) * sdx + (y1 - ay) * sdy) / (len * len);
+          const lo = Math.max(0, Math.min(t0, t1));
+          const hi = Math.min(1, Math.max(t0, t1));
+          if (hi - lo > 1e-4) {
+            const tm = 0.5 * (lo + hi);
+            if (!pointOnBridgeDeck(ax + sdx * tm, ay + sdy * tm, bridgePad)) {
+              collinearOnShore = true;
+            }
+          }
+        }
+        return;
+      }
+      const t = ((x0 - ax) * rdy - (y0 - ay) * rdx) / denom;
+      if (t <= 1e-9 || t >= 1 - 1e-9) return;
+      const u = ((x0 - ax) * sdy - (y0 - ay) * sdx) / denom;
+      if (u >= -1e-9 && u <= 1 + 1e-9) ts.push(t);
+    };
+    const addRingHits = (ring: readonly number[]): void => {
+      for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+        addSegHit(ring[j], ring[j + 1], ring[i], ring[i + 1], true);
+        if (collinearOnShore) return;
+      }
+    };
+
+    for (let i = 0; i < islandPolys.length; i += 1) {
+      const p = islandPolys[i];
+      if (p.maxX < minX || p.minX > maxX || p.maxY < minY || p.minY > maxY) continue;
+      addRingHits(p.outer);
+      if (collinearOnShore) return true;
+      for (let h = 0; h < p.holes.length; h += 1) {
+        addRingHits(p.holes[h]);
+        if (collinearOnShore) return true;
+      }
+    }
+    for (let i = 0; i < cutoutPolys.length; i += 1) {
+      const p = cutoutPolys[i];
+      if (p.maxX < minX || p.minX > maxX || p.maxY < minY || p.minY > maxY) continue;
+      addRingHits(p.outer);
+      if (collinearOnShore) return true;
+      for (let h = 0; h < p.holes.length; h += 1) {
+        addRingHits(p.holes[h]);
+        if (collinearOnShore) return true;
+      }
+    }
+    for (let i = 0; i < rawBridges.length; i += 1) {
+      const br = rawBridges[i];
+      const bdx = br.x1 - br.x0;
+      const bdy = br.y1 - br.y0;
+      const bLen = Math.hypot(bdx, bdy);
+      if (bLen < 1.0) continue;
+      const hw = Math.max(0.1, br.width * 0.5 + bridgePad);
+      const bMinX = Math.min(br.x0, br.x1) - hw - Math.abs(bridgePad);
+      const bMaxX = Math.max(br.x0, br.x1) + hw + Math.abs(bridgePad);
+      const bMinY = Math.min(br.y0, br.y1) - hw - Math.abs(bridgePad);
+      const bMaxY = Math.max(br.y0, br.y1) + hw + Math.abs(bridgePad);
+      if (bMaxX < minX || bMinX > maxX || bMaxY < minY || bMinY > maxY) continue;
+      const ux = bdx / bLen;
+      const uy = bdy / bLen;
+      const nx = -uy;
+      const ny = ux;
+      const sx0 = br.x0 - ux * bridgePad;
+      const sy0 = br.y0 - uy * bridgePad;
+      const sx1 = br.x1 + ux * bridgePad;
+      const sy1 = br.y1 + uy * bridgePad;
+      const c0x = sx0 - nx * hw;
+      const c0y = sy0 - ny * hw;
+      const c1x = sx1 - nx * hw;
+      const c1y = sy1 - ny * hw;
+      const c2x = sx1 + nx * hw;
+      const c2y = sy1 + ny * hw;
+      const c3x = sx0 + nx * hw;
+      const c3y = sy0 + ny * hw;
+      addSegHit(c0x, c0y, c1x, c1y, false);
+      addSegHit(c1x, c1y, c2x, c2y, false);
+      addSegHit(c2x, c2y, c3x, c3y, false);
+      addSegHit(c3x, c3y, c0x, c0y, false);
+    }
+
+    // Dense interior points guard against strictly collinear boundary overlaps
+    const uniformSteps = Math.max(10, Math.ceil(len * 4));
+    for (let s = 1; s < uniformSteps; s += 1) ts.push(s / uniformSteps);
+
+    ts.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < ts.length; k += 1) {
+      if ((ts[k + 1] - ts[k]) * len <= 1e-5) continue;
+      const tm = (ts[k] + ts[k + 1]) * 0.5;
+      const mx = ax + sdx * tm;
+      const my = ay + sdy * tm;
+      if (!onSolidGround(mx, my) && !pointOnBridgeDeck(mx, my, bridgePad)) return true;
     }
     return false;
   };
@@ -271,8 +383,9 @@ export function buildStreets(
   const cellBuckets = new Map<string, number[]>();
   const coords: Vec2[] = [];
   const nodeIndex = (pt: Vec2, exactBridge = false): number => {
-    const gx = Math.round(pt[0] / CELL);
-    const gy = Math.round(pt[1] / CELL);
+    const qPt: Vec2 = [round1(pt[0]), round1(pt[1])];
+    const gx = Math.round(qPt[0] / CELL);
+    const gy = Math.round(qPt[1] / CELL);
     const key = `${gx},${gy}`;
     let bucket = cellBuckets.get(key);
     if (!bucket) {
@@ -281,13 +394,13 @@ export function buildStreets(
     }
     const maxSnap = exactBridge ? 0.5 : CELL * 0.9;
     for (const idx of bucket) {
-      const d = dist(coords[idx], pt);
+      const d = dist(coords[idx], qPt);
       if (d > maxSnap) continue;
       if (exactBridge) return idx;
-      if (!segmentCrossesLandWater(coords[idx], pt)) return idx;
+      if (!segmentCrossesLandWater(coords[idx], qPt)) return idx;
     }
     const idx = coords.length;
-    coords.push([round1(pt[0]), round1(pt[1])]);
+    coords.push(qPt);
     bucket.push(idx);
     return idx;
   };
@@ -483,7 +596,7 @@ export function buildStreets(
       removedEdge[nextIdx] = 1;
       totalLen += ne.length;
       const nextNode = ne.a === cur ? ne.b : ne.a;
-      if (totalLen > 52 || segmentCrossesUnsupportedWater(coords[start], coords[nextNode], 0.1)) {
+      if (totalLen > 52 || segmentCrossesUnsupportedWater(coords[start], coords[nextNode], -0.05)) {
         finalEdges.push({ a: start, b: cur, length: totalLen - ne.length, width: e.width, kind: e.kind });
         start = cur;
         totalLen = ne.length;
@@ -564,7 +677,7 @@ export function buildStreets(
             if (find(i) === find(j)) continue;
             const d = dist(coords[i], coords[j]);
             if (d >= 16) continue;
-            const dry = !segmentCrossesUnsupportedWater(coords[i], coords[j], 0.1);
+            const dry = !segmentCrossesUnsupportedWater(coords[i], coords[j], -0.05);
             if (best === -1 || (dry && !bestDry) || (dry === bestDry && d < bestD)) {
               bestD = d;
               best = j;
@@ -620,7 +733,7 @@ export function buildStreets(
             const maxDry = 140;
             const maxWet = za === 2 ? 75 : 48;
             if (d > maxDry) continue;
-            if (d < bestDryD && !segmentCrossesUnsupportedWater(coords[a], coords[b], 0.1)) {
+            if (d < bestDryD && !segmentCrossesUnsupportedWater(coords[a], coords[b], -0.05)) {
               bestDryD = d;
               bestDryA = a;
               bestDryB = b;
@@ -641,7 +754,7 @@ export function buildStreets(
     links.sort((u, v) => (u.dry !== v.dry ? (u.dry ? -1 : 1) : u.d - v.d));
     for (const lk of links) {
       if (find(lk.a) === find(lk.b)) continue;
-      const wet = segmentCrossesUnsupportedWater(coords[lk.a], coords[lk.b], 0.1);
+      const wet = segmentCrossesUnsupportedWater(coords[lk.a], coords[lk.b], -0.05);
       if (wet) emitStitchedBridge(coords[lk.a], coords[lk.b], lk.d, 3.8);
       finalEdges.push({ a: lk.a, b: lk.b, length: lk.d, width: 3.8, kind: wet ? 'bridge' : 'calle' });
       unite(lk.a, lk.b);
@@ -769,7 +882,7 @@ export function buildStreets(
     const e = rawFinalEdges[ei];
     const pa = keptCoords[e.a];
     const pb = keptCoords[e.b];
-    if (!segmentCrossesUnsupportedWater(pa, pb, -0.05, 10)) continue;
+    if (!segmentCrossesUnsupportedWater(pa, pb, -0.05)) continue;
     if (stillConnectedWithout(ei, e.a, e.b)) {
       keepEdgeFlags[ei] = 0;
       droppedWaterEdges += 1;
@@ -810,7 +923,7 @@ export function buildStreets(
             br.x1 = round1(oX0 + bux * newMax);
             br.y1 = round1(oY0 + buy * newMax);
             br.width = round1(Math.max(oW, maxPerp * 2 + 0.4));
-            if (!segmentCrossesUnsupportedWater(pa, pb, -0.05, 10)) {
+            if (!segmentCrossesUnsupportedWater(pa, pb, -0.05)) {
               coveredByExtend = true;
               break;
             }

@@ -159,7 +159,7 @@ function addLandmarkDetail(
     // Byzantine five-dome basilica on its real footprint
     const top = baseZ + 17;
     extrudeFootprint(b, walls, baseZ, top, marble, false);
-    fillFlatPolygon(roofs, b.poly, undefined, () => top, rgb(0x8c877c), 0.04);
+    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x8c877c), 0.04);
     // Five iconic lead-covered Byzantine domes + golden lanterns in a Greek cross (strictly inside footprint, F21)
     const offsets: [number, number, number, number][] = [
       [0, 0, 9.5, 11.5],
@@ -186,7 +186,7 @@ function addLandmarkDetail(
     const top = baseZ + 21;
     extrudeFootprint(b, stone, baseZ, mid, rgb(0xdad4c7), false);
     extrudeFootprint(b, walls, mid, top, roseMarble, true);
-    fillFlatPolygon(roofs, b.poly, undefined, () => top, rgb(0x9a9387), 0.04);
+    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x9a9387), 0.04);
     // Decorative white marble roof cornice band
     extrudeFootprint(b, stone, top - 0.8, top + 1.2, marble, false);
     return true;
@@ -197,7 +197,7 @@ function addLandmarkDetail(
     // rear sanctuary dome & twin baroque bell towers — every vertex strictly inside b.poly (F21).
     const bodyTop = baseZ + 18;
     extrudeFootprint(b, stone, baseZ, bodyTop, marble, false);
-    fillFlatPolygon(roofs, b.poly, undefined, () => bodyTop, rgb(0x9c9990), 0.04);
+    fillFlatPolygon(roofs, b.poly, b.holes, () => bodyTop, rgb(0x9c9990), 0.04);
     const mainX = cx;
     const mainY = inscribedRadius(cx, cy + 13.5, b.poly) > inscribedRadius(cx, cy, b.poly) ? cy + 13.5 : cy;
     const rIns = inscribedRadius(mainX, mainY, b.poly);
@@ -240,7 +240,7 @@ function addLandmarkDetail(
   if (b.landmark === 'san-giorgio' || b.landmark === 'redentore' || b.landmark === 'san-giovanni-paolo') {
     const top = baseZ + 18;
     extrudeFootprint(b, stone, baseZ, top, b.landmark === 'san-giovanni-paolo' ? brick : marble, false);
-    fillFlatPolygon(roofs, b.poly, undefined, () => top, rgb(0xb35d40), 0.05);
+    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0xb35d40), 0.05);
     const rIns = inscribedRadius(cx, cy, b.poly);
     const safeDomeR = rIns > 0 ? Math.min(11, Math.min(rx, ry) * 0.48, rIns * 0.92) : 0;
     if (safeDomeR >= 2.5) {
@@ -260,7 +260,39 @@ function addLandmarkDetail(
   return false;
 }
 
-/** Extrude a flat polygon building footprint with Venetian waterline plinth + facade walls. */
+/** True iff `(x, y)` lies strictly inside `poly` and outside all inner courtyard `holes`. */
+function pointInBuildingFootprint(
+  x: number,
+  y: number,
+  poly: readonly number[],
+  holes?: readonly (readonly number[])[],
+): boolean {
+  if (!pointInFlatRing(x, y, poly)) return false;
+  if (holes) {
+    for (let i = 0; i < holes.length; i += 1) {
+      if (pointInFlatRing(x, y, holes[i])) return false;
+    }
+  }
+  return true;
+}
+
+/** True iff the full chimney disk of radius `rad` around `(x, y)` lies strictly inside the owning building footprint (F21). */
+function chimneyFitsFootprint(
+  x: number,
+  y: number,
+  rad: number,
+  poly: readonly number[],
+  holes?: readonly (readonly number[])[],
+): boolean {
+  if (!pointInBuildingFootprint(x, y, poly, holes)) return false;
+  for (let k = 0; k < 8; k += 1) {
+    const a = (k / 8) * Math.PI * 2;
+    if (!pointInBuildingFootprint(x + Math.cos(a) * rad, y + Math.sin(a) * rad, poly, holes)) return false;
+  }
+  return true;
+}
+
+/** Extrude a flat polygon building footprint (outer ring + optional CW inner courtyard walls) with Venetian waterline plinth. */
 function extrudeFootprint(
   b: BuildingData,
   builder: MeshBuilder,
@@ -269,29 +301,37 @@ function extrudeFootprint(
   color: RGB,
   textured: boolean,
 ): void {
-  const poly = b.poly;
-  const n = poly.length;
   const plinthH = Math.min(z0 + 1.4, z1);
   const wetTint = mixRgb(color, rgb(0x4b5349), 0.35);
   const uvU = textured ? 1 / 12 : 0.1;
   const uvV = textured ? 1 / 12 : 0.1;
 
-  for (let i = 0; i < n; i += 2) {
-    const j = (i + 2) % n;
-    const ax = poly[i];
-    const ay = poly[i + 1];
-    const bx = poly[j];
-    const by = poly[j + 1];
-    const len = Math.hypot(bx - ax, by - ay);
-    if (len < 0.1) continue;
-    // Slight directional shading variation per wall orientation
-    const dirShade = 0.91 + 0.09 * Math.abs((bx - ax) / len);
-    const wallCol = tint(color, dirShade);
-    const baseCol = tint(wetTint, dirShade);
-    // Main facade with damp lower plinth gradient
-    builder.quad(ax, ay, z0 - 0.5, bx, by, z0 - 0.5, bx, by, plinthH, ax, ay, plinthH, baseCol, 0, 0, len * uvU, 0.12, wallCol);
-    if (z1 > plinthH + 0.1) {
-      builder.quad(ax, ay, plinthH, bx, by, plinthH, bx, by, z1, ax, ay, z1, wallCol, 0, 0, len * uvU, (z1 - plinthH) * uvV, tint(wallCol, 1.04));
+  const extrudeRing = (ring: readonly number[]): void => {
+    const n = ring.length;
+    for (let i = 0; i < n; i += 2) {
+      const j = (i + 2) % n;
+      const ax = ring[i];
+      const ay = ring[i + 1];
+      const bx = ring[j];
+      const by = ring[j + 1];
+      const len = Math.hypot(bx - ax, by - ay);
+      if (len < 0.1) continue;
+      // Slight directional shading variation per wall orientation
+      const dirShade = 0.91 + 0.09 * Math.abs((bx - ax) / len);
+      const wallCol = tint(color, dirShade);
+      const baseCol = tint(wetTint, dirShade);
+      // Main facade with damp lower plinth gradient
+      builder.quad(ax, ay, z0 - 0.5, bx, by, z0 - 0.5, bx, by, plinthH, ax, ay, plinthH, baseCol, 0, 0, len * uvU, 0.12, wallCol);
+      if (z1 > plinthH + 0.1) {
+        builder.quad(ax, ay, plinthH, bx, by, plinthH, bx, by, z1, ax, ay, z1, wallCol, 0, 0, len * uvU, (z1 - plinthH) * uvV, tint(wallCol, 1.04));
+      }
+    }
+  };
+
+  extrudeRing(b.poly);
+  if (b.holes) {
+    for (let h = 0; h < b.holes.length; h += 1) {
+      extrudeRing(b.holes[h]);
     }
   }
 }
@@ -320,10 +360,11 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, color, useWindowFacade);
 
     // Roof silhouette
+    const hasHoles = Boolean(b.holes && b.holes.length > 0);
     const roofCol = b.kind === 'warehouse' ? rgb(0x888177) : ROOF_TONES[idx % ROOF_TONES.length];
     if (b.roof === 'spire' || b.kind === 'campanile') {
       // Always cap the ENTIRE tower/campanile base footprint so 0 m² is ever left open (F21)
-      fillFlatPolygon(roofs, b.poly, undefined, () => topZ, tint(roofCol, 0.9), 0.06);
+      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, tint(roofCol, 0.9), 0.06);
       // Compute exact inscribed radius from (cx, cy) to every polygon edge so belfry & spire stay 100% inside footprint (F21)
       let rInscribed = Math.min(rx, ry);
       const pn = b.poly.length;
@@ -340,25 +381,25 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
         const d = Math.hypot(cx - (ax + edx * t), cy - (ay + edy * t));
         if (d < rInscribed) rInscribed = d;
       }
-      if (pointInFlatRing(cx, cy, b.poly) && rInscribed >= 1.5) {
+      if (!hasHoles && pointInFlatRing(cx, cy, b.poly) && rInscribed >= 1.5) {
         const r = Math.min(5.0, rInscribed * 0.65);
         stone.box(cx, cy, topZ - 3.5, topZ, r * 1.38, r * 1.38, 0, istrianTrim, istrianTrim);
         stone.cylinder(cx, cy, topZ, topZ + Math.min(16, r * 3.1), r * 0.92, 0.05, 4, roofCol, rgb(0xe2b859));
       }
     } else if (b.roof === 'dome') {
-      fillFlatPolygon(roofs, b.poly, undefined, () => topZ, roofCol, 0.06);
-      const rIns = inscribedRadius(cx, cy, b.poly);
+      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, roofCol, 0.06);
+      const rIns = hasHoles ? 0 : inscribedRadius(cx, cy, b.poly);
       const r = Math.min(9, rIns * 0.92);
       if (r >= 2.0) stone.dome(cx, cy, topZ, r, r * 1.05, 10, 4, rgb(0x9ca4a4));
     } else if (b.roof === 'flat') {
-      fillFlatPolygon(roofs, b.poly, undefined, () => topZ, tint(roofCol, 0.85), 0.06);
+      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, tint(roofCol, 0.85), 0.06);
     } else {
       // Sloped Venetian hip/pitched terracotta pantile roof raising gently toward building centre
       const ridgeLift = Math.min(3.4, Math.max(1.2, Math.min(rx, ry) * 0.28));
       const poly = b.poly;
       const n = poly.length;
-      // Only fan to centroid if footprint is strictly star-shaped from (cx, cy) AND every fan triangle's interior lies inside poly (F21)
-      let starShaped = n <= 24 && pointInFlatRing(cx, cy, poly);
+      // Only fan to centroid if footprint has NO inner courtyards, is strictly star-shaped from (cx, cy), AND every fan triangle lies inside poly (F21)
+      let starShaped = !hasHoles && n <= 24 && pointInFlatRing(cx, cy, poly);
       if (starShaped) {
         for (let i = 0; i < n; i += 2) {
           const j = (i + 2) % n;
@@ -395,16 +436,23 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
           roofs.tri(ax, ay, topZ, bx, by, topZ, cx, cy, topZ + ridgeLift, roofCol, ax * 0.12, ay * 0.12, bx * 0.12, by * 0.12, cx * 0.12, cy * 0.12);
         }
       } else {
-        fillFlatPolygon(roofs, poly, undefined, () => topZ, roofCol, 0.09);
+        fillFlatPolygon(roofs, poly, b.holes, () => topZ, roofCol, 0.09);
       }
 
-      // Signature Venetian flared funnel chimney on ~25% of palazzi & houses
+      // Signature Venetian flared funnel chimney on ~25% of palazzi & houses, strictly inside owning footprint & outside courtyards (F21)
       if (idx % 4 === 0 && (b.kind === 'palazzo' || b.kind === 'house')) {
-        const chx = cx + rx * 0.22;
-        const chy = cy - ry * 0.18;
-        const chBase = starShaped ? topZ + ridgeLift * 0.55 : topZ;
-        stone.cylinder(chx, chy, chBase, chBase + 1.4, 0.28, 0.28, 5, rgb(0xc46b4d), rgb(0xc46b4d));
-        stone.cylinder(chx, chy, chBase + 1.4, chBase + 2.1, 0.28, 0.56, 5, rgb(0xd38866), rgb(0x453b34));
+        const candPts: [number, number][] = [
+          [cx + rx * 0.22, cy - ry * 0.18],
+          [cx, cy],
+        ];
+        for (const [chx, chy] of candPts) {
+          if (!chimneyFitsFootprint(chx, chy, 0.65, poly, b.holes)) continue;
+          const chBase = topZ;
+          const shaftTop = starShaped ? topZ + ridgeLift + 0.95 : topZ + 1.4;
+          stone.cylinder(chx, chy, chBase, shaftTop, 0.28, 0.28, 5, rgb(0xc46b4d), rgb(0xc46b4d));
+          stone.cylinder(chx, chy, shaftTop, shaftTop + 0.7, 0.28, 0.56, 5, rgb(0xd38866), rgb(0x453b34));
+          break;
+        }
       }
     }
   }

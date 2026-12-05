@@ -18,7 +18,7 @@ import { buildGround } from '../src/render/static/ground.ts';
 import { buildProps } from '../src/render/static/props.ts';
 import { createWaterLayer } from '../src/render/static/water.ts';
 import { buildStaticWorld } from '../src/render/world.ts';
-import { closestOnSegment, pointInFlatRing, project } from '../src/shared/geo.ts';
+import { bridgeArchOffset, closestOnSegment, pointInFlatRing, project } from '../src/shared/geo.ts';
 import { elevationAt } from '../src/shared/sestieri.ts';
 import { WalkNet } from '../src/sim/city/walk-net.ts';
 import { CONFIG } from '../src/sim/config.ts';
@@ -631,9 +631,11 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     );
     ovCam.lookAt(ovPreset.x, ovH, -ovPreset.y);
     ovCam.updateMatrixWorld(true);
-    // In 11:30 Overview, façade pixel (495, 359) hits building wall and MUST NOT select any vessel via near-miss!
-    const facadePick = pickEntity(sim, ovCam, 495, 359, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
-    expect(facadePick?.kind).not.toBe('vessel');
+    // In 11:30 Overview, façade pixels (494..496, 359) hit an opaque building wall and MUST return null (neither occluded vessel nor 15-px near-miss pedestrian, F22)!
+    for (const px of [494, 495, 496]) {
+      const facadePick = pickEntity(sim, ovCam, px, 359, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
+      expect(facadePick, `Overview facade pixel (${px}, 359)`).toBeNull();
+    }
     // In 11:30 Overview, pixel (709, 622) MUST pick the exact vessel whose mesh was hit (never another neighbor!)
     const ovRc = new THREE.Raycaster();
     ovRc.setFromCamera(new THREE.Vector2((709 / 1920) * 2 - 1, -(622 / 1080) * 2 + 1), ovCam);
@@ -661,12 +663,31 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const vPick = pickEntity(sim, vCam, vScreen.sx, vScreen.sy, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
     expect(vPick).toEqual({ kind: 'vessel', id: targetV.id });
 
-    // F32: PeopleLayer verifies EVERY decoded shoe & handcart wheel vertex sits strictly on solid stone or bridge deck
+    // F32: PeopleLayer verifies EVERY decoded shoe & handcart wheel vertex sits strictly on solid stone or ABOVE rendered bridge decks,
+    // AND poseCache prunes departed person IDs with zero retention leak!
     const pLayer = new PeopleLayer(models, layout);
-    pLayer.update(sim.people.people, 780);
-    const crowdMesh = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
-    const cartMesh = pLayer.group.getObjectByName('venice-handcarts') as THREE.InstancedMesh;
-    expect(crowdMesh.count).toBeGreaterThan(200);
+    const maxDeckZAt = (x: number, y: number): number => {
+      let best = -Infinity;
+      for (const br of layout.streets.bridges) {
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len = Math.hypot(dx, dy);
+        if (len < 1) continue;
+        const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
+        if (proj < -1e-4 || proj > len + 1e-4) continue;
+        const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
+        if (perp > br.width * 0.5 + 1e-4) continue;
+        const u = Math.max(0, Math.min(1, proj / len));
+        const z = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5) + 0.25 + bridgeArchOffset(u, br.arch);
+        if (z > best) best = z;
+      }
+      return best;
+    };
+    const isSolid = (x: number, y: number): boolean => {
+      const inIsl = layout.land.islands.some((i) => pointInFlatRing(x, y, i.poly.outer) && !(i.poly.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
+      if (!inIsl) return false;
+      return !layout.land.canalCutouts.some((c) => pointInFlatRing(x, y, c.outer) && !(c.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
+    };
     const pMod = models.get('venice-person')!;
     const cMod = models.get('venice-handcart')!;
     const pLow: [number, number, number][] = [];
@@ -677,58 +698,275 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const cLow: [number, number, number][] = [];
     const cPosAttr = cMod.geometry.getAttribute('position');
     for (let i = 0; i < cPosAttr.count; i += 1) {
-      if (cPosAttr.getY(i) <= cMod.info.box[1] + 0.4) cLow.push([cPosAttr.getX(i), cPosAttr.getY(i), cPosAttr.getZ(i)]);
+      if (cPosAttr.getY(i) <= cMod.info.box[1] + 0.45) cLow.push([cPosAttr.getX(i), cPosAttr.getY(i), cPosAttr.getZ(i)]);
     }
     const mTmp = new THREE.Matrix4();
     const vTmp = new THREE.Vector3();
     let overWaterPeople = 0;
     let overWaterCarts = 0;
-    const isSolid = (x: number, y: number): boolean => {
-      const inIsl = layout.land.islands.some((i) => pointInFlatRing(x, y, i.poly.outer) && !(i.poly.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
-      if (!inIsl) return false;
-      return !layout.land.canalCutouts.some((c) => pointInFlatRing(x, y, c.outer) && !(c.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
+    let belowDeckPeople = 0;
+    let belowDeckCarts = 0;
+    const auditPeopleSnapshot = (people: typeof sim.people.people, tSec: number): void => {
+      pLayer.update(people, tSec);
+      const crowdMesh = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
+      const cartMesh = pLayer.group.getObjectByName('venice-handcarts') as THREE.InstancedMesh;
+      for (let i = 0; i < crowdMesh.count; i += 1) {
+        crowdMesh.getMatrixAt(i, mTmp);
+        for (const [lx, ly, lz] of pLow) {
+          vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
+          const wx = vTmp.x, wy = -vTmp.z, wz = vTmp.y;
+          const dz = maxDeckZAt(wx, wy);
+          if (dz === -Infinity && !isSolid(wx, wy)) {
+            overWaterPeople += 1;
+            break;
+          }
+          if (dz > -Infinity && wz < dz - 0.01) {
+            belowDeckPeople += 1;
+            break;
+          }
+        }
+      }
+      for (let i = 0; i < cartMesh.count; i += 1) {
+        cartMesh.getMatrixAt(i, mTmp);
+        for (const [lx, ly, lz] of cLow) {
+          vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
+          const wx = vTmp.x, wy = -vTmp.z, wz = vTmp.y;
+          const dz = maxDeckZAt(wx, wy);
+          if (dz === -Infinity && !isSolid(wx, wy)) {
+            overWaterCarts += 1;
+            break;
+          }
+          if (dz > -Infinity && wz < dz - 0.01) {
+            belowDeckCarts += 1;
+            break;
+          }
+        }
+      }
+      const cacheSize = (pLayer as unknown as { poseCache: Map<number, unknown> }).poseCache.size;
+      expect(cacheSize).toBe(pLayer.renderedCount().people);
     };
-    const onBr = (x: number, y: number): boolean =>
-      layout.streets.bridges.some((br) => {
-        const dx = br.x1 - br.x0;
-        const dy = br.y1 - br.y0;
-        const len = Math.hypot(dx, dy);
-        if (len < 1) return false;
-        const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
-        if (proj < 0 || proj > len) return false;
-        return Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len <= br.width * 0.5;
-      });
-    for (let i = 0; i < crowdMesh.count; i += 1) {
-      crowdMesh.getMatrixAt(i, mTmp);
-      for (const [lx, ly, lz] of pLow) {
-        vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
-        if (!isSolid(vTmp.x, -vTmp.z) && !onBr(vTmp.x, -vTmp.z)) {
-          overWaterPeople += 1;
-          break;
-        }
-      }
-    }
-    for (let i = 0; i < cartMesh.count; i += 1) {
-      cartMesh.getMatrixAt(i, mTmp);
-      for (const [lx, ly, lz] of cLow) {
-        vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
-        if (!isSolid(vTmp.x, -vTmp.z) && !onBr(vTmp.x, -vTmp.z)) {
-          overWaterCarts += 1;
-          break;
-        }
-      }
-    }
+    auditPeopleSnapshot(sim.people.people, 780);
+    expect(pLayer.renderedCount().people).toBeGreaterThan(200);
+    // Also check seed 53 spawn (05:00:00, bridge-over-water nodes) and 06:39:25 / 06:46:40 (Ponte Papadopoli & bridge 543)
+    const sim53 = new Sim(layout, { seed: 53, startTime: 5 * 3600 });
+    auditPeopleSnapshot(sim53.people.people, 0);
+    sim53.run(5965);
+    auditPeopleSnapshot(sim53.people.people, 5965);
+    sim53.run(435);
+    auditPeopleSnapshot(sim53.people.people, 6400);
     expect(overWaterPeople).toBe(0);
     expect(overWaterCarts).toBe(0);
+    expect(belowDeckPeople).toBe(0);
+    expect(belowDeckCarts).toBe(0);
+
+    // F21: Preserved OSM inner courtyards stay open to the sky (0 roof hits over empty courtyards)
+    const withHoles = layout.buildings.filter((b) => b.holes && b.holes.length > 0);
+    expect(withHoles.length).toBeGreaterThanOrEqual(400);
+    const roofMesh = bGroup.getObjectByName('venice-roofs') as THREE.Mesh;
+    const skyRay = new THREE.Raycaster();
+    let coveredEmptyCourtyards = 0;
+    for (let bi = 0; bi < layout.buildings.length; bi += 1) {
+      const b = layout.buildings[bi];
+      if (!b.holes) continue;
+      for (const h of b.holes) {
+        let hx = 0, hy = 0;
+        for (let i = 0; i < h.length; i += 2) { hx += h[i]; hy += h[i + 1]; }
+        hx /= h.length / 2;
+        hy /= h.length / 2;
+        if (!pointInFlatRing(hx, hy, h)) continue;
+        // Skip courtyards containing a separate distinct OSM inner pavilion/structure
+        if (layout.buildings.some((o, oi) => oi !== bi && pointInFlatRing(hx, hy, o.poly))) continue;
+        skyRay.set(new THREE.Vector3(hx, 150, -hy), new THREE.Vector3(0, -1, 0));
+        if (skyRay.intersectObject(roofMesh, false).length > 0) coveredEmptyCourtyards += 1;
+      }
+    }
+    expect(coveredEmptyCourtyards).toBe(0);
+    // F21: Every rendered Venetian flared chimney stays strictly inside its own building footprint and outside any courtyard hole
+    let exteriorChimneys = 0;
+    let checkedChimneys = 0;
+    for (let bi = 0; bi < layout.buildings.length; bi += 4) {
+      const b = layout.buildings[bi];
+      if (b.kind !== 'palazzo' && b.kind !== 'house') continue;
+      const single = buildBuildings([b]);
+      const st = single.group.getObjectByName('venice-landmarks-and-stone') as THREE.Mesh;
+      const pos = st.geometry.getAttribute('position');
+      if (!pos || pos.count === 0) continue;
+      checkedChimneys += 1;
+      for (let k = 0; k < pos.count; k += 1) {
+        const x = pos.getX(k);
+        const y = -pos.getZ(k);
+        const inOuter = pointInFlatRing(x, y, b.poly);
+        const inHole = b.holes?.some((h) => pointInFlatRing(x, y, h)) ?? false;
+        if (!inOuter || inHole) {
+          exteriorChimneys += 1;
+          break;
+        }
+      }
+    }
+    expect(checkedChimneys).toBeGreaterThan(800);
+    expect(exteriorChimneys).toBe(0);
 
     // Distant-view ground depth parity: island slab uses zero artificial polygonOffset so water never bleeds through dry paving
     const gnd = buildGround(layout.land, layout.canals);
     const islMesh = gnd.group.getObjectByName('venice-islands') as THREE.Mesh;
     expect((islMesh.material as THREE.MeshLambertMaterial).polygonOffset).toBe(false);
-    // F0: Embankment walls never emit ghost walls inside open canal cutouts (every embankment quad sits on true shoreline)
+    // F0: Embankment walls never emit ghost walls inside open canal cutouts, AND decoded 3D vessel hull triangles
+    // have strictly zero intersections with rendered embankments, bridges, bridge rails or solid island paving
+    // across both opening clear tide and extreme natural Acqua Alta (seed 13).
     const wallMesh = gnd.group.getObjectByName('venice-embankments') as THREE.Mesh;
     const wPos = wallMesh.geometry.getAttribute('position');
     expect(wPos.count).toBeGreaterThan(1000);
+    gnd.group.updateMatrixWorld(true);
+    const CELL = 20;
+    const envTris: [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, string][] = [];
+    const envGrid = new Map<number, number[]>();
+    const tv0 = new THREE.Vector3();
+    const tv1 = new THREE.Vector3();
+    const tv2 = new THREE.Vector3();
+    const envNames = new Set(['venice-islands', 'venice-surfaces', 'venice-embankments', 'venice-bridges', 'venice-bridge-rails']);
+    for (const root of [gnd.group, brGroup]) {
+      root.traverse((obj) => {
+        if (!(obj instanceof THREE.Mesh) || !envNames.has(obj.name)) return;
+        const pos = obj.geometry.getAttribute('position');
+        const idx = obj.geometry.getIndex();
+        const cnt = idx ? idx.count : pos.count;
+        for (let i = 0; i < cnt; i += 3) {
+          const ia = idx ? idx.getX(i) : i;
+          const ib = idx ? idx.getX(i + 1) : i + 1;
+          const ic = idx ? idx.getX(i + 2) : i + 2;
+          tv0.fromBufferAttribute(pos, ia).applyMatrix4(obj.matrixWorld);
+          tv1.fromBufferAttribute(pos, ib).applyMatrix4(obj.matrixWorld);
+          tv2.fromBufferAttribute(pos, ic).applyMatrix4(obj.matrixWorld);
+          const x0 = Math.min(tv0.x, tv1.x, tv2.x);
+          const x1 = Math.max(tv0.x, tv1.x, tv2.x);
+          const y0 = Math.min(tv0.y, tv1.y, tv2.y);
+          const y1 = Math.max(tv0.y, tv1.y, tv2.y);
+          const z0 = Math.min(tv0.z, tv1.z, tv2.z);
+          const z1 = Math.max(tv0.z, tv1.z, tv2.z);
+          const ti = envTris.length;
+          envTris.push([tv0.x, tv0.y, tv0.z, tv1.x, tv1.y, tv1.z, tv2.x, tv2.y, tv2.z, x0, x1, y0, y1, z0, z1, obj.name]);
+          for (let cx = Math.floor(x0 / CELL); cx <= Math.floor(x1 / CELL); cx += 1) {
+            for (let cz = Math.floor(z0 / CELL); cz <= Math.floor(z1 / CELL); cz += 1) {
+              const k = (cx + 10000) * 20000 + (cz + 10000);
+              let bucket = envGrid.get(k);
+              if (!bucket) {
+                bucket = [];
+                envGrid.set(k, bucket);
+              }
+              bucket.push(ti);
+            }
+          }
+        }
+      });
+    }
+    const segTri = (
+      px: number, py: number, pz: number, qx: number, qy: number, qz: number,
+      ax: number, ay: number, az: number, bx: number, by: number, bz: number, cx: number, cy: number, cz: number,
+    ): [number, number] | null => {
+      const dx = qx - px, dy = qy - py, dz = qz - pz;
+      const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+      const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+      const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
+      const det = e1x * hx + e1y * hy + e1z * hz;
+      if (Math.abs(det) < 1e-9) return null;
+      const inv = 1 / det;
+      const sx = px - ax, sy = py - ay, sz = pz - az;
+      const u = (sx * hx + sy * hy + sz * hz) * inv;
+      if (u < -1e-6 || u > 1 + 1e-6) return null;
+      const qvx = sy * e1z - sz * e1y, qvy = sz * e1x - sx * e1z, qvz = sx * e1y - sy * e1x;
+      const v = (dx * qvx + dy * qvy + dz * qvz) * inv;
+      if (v < -1e-6 || u + v > 1 + 1e-6) return null;
+      const t = (e2x * qvx + e2y * qvy + e2z * qvz) * inv;
+      if (t < 1e-5 || t > 1 - 1e-5) return null;
+      return [px + dx * t, -(pz + dz * t)];
+    };
+    const triHit = (a: number[], b: number[]): [number, number] | null => {
+      if (a[10] < b[9] || a[9] > b[10] || a[12] < b[11] || a[11] > b[12] || a[14] < b[13] || a[13] > b[14]) return null;
+      return (
+        segTri(a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]) ??
+        segTri(a[3], a[4], a[5], a[6], a[7], a[8], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]) ??
+        segTri(a[6], a[7], a[8], a[0], a[1], a[2], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]) ??
+        segTri(b[0], b[1], b[2], b[3], b[4], b[5], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]) ??
+        segTri(b[3], b[4], b[5], b[6], b[7], b[8], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]) ??
+        segTri(b[6], b[7], b[8], b[0], b[1], b[2], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8])
+      );
+    };
+    const kindModelId: Record<string, string> = {
+      vaporetto: 'venice-vaporetto', gondola: 'venice-gondola', traghetto: 'venice-traghetto',
+      waterTaxi: 'venice-water-taxi', cargoBarge: 'venice-cargo-barge', wasteBarge: 'venice-waste-barge', emergency: 'venice-emergency',
+    };
+    const localHullTris = new Map<string, number[][]>();
+    for (const [mid, mod] of models) {
+      const pos = mod.geometry.getAttribute('position');
+      const idx = mod.geometry.getIndex();
+      const cnt = idx ? idx.count : pos.count;
+      const arr: number[][] = [];
+      for (let i = 0; i < cnt; i += 3) {
+        const ia = idx ? idx.getX(i) : i;
+        const ib = idx ? idx.getX(i + 1) : i + 1;
+        const ic = idx ? idx.getX(i + 2) : i + 2;
+        arr.push([pos.getX(ia), pos.getY(ia), pos.getZ(ia), pos.getX(ib), pos.getY(ib), pos.getZ(ib), pos.getX(ic), pos.getY(ic), pos.getZ(ic)]);
+      }
+      localHullTris.set(mid, arr);
+    }
+    const auditVesselMeshes = (sSim: Sim, tSec: number): number => {
+      vLayer.update(sSim.marine.vessels, sSim.tide.lagoonLevelM, 0, tSec);
+      let hits = 0;
+      for (const child of vLayer.group.children) {
+        if (!(child instanceof THREE.InstancedMesh)) continue;
+        const vids = (child.userData?.vesselIds as number[]) ?? [];
+        for (let i = 0; i < child.count; i += 1) {
+          const v = sSim.marine.vessels.find((x) => x.id === vids[i]);
+          if (!v) continue;
+          child.getMatrixAt(i, mTmp);
+          const lTris = localHullTris.get(kindModelId[v.kind]) ?? [];
+          let vminX = Infinity, vmaxX = -Infinity, vminY = Infinity, vmaxY = -Infinity, vminZ = Infinity, vmaxZ = -Infinity;
+          const wTris: number[][] = [];
+          for (const t of lTris) {
+            tv0.set(t[0], t[1], t[2]).applyMatrix4(mTmp);
+            tv1.set(t[3], t[4], t[5]).applyMatrix4(mTmp);
+            tv2.set(t[6], t[7], t[8]).applyMatrix4(mTmp);
+            const x0 = Math.min(tv0.x, tv1.x, tv2.x), x1 = Math.max(tv0.x, tv1.x, tv2.x);
+            const y0 = Math.min(tv0.y, tv1.y, tv2.y), y1 = Math.max(tv0.y, tv1.y, tv2.y);
+            const z0 = Math.min(tv0.z, tv1.z, tv2.z), z1 = Math.max(tv0.z, tv1.z, tv2.z);
+            if (x0 < vminX) vminX = x0; if (x1 > vmaxX) vmaxX = x1;
+            if (y0 < vminY) vminY = y0; if (y1 > vmaxY) vmaxY = y1;
+            if (z0 < vminZ) vminZ = z0; if (z1 > vmaxZ) vmaxZ = z1;
+            wTris.push([tv0.x, tv0.y, tv0.z, tv1.x, tv1.y, tv1.z, tv2.x, tv2.y, tv2.z, x0, x1, y0, y1, z0, z1]);
+          }
+          const seen = new Set<number>();
+          outerHull: for (let cx = Math.floor(vminX / CELL); cx <= Math.floor(vmaxX / CELL); cx += 1) {
+            for (let cz = Math.floor(vminZ / CELL); cz <= Math.floor(vmaxZ / CELL); cz += 1) {
+              const bucket = envGrid.get((cx + 10000) * 20000 + (cz + 10000));
+              if (!bucket) continue;
+              for (const ti of bucket) {
+                if (seen.has(ti)) continue;
+                seen.add(ti);
+                const st = envTris[ti];
+                if (vmaxX < st[9] || vminX > st[10] || vmaxY < st[11] || vminY > st[12] || vmaxZ < st[13] || vminZ > st[14]) continue;
+                for (const wt of wTris) {
+                  const pt = triHit(wt, st as unknown as number[]);
+                  if (!pt) continue;
+                  if ((st[15] === 'venice-islands' || st[15] === 'venice-surfaces') && !isSolid(pt[0], pt[1])) continue;
+                  hits += 1;
+                  break outerHull;
+                }
+              }
+            }
+          }
+        }
+      }
+      return hits;
+    };
+    let mesh3dHullHits = auditVesselMeshes(sim, 780);
+    const aaSim = new Sim(layout, { seed: 13, startTime: 8 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
+    mesh3dHullHits += auditVesselMeshes(aaSim, 0);
+    aaSim.run(1800);
+    mesh3dHullHits += auditVesselMeshes(aaSim, 1800);
+    aaSim.run(1800);
+    mesh3dHullHits += auditVesselMeshes(aaSim, 3600);
+    expect(mesh3dHullHits).toBe(0);
+
     let ghostCanalWalls = 0;
     const vCenterWater = sim.marine.vessels.filter((v) => v.state === 'underway');
     for (const v of vCenterWater) {

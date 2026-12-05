@@ -2,7 +2,7 @@
   "source": "OpenStreetMap, via the Overpass API",
   "license": "Open Database License (ODbL) 1.0, https://opendatacommons.org/licenses/odbl/",
   "attribution": "© OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
-  "osmBase": "2026-12-04T09:30:53Z",
+  "osmBase": "2026-12-05T17:05:09Z",
   "bbox": [
     45.42,
     12.302,
@@ -18,41 +18,41 @@
       "theme": "water",
       "query": "[out:json][timeout:170][bbox:45.42,12.302,45.452,12.368];\n(way[\"natural\"=\"coastline\"];way[\"natural\"=\"water\"];relation[\"natural\"=\"water\"];way[\"waterway\"];nwr[\"place\"~\"island|islet\"];nwr[\"man_made\"~\"pier|quay|breakwater\"];node[\"amenity\"=\"ferry_terminal\"];way[\"amenity\"=\"ferry_terminal\"];relation[\"route\"=\"ferry\"];);\nout body;\n>>;\nout skel qt;",
       "endpoint": "https://overpass-api.de/api/interpreter",
-      "fetchedAt": "2026-12-04T09:28:07.782Z",
-      "osmBase": "2026-12-04T09:26:51Z",
+      "fetchedAt": "2026-12-05T17:01:37.905Z",
+      "osmBase": "2026-12-05T17:00:06Z",
       "elements": 102508,
       "bytes": 10664584,
-      "sha256": "a50c23ea423e7fb5b655983aa1f465335035ca9e0dec6d561cfd5b46c05d0169"
+      "sha256": "eb19ca19e1a9898ab9bf5ad38d85478367392ade07ecd9dbf71cf524600face9"
     },
     "streets": {
       "theme": "streets",
       "query": "[out:json][timeout:170][bbox:45.42,12.302,45.452,12.368];\n(way[\"highway\"~\"footway|pedestrian|steps|path|residential|living_street|unclassified|tertiary|secondary|primary|service|trunk\"];way[\"bridge\"];way[\"railway\"~\"rail|tram|monorail|funicular\"];node[\"railway\"~\"station|stop\"];way[\"place\"=\"square\"];);\nout body;\n>;\nout skel qt;",
-      "endpoint": "https://overpass-api.de/api/interpreter",
-      "fetchedAt": "2026-12-04T09:31:16.369Z",
-      "osmBase": "2026-12-04T09:29:51Z",
+      "endpoint": "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+      "fetchedAt": "2026-12-05T17:05:25.905Z",
+      "osmBase": "2026-12-05T17:03:06Z",
       "elements": 40634,
-      "bytes": 5296107,
-      "sha256": "d4d3cabee39c8fbeeedd7dca8aaa03e0263d7c28ded844068cbd70e45ec0731b"
+      "bytes": 5296106,
+      "sha256": "16a6f19059a0964ed21949b1c05cafeb13a0e2e94e6fdba69e0a899a9b87289d"
     },
     "buildings": {
       "theme": "buildings",
       "query": "[out:json][timeout:170][bbox:45.42,12.302,45.452,12.368];\n(way[\"building\"];relation[\"building\"];way[\"building:part\"];);\nout body;\n>>;\nout skel qt;",
-      "endpoint": "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-      "fetchedAt": "2026-12-04T09:31:42.611Z",
-      "osmBase": "2026-12-04T09:29:51Z",
+      "endpoint": "https://overpass-api.de/api/interpreter",
+      "fetchedAt": "2026-12-05T17:06:11.482Z",
+      "osmBase": "2026-12-05T17:05:09Z",
       "elements": 112733,
-      "bytes": 12263271,
-      "sha256": "96f7a898cc58268c14676c31b5fe776ad52667df33f85c70bd3a85d3c10d48c7"
+      "bytes": 12263272,
+      "sha256": "5337c785a426c1935c51392052cfdd62598983dfa26368470ad72153d89269f7"
     },
     "places": {
       "theme": "places",
       "query": "[out:json][timeout:170][bbox:45.42,12.302,45.452,12.368];\n(node[\"shop\"];way[\"shop\"];node[\"amenity\"];way[\"amenity\"];node[\"tourism\"];way[\"tourism\"];node[\"historic\"];way[\"historic\"];node[\"craft\"];way[\"leisure\"~\"park|garden|marina|pitch\"];way[\"landuse\"];way[\"natural\"~\"wood|grass|scrub|wetland\"];node[\"place\"~\"suburb|quarter|neighbourhood|square|island|islet\"];);\nout body;\n>;\nout skel qt;",
       "endpoint": "https://overpass-api.de/api/interpreter",
-      "fetchedAt": "2026-12-04T09:32:22.866Z",
-      "osmBase": "2026-12-04T09:30:53Z",
-      "elements": 23179,
-      "bytes": 3382001,
-      "sha256": "c1a055999e3941dc66fea78e2a78fe5475868b9b77b7e2bee95463eccf938773"
+      "fetchedAt": "2026-12-05T17:06:48.960Z",
+      "osmBase": "2026-12-05T17:05:09Z",
+      "elements": 23180,
+      "bytes": 3382345,
+      "sha256": "e8b46fa7a2831b482f9882604a18f09ce2b9754775d1b485b83f3e5cf4db530e"
     }
   },
   "generatedBy": "tools/osm/fetch.mjs then tools/osm/build-layout.ts"
