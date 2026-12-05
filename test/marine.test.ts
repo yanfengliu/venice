@@ -307,6 +307,28 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(rider.state).toBe('riding-taxi');
     expect(tBoat.trackedPassengerIds.has(rider.id)).toBe(true);
 
+    // F13 (displaced gondola): a gondola docked away from its home stazio can NEVER be booked for a rider at home stazio,
+    // and completing a truncated route away from home drops the rider beside the gondola's actual node (not 1 km away!)
+    const gSim = new Sim(layout, { seed: 7, startTime: 11 * 3600 });
+    const gStazio = layout.canals.stazi.find((s) => s.kind === 'gondola')!;
+    const farNode = layout.canals.nodes.find((n) => Math.hypot(n.x - gStazio.x, n.y - gStazio.y) > 400)!;
+    for (const g of gSim.marine.vessels) {
+      if (g.kind === 'gondola' && g.homeId === gStazio.id) {
+        g.state = 'docked';
+        g.nodeId = farNode.id;
+        g.x = farNode.x;
+        g.y = farNode.y;
+        g.bookedPersonId = null;
+      }
+    }
+    expect(gSim.marine.boardGondolaAtStazio(12345, gStazio.id, 90, gSim.tide.lagoonLevelM)).toBeNull();
+
+    // F39 (ACTV service clock checksum): mutating sinceLastCallS MUST alter MarineSim.checksum()!
+    const actvBoat = gSim.marine.vessels.find((v) => v.kind === 'vaporetto')!;
+    const hBeforeClk = gSim.marine.checksum();
+    actvBoat.sinceLastCallS += 1;
+    expect(gSim.marine.checksum()).not.toBe(hBeforeClk);
+
     // F44: MarineSim.pointInBP matches pointInFlatRing bit-for-bit on ALL island & cutout vertices
     const mAny = sim.marine as unknown as {
       landIslands: { outer: { ring: readonly number[] }; holes: { ring: readonly number[] }[] }[];

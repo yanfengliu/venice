@@ -120,6 +120,7 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
   const enforceBtns = [...el.querySelectorAll<HTMLButtonElement>('[data-enforce]')];
   const regattaBtn = el.querySelector<HTMLButtonElement>('[data-regatta]');
   let lastUpdateAt = -1;
+  let lastSim: Sim | null = null;
   let lastLogSeq = -1;
 
   for (const b of weatherBtns)
@@ -166,7 +167,7 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
     update(sim: Sim): void {
       if (!el.classList.contains('is-open')) return;
       const now = performance.now();
-      if (lastUpdateAt >= 0 && now - lastUpdateAt < 180) return;
+      if (sim === lastSim && lastUpdateAt >= 0 && now - lastUpdateAt < 180) return;
       lastUpdateAt = now;
       const t = sim.tide;
       const e = sim.economy;
@@ -196,7 +197,8 @@ export function createOpsPanel(parent: HTMLElement, cb: OpsCallbacks): OpsPanel 
       for (const b of enforceBtns) b.classList.toggle('is-active', b.dataset.enforce === m.speedEnforcement);
       regattaBtn?.classList.toggle('is-active', m.regattaClosure);
 
-      if (sim.eventLogSeq === lastLogSeq) return;
+      if (sim === lastSim && sim.eventLogSeq === lastLogSeq) return;
+      lastSim = sim;
       lastLogSeq = sim.eventLogSeq;
       const logEl = stat('log');
       const entries = sim.eventLog.slice(-6).reverse();

@@ -80,10 +80,11 @@ export function pickEntity(
   let bestDist = 30;
   let bestCamDist = Infinity;
 
-  // 1. Vessels (strict 3D mesh/OBB ray + LOS occlusion against buildings, bridges and opaque ACTV shelters, F22)
-  // When `vesselGroup` is supplied, test exact rendered hull triangles first so an empty OBB air corner
-  // in front of an ACTV pontoon/bridge can NEVER select a vessel whose real hull lies behind the occluder!
-  let exactMeshHitDist = Infinity;
+  // 1. Vessels (strict per-instance 3D mesh raycast + LOS occlusion against buildings, bridges and ACTV pontoons, F22)
+  // Map every rendered InstancedMesh hit `(hit.object, hit.instanceId)` directly to its exact `vessel.id` so we
+  // never attribute one vessel's mesh hit to another candidate or miss a visible craft due to stale bounds.
+  const exactHitDistByVessel = new Map<number, number>();
+  let directMeshPick: { id: number; dist: number } | null = null;
   if (vesselGroup && w > 0 && vh > 0) {
     if (occluders.length === 0) {
       ndc.set((clientX / Math.max(1, w)) * 2 - 1, -(clientY / Math.max(1, vh)) * 2 + 1);
@@ -92,7 +93,18 @@ export function pickEntity(
       raycaster.far = 20_000;
     }
     const vHits = raycaster.intersectObject(vesselGroup, true);
-    if (vHits.length > 0) exactMeshHitDist = vHits[0].distance;
+    for (const hit of vHits) {
+      const ids = hit.object.userData?.vesselIds as number[] | undefined;
+      const vid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
+      if (vid === undefined) continue;
+      if (!exactHitDistByVessel.has(vid)) exactHitDistByVessel.set(vid, hit.distance);
+      if (!directMeshPick && hit.distance < rayOccluderDist - 0.05) {
+        directMeshPick = { id: vid, dist: hit.distance };
+      }
+    }
+  }
+  if (directMeshPick) {
+    return { kind: 'vessel', id: directMeshPick.id };
   }
   const rayOrigin = raycaster.ray.origin;
   const rayDir = raycaster.ray.direction;
@@ -134,8 +146,9 @@ export function pickEntity(
     const camDist = worldPt.set(v.x, h, -v.y).distanceTo(camera.position);
     if (rayHitsHull) {
       if (vesselGroup) {
-        // Exact rendered triangle raycast: if an occluder sits closer than the rendered hull triangle, reject!
-        if (exactMeshHitDist >= rayOccluderDist - 0.05) continue;
+        // Exact per-vessel triangle hit: if this vessel was not hit unoccluded above, reject (occluded or empty air corner)!
+        const ownHitDist = exactHitDistByVessel.get(v.id);
+        if (ownHitDist === undefined || ownHitDist >= rayOccluderDist - 0.05) continue;
       } else {
         // OBB-only fallback (no vessel mesh): require BOTH entry `tMin` AND interior midpoint `(tMin + tMax) * 0.5`
         // strictly in front of the occluder so grazing an empty air corner in front of a pontoon cannot pierce it (F22)!
@@ -143,7 +156,8 @@ export function pickEntity(
         if (tMax > rayOccluderDist && (tMin + tMax) * 0.5 >= rayOccluderDist - 0.05) continue;
       }
     } else {
-      // Near-miss pixel: vessel center must sit strictly in front of any occluder on the click ray AND clear LOS!
+      // Near-miss pixel: if the click ray itself directly hit another vessel's mesh (occluded or not), or an occluder
+      // sits closer than this vessel center, or center LOS is blocked, reject!
       if (camDist >= rayOccluderDist - 0.05) continue;
       if (isOccluded(camera, v.x, v.y, h, occluders, 0.08)) continue;
     }

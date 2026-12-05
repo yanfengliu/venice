@@ -6,6 +6,7 @@ import { project } from '../src/shared/geo.ts';
 import { WalkNet } from '../src/sim/city/walk-net.ts';
 import { CONFIG } from '../src/sim/config.ts';
 import { Sim } from '../src/sim/sim.ts';
+import { createOpsPanel } from '../src/ui/ops.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
 
 describe('Venice economy, logistics and human behavior', async () => {
@@ -407,7 +408,7 @@ describe('Venice economy, logistics and human behavior', async () => {
     expect(hHalf).not.toBe(hOneHalf);
     guest.checkoutHour = origCo;
 
-    // F42: eventLogSeq keeps advancing monotonically past the 60-entry log cap so Ops panel never freezes
+    // F42: eventLogSeq keeps advancing monotonically past the 60-entry log cap and Ops panel invalidates on Sim replacement (time jump)
     for (let i = 0; i < 65; i += 1) a.log(`cap-fill-${i}`);
     expect(a.eventLog.length).toBe(60);
     const seqBefore = a.eventLogSeq;
@@ -415,6 +416,110 @@ describe('Venice economy, logistics and human behavior', async () => {
     expect(a.eventLog.length).toBe(60);
     expect(a.eventLogSeq).toBe(seqBefore + 1);
     a.setAccessFee(5);
+
+    // Mount real createOpsPanel on a minimal DOM stub and verify Sim replacement with identical eventLogSeq=6 refreshes the log immediately
+    interface FakeNode {
+      textContent: string;
+      className: string;
+      innerHTML: string;
+      dataset: Record<string, string>;
+      children: FakeNode[];
+      classList: { toggle(c: string, force?: boolean): boolean; contains(c: string): boolean };
+      appendChild(n: FakeNode): FakeNode;
+      append(...nodes: FakeNode[]): void;
+      replaceChildren(...nodes: FakeNode[]): void;
+      addEventListener(): void;
+      querySelector(sel: string): FakeNode | null;
+      querySelectorAll(sel: string): FakeNode[];
+    }
+    const mkNode = (): FakeNode => {
+      const classes = new Set<string>();
+      const stats = new Map<string, FakeNode>();
+      const node: FakeNode = {
+        textContent: '',
+        className: '',
+        innerHTML: '',
+        dataset: {},
+        children: [],
+        classList: {
+          toggle(c: string, force?: boolean): boolean {
+            const on = force === undefined ? !classes.has(c) : force;
+            if (on) classes.add(c);
+            else classes.delete(c);
+            return on;
+          },
+          contains(c: string): boolean {
+            return classes.has(c);
+          },
+        },
+        appendChild(n: FakeNode): FakeNode {
+          node.children.push(n);
+          return n;
+        },
+        append(...nodes: FakeNode[]): void {
+          node.children.push(...nodes);
+        },
+        replaceChildren(...nodes: FakeNode[]): void {
+          node.children = [...nodes];
+        },
+        addEventListener(): void {},
+        querySelector(sel: string): FakeNode | null {
+          let m = stats.get(sel);
+          if (!m) {
+            m = mkNode();
+            stats.set(sel, m);
+          }
+          return m;
+        },
+        querySelectorAll(): FakeNode[] {
+          return [];
+        },
+      };
+      return node;
+    };
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      createElement: () => mkNode(),
+      createDocumentFragment: () => mkNode(),
+      createTextNode: (t: string) => {
+        const n = mkNode();
+        n.textContent = t;
+        return n;
+      },
+    };
+    try {
+      const root = mkNode();
+      const panel = createOpsPanel(root as unknown as HTMLElement, {
+        onWeather: () => {},
+        onMose: () => {},
+        onAccessFee: () => {},
+        onHeadway: () => {},
+        onEnforce: () => {},
+        onRegatta: () => {},
+      });
+      panel.setVisible(true);
+      const simA = new Sim(layout, { seed: 7, startTime: 8 * 3600 });
+      const simB = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 });
+      while (simA.eventLogSeq < 4) simA.log(`alpha-${simA.eventLogSeq}`);
+      simA.setAccessFee(10);
+      simA.setAccessFee(20);
+      while (simB.eventLogSeq < 4) simB.log(`beta-${simB.eventLogSeq}`);
+      simB.setHeadwayMode('peak');
+      simB.setSpeedEnforcement('strict');
+      expect(simA.eventLogSeq).toBe(6);
+      expect(simB.eventLogSeq).toBe(6);
+      panel.update(simA);
+      const logNode = panel.el.querySelector('[data-stat="log"]') as unknown as FakeNode;
+      const flattenText = (n: FakeNode): string =>
+        n.textContent + n.children.map((c) => flattenText(c)).join('|');
+      expect(flattenText(logNode)).toContain('€20');
+      panel.update(simB);
+      const afterText = flattenText(logNode);
+      expect(afterText).toContain('strict');
+      expect(afterText).not.toContain('€20');
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
 
     const vap = a.marine.vessels.find((v) => v.kind === 'vaporetto' && v.stopIds.length > 2)!;
     const baseStops = a.checksum();

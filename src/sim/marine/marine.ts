@@ -13,12 +13,15 @@
 import { angleDiff, clamp } from '../behaviour/geometry.ts';
 import { bridgeArchOffset, pointInFlatRing } from '../../shared/geo.ts';
 import type { BuildingData, CanalEdge, Canals, Land, Streets } from '../../shared/layout.ts';
-import { elevationAt } from '../../shared/sestieri.ts';
+import { elevationAt, railElevationAt } from '../../shared/sestieri.ts';
 import { CONFIG } from '../config.ts';
 import type { Rng } from '../rng.ts';
 import type { TideSim } from '../water/tide.ts';
 import { CanalNet, type DirectedEdge } from './net.ts';
 import { specFor, stepHydrodynamics, type VesselClass } from './physics.ts';
+
+const HASH_F64 = new Float64Array(1);
+const HASH_U32 = new Uint32Array(HASH_F64.buffer);
 
 export type HeadwayMode = 'normal' | 'peak' | 'reduced';
 export type SpeedEnforcement = 'standard' | 'strict';
@@ -119,6 +122,8 @@ export interface Vessel {
   expectedLegBudgetS: number;
   /** Optional smooth off-fairway mooring glide target when a water taxi settles into idle (<= maxSpeedMs, F34). */
   idleGlideTarget: { x: number; y: number; heading: number } | null;
+  /** True while smoothly merging from a moored berth, eviction start or waiting pocket onto the starboard lane (F34/F37). */
+  mergingOntoLane: boolean;
   /** Assigned home stazio/wharf id. */
   homeId: string;
   /** Target wharf id for active cargo/waste run. */
@@ -328,6 +333,17 @@ export class MarineSim {
     minY: number;
     maxY: number;
   }[] = [];
+  private readonly railSpans: {
+    ax: number;
+    ay: number;
+    dx: number;
+    dy: number;
+    len2: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+  }[] = [];
   /** Minimum distance (m) from each canal node to the nearest solid street node so occupied craft never disembark mid-lagoon (F13). */
   private readonly canalNodeShoreDist: Float32Array;
   private lastLagoonLevelM: number;
@@ -387,6 +403,8 @@ export class MarineSim {
         const halfW = br.width * 0.5;
         const bmx = (br.x0 + br.x1) * 0.5;
         const bmy = (br.y0 + br.y1) * 0.5;
+        const isMajor =
+          br.style === 'rialto' || br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione';
         this.bridgeDecks.push({
           x0: br.x0,
           y0: br.y0,
@@ -397,12 +415,41 @@ export class MarineSim {
           baseZ: elevationAt(bmx, bmy),
           arch: br.arch,
           deckThick: br.style === 'rialto' ? 1.0 : 0.42,
-          segs: br.style === 'rialto' ? 14 : 10,
+          segs: isMajor ? 10 : 6,
           minX: Math.min(br.x0, br.x1) - halfW - 1,
           maxX: Math.max(br.x0, br.x1) + halfW + 1,
           minY: Math.min(br.y0, br.y1) - halfW - 1,
           maxY: Math.max(br.y0, br.y1) + halfW + 1,
         });
+      }
+      for (const rail of streets.rails) {
+        for (let k = 0; k < rail.length - 2; k += 2) {
+          const ax = rail[k];
+          const ay = rail[k + 1];
+          const bx = rail[k + 2];
+          const by = rail[k + 3];
+          // Only retain rail segments inside the Santa Lucia canal-crossing corridor so isHullClearOfBridges stays O(1)
+          const rMinX = Math.min(ax, bx) - 2.2;
+          const rMaxX = Math.max(ax, bx) + 2.2;
+          const rMinY = Math.min(ay, by) - 2.2;
+          const rMaxY = Math.max(ay, by) + 2.2;
+          if (rMaxX < -1650 || rMinX > -1120 || rMaxY < 350 || rMinY > 1010) continue;
+          const dx = bx - ax;
+          const dy = by - ay;
+          const len2 = dx * dx + dy * dy;
+          if (len2 < 1e-4) continue;
+          this.railSpans.push({
+            ax,
+            ay,
+            dx,
+            dy,
+            len2,
+            minX: rMinX,
+            maxX: rMaxX,
+            minY: rMinY,
+            maxY: rMaxY,
+          });
+        }
       }
       const sNodes = streets.nodes;
       for (let i = 0; i < canals.nodes.length; i += 1) {
@@ -743,6 +790,7 @@ export class MarineSim {
       chosen.route = trip;
       chosen.routeIndex = 0;
       chosen.edgeProgressM = 0;
+      chosen.mergingOntoLane = true;
       this.boardTrackedPassenger(chosen, personId);
       chosen.state = 'underway';
       this.cb.onTaxiPickup?.(chosen, personId);
@@ -751,6 +799,7 @@ export class MarineSim {
       chosen.route = chosenToPickup;
       chosen.routeIndex = 0;
       chosen.edgeProgressM = 0;
+      chosen.mergingOntoLane = true;
       chosen.state = 'underway';
     }
     return chosen;
@@ -760,36 +809,64 @@ export class MarineSim {
   boardGondolaAtStazio(personId: number, stazioId: string, fareEur: number, lagoonLevelM: number): Vessel | null {
     const stazio = this.net.stazioById.get(stazioId);
     if (!stazio) return null;
-    const gondola = this.vessels.find(
-      (v) => v.kind === 'gondola' && v.state === 'docked' && v.homeId === stazioId && v.bookedPersonId === null,
-    );
-    if (!gondola) return null;
-    if (!this.planGondolaLoop(gondola, lagoonLevelM)) return null;
-    if (gondola.route.length === 0 || !this.isLaneEntryClear(gondola, gondola.route[0])) {
-      gondola.route = [];
-      return null;
+    const spec = specFor('gondola');
+    for (const gondola of this.vessels) {
+      if (
+        gondola.kind !== 'gondola' ||
+        gondola.state !== 'docked' ||
+        gondola.homeId !== stazioId ||
+        gondola.nodeId !== stazio.canalNode ||
+        gondola.bookedPersonId !== null
+      ) {
+        continue;
+      }
+      if (!this.planGondolaLoop(gondola, lagoonLevelM)) continue;
+      if (gondola.route.length === 0 || !this.isLaneEntryClear(gondola, gondola.route[0])) {
+        gondola.route = [];
+        continue;
+      }
+      const firstPose = this.net.sampleDirected(gondola.route[0], 0, this.starboardOf(gondola.route[0]));
+      const dToStart = Math.hypot(firstPose.x - gondola.x, firstPose.y - gondola.y);
+      let chordClear = true;
+      if (dToStart > spec.maxSpeedMs) {
+        const steps = Math.max(2, Math.ceil(dToStart / 2.5));
+        for (let k = 1; k <= steps; k += 1) {
+          const frac = k / steps;
+          const cx = gondola.x + (firstPose.x - gondola.x) * frac;
+          const cy = gondola.y + (firstPose.y - gondola.y) * frac;
+          if (
+            this.findYieldBlocker(gondola, cx, cy, firstPose.heading) !== -1 ||
+            !this.isHullInOpenWater(cx, cy, firstPose.heading, spec.lengthM, spec.beamM, 0.35)
+          ) {
+            chordClear = false;
+            break;
+          }
+        }
+      }
+      if (!chordClear) {
+        gondola.route = [];
+        continue;
+      }
+      const { zoneId: launchZone, exitDe: launchExit } = this.launchJunctionFor(gondola, gondola.route);
+      if (launchZone !== -1 && !this.tryAcquireJunction(gondola, launchZone, launchExit)) {
+        gondola.route = [];
+        continue;
+      }
+      if (this.isSingleDir(gondola.route[0].edge) && !this.acquireRioLock(gondola, gondola.route[0])) {
+        this.releaseJunction(gondola);
+        gondola.route = [];
+        continue;
+      }
+      gondola.bookedPersonId = personId;
+      gondola.activeFareEur = fareEur;
+      gondola.ambientPassengers = 0;
+      gondola.mergingOntoLane = true;
+      this.boardTrackedPassenger(gondola, personId);
+      gondola.state = 'underway';
+      gondola.waitSeconds = 0;
+      return gondola;
     }
-    const { zoneId: launchZone, exitDe: launchExit } = this.launchJunctionFor(gondola, gondola.route);
-    if (launchZone !== -1 && !this.tryAcquireJunction(gondola, launchZone, launchExit)) {
-      gondola.route = [];
-      return null;
-    }
-    if (this.isSingleDir(gondola.route[0].edge) && !this.acquireRioLock(gondola, gondola.route[0])) {
-      this.releaseJunction(gondola);
-      gondola.route = [];
-      return null;
-    }
-    const firstPose = this.net.sampleDirected(gondola.route[0], 0, this.starboardOf(gondola.route[0]));
-    gondola.x = firstPose.x;
-    gondola.y = firstPose.y;
-    gondola.heading = firstPose.heading;
-    gondola.bookedPersonId = personId;
-    gondola.activeFareEur = fareEur;
-    gondola.ambientPassengers = 0;
-    this.boardTrackedPassenger(gondola, personId);
-    gondola.state = 'underway';
-    gondola.waitSeconds = 0;
-    return gondola;
+    return null;
   }
 
   /** Dispatch an ambient (visual-only, zero-fare) water taxi cruise when taxis are idle. */
@@ -911,6 +988,7 @@ export class MarineSim {
         sinceLastCallS: 0,
         expectedLegBudgetS: 420,
         idleGlideTarget: null,
+        mergingOntoLane: false,
         homeId,
         targetWharfId: null,
         ...extras,
@@ -1191,6 +1269,24 @@ export class MarineSim {
         v.bookedPersonId = null;
         v.activeFareEur = 0;
         this.cb.onGondolaDropoff?.(v, pid, v.nodeId, 0, false);
+      }
+      // If an earlier interruption displaced this gondola away from its home stazio, deadhead it back home first (F13)!
+      const homeStazio = this.net.stazioById.get(v.homeId);
+      if (homeStazio && v.nodeId !== homeStazio.canalNode) {
+        const homeRoute = this.net.findRoute(v.nodeId, homeStazio.canalNode, {
+          airDraftM: spec.airDraftM,
+          beamM: spec.beamM,
+          lagoonLevelM,
+          preferRio: true,
+          closedEdges: this.closedEdges,
+        });
+        if (!homeRoute || homeRoute.length === 0) return false;
+        v.route = homeRoute;
+        v.routeIndex = 0;
+        v.edgeProgressM = 0;
+        v.ambientPassengers = 0;
+        v.passengers = v.trackedPassengerIds.size;
+        return true;
       }
       if (!this.planGondolaLoop(v, lagoonLevelM)) return false;
       v.bookedPersonId = null;
@@ -1644,7 +1740,7 @@ export class MarineSim {
     airDraftM: number,
     lagoonLevelM = this.lastLagoonLevelM,
   ): boolean {
-    if (this.bridgeDecks.length === 0) return true;
+    if (this.bridgeDecks.length === 0 && this.railSpans.length === 0) return true;
     const hl = lengthM * 0.5 + 0.15;
     const hb = beamM * 0.5 + 0.15;
     const reach = hl + hb + 1.5;
@@ -1676,6 +1772,29 @@ export class MarineSim {
             const z1 = br.baseZ + 0.25 + bridgeArchOffset((i0 + 1) / br.segs, br.arch);
             const soffit = z0 + (z1 - z0) * frac - br.deckThick;
             if (topZ >= soffit) return false;
+          }
+        }
+      }
+    }
+    if (this.railSpans.length > 0 && x + reach >= -1650 && x - reach <= -1120 && y + reach >= 350 && y - reach <= 1010) {
+      const railHalfLimit = 1.7;
+      for (let i = 0; i < this.railSpans.length; i += 1) {
+        const rs = this.railSpans[i];
+        if (x + reach < rs.minX || x - reach > rs.maxX || y + reach < rs.minY || y - reach > rs.maxY) continue;
+        for (let li = 0; li <= lSteps; li += 1) {
+          const fl = -hl + (li / lSteps) * (hl * 2);
+          for (const fb of [-hb, -hb * 0.5, 0, hb * 0.5, hb]) {
+            const px = x + c * fl - s * fb;
+            const py = y + s * fl + c * fb;
+            const u = clamp(((px - rs.ax) * rs.dx + (py - rs.ay) * rs.dy) / rs.len2, 0, 1);
+            const rx = rs.ax + rs.dx * u;
+            const ry = rs.ay + rs.dy * u;
+            const ddx = px - rx;
+            const ddy = py - ry;
+            if (ddx * ddx + ddy * ddy <= railHalfLimit * railHalfLimit) {
+              const soffit = railElevationAt(rx, ry) - 0.3;
+              if (topZ >= soffit) return false;
+            }
           }
         }
       }
@@ -1726,7 +1845,6 @@ export class MarineSim {
       // away so `glidingOntoLane` pulls smoothly forward away from any vessel behind us at <= maxSpeedMs (F34)!
       let chosenS = -1;
       let chosenPose: { x: number; y: number; heading: number } | null = null;
-      let chosenDist = 0;
       for (let s = 0; s <= maxS; s += 2) {
         const pose = this.net.sampleDirected(de, s, off);
         const d = Math.hypot(pose.x - taxi.x, pose.y - taxi.y);
@@ -1764,7 +1882,6 @@ export class MarineSim {
         if (this.findYieldBlocker(taxi, fwd.x, fwd.y, fwd.heading) !== -1) continue;
         chosenS = s;
         chosenPose = pose;
-        chosenDist = d;
         break;
       }
       if (chosenS === -1 || !chosenPose) continue;
@@ -1777,11 +1894,9 @@ export class MarineSim {
       taxi.route = [de];
       taxi.routeIndex = 0;
       taxi.edgeProgressM = chosenS;
-      if (chosenDist <= spec.maxSpeedMs * 0.92) {
-        taxi.x = chosenPose.x;
-        taxi.y = chosenPose.y;
-        taxi.heading = chosenPose.heading;
-      }
+      // F34: Keep (taxi.x, taxi.y, taxi.heading) untouched so `glidingOntoLane` moves strictly <= maxSpeedMs * dt
+      // without ever double-moving inside a single tick!
+      taxi.mergingOntoLane = true;
       taxi.state = 'underway';
       taxi.taxiPhase = 'idle';
       taxi.waitSeconds = 0;
@@ -3414,23 +3529,55 @@ export class MarineSim {
           const curDe = v.route[v.routeIndex];
           const geoStop = this.edgeSafeStopS.get(this.deKey(curDe));
           const maxS = geoStop !== undefined && geoStop > 2 ? Math.min(curDe.edge.length - 4, geoStop) : curDe.edge.length - 4;
-          const offsets = [0, -10, -20, -30, -42, -55, -70, 10, 20];
+          const offsets = [0, -6, 6, -12, 12, -20, 20, -30, 30, -42, -55];
+          let bestReentry: { s: number; x: number; y: number; heading: number; dist: number } | null = null;
           for (const ds of offsets) {
             const s = clamp(v.edgeProgressM + ds, 0, Math.max(0, maxS));
             const rp = this.net.sampleDirected(curDe, s, this.starboardOf(curDe));
+            const dToPocket = Math.hypot(rp.x - v.x, rp.y - v.y);
+            if (bestReentry && dToPocket >= bestReentry.dist) continue;
             let ok = true;
+            // Verify glide chord from waiting pocket to lane stays in open water and clear of bridges (F0, F2, F37).
+            // Keep hull aligned parallel to canal (`rp.heading`) so a 23.8 m vaporetto crabs off the quay without
+            // swinging its stern 90° into the bank!
+            if (dToPocket > spec.maxSpeedMs * dt) {
+              const gSteps = Math.max(2, Math.ceil(dToPocket / 6));
+              for (let gs = 1; gs < gSteps; gs += 1) {
+                const frac = gs / gSteps;
+                const gx = v.x + (rp.x - v.x) * frac;
+                const gy = v.y + (rp.y - v.y) * frac;
+                if (
+                  !this.isHullInOpenWater(gx, gy, rp.heading, spec.lengthM, spec.beamM, 0.3) ||
+                  !this.isHullClearOfBridges(gx, gy, rp.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
+                ) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (!ok) continue;
             for (const u of this.vessels) {
               if (u.id === v.id) continue;
               const su = specFor(u.kind);
-              if (Math.abs(rp.x - u.x) > 34 || Math.abs(rp.y - u.y) > 34) continue;
-              if (hullsOverlap(rp.x, rp.y, rp.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.35)) {
+              if (u.state === 'underway' && u.routeIndex < u.route.length) {
+                const uDe = u.route[u.routeIndex];
+                if (uDe.edgeId === curDe.edgeId && uDe.reversed === curDe.reversed) {
+                  const minSep = (spec.lengthM + su.lengthM) * 0.5 + 3.5;
+                  if (u.edgeProgressM >= s - minSep && u.edgeProgressM <= s + minSep) {
+                    ok = false;
+                    break;
+                  }
+                }
+              }
+              if (Math.abs(rp.x - u.x) > 36 || Math.abs(rp.y - u.y) > 36) continue;
+              if (hullsOverlap(rp.x, rp.y, rp.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.8)) {
                 ok = false;
                 break;
               }
             }
-            if (ok) return { s, x: rp.x, y: rp.y, heading: rp.heading };
+            if (ok) bestReentry = { s, x: rp.x, y: rp.y, heading: rp.heading, dist: dToPocket };
           }
-          return null;
+          return bestReentry;
         };
         if (berthInfo) this.enqueueBerthWaiter(v, berthInfo.key);
         const alreadyHeld = berthInfo ? v.heldBerthKey === berthInfo.key : true;
@@ -3440,9 +3587,17 @@ export class MarineSim {
           v.waitSeconds = 0;
           if (v.routeIndex < v.route.length) {
             v.edgeProgressM = reentry.s;
-            v.x = reentry.x;
-            v.y = reentry.y;
-            v.heading = reentry.heading;
+            // F37: NEVER teleport > maxSpeedMs from a waiting pocket onto the fairway in one tick!
+            // Leave (v.x, v.y, v.heading) unchanged whenever reentry lies beyond 1 tick so `glidingOntoLane`
+            // sails smoothly onto the starboard lane at <= spec.maxSpeedMs * dt.
+            if (Math.hypot(reentry.x - v.x, reentry.y - v.y) <= spec.maxSpeedMs * dt) {
+              v.x = reentry.x;
+              v.y = reentry.y;
+              v.heading = reentry.heading;
+              v.mergingOntoLane = false;
+            } else {
+              v.mergingOntoLane = true;
+            }
             v.state = 'underway';
           } else {
             this.completeArrival(v, secondsOfDay, tide.lagoonLevelM);
@@ -3941,46 +4096,61 @@ export class MarineSim {
       if (v.routeIndex < v.route.length) {
         const curDe = v.route[v.routeIndex];
         const lanePose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
-        // F34: Smoothly glide from an off-fairway moored berth onto the starboard canal lane at <= maxSpeedMs!
+        // F34/F37: Smoothly glide ONLY when explicitly merging from an off-fairway berth, eviction or waiting pocket
+        // at strictly <= spec.maxSpeedMs * dt (normal curved canal travel with following current never cuts corners!).
         const jumpDist = Math.hypot(lanePose.x - v.x, lanePose.y - v.y);
-        const maxGlide = Math.max(3.5, spec.maxSpeedMs) * dt;
-        const glidingOntoLane = v.routeIndex === 0 && nextProgress < 26 && jumpDist > maxGlide * 1.15;
+        const maxGlide = spec.maxSpeedMs * dt;
+        const glidingOntoLane = v.mergingOntoLane && jumpDist > maxGlide;
+        if (v.mergingOntoLane && jumpDist <= maxGlide) v.mergingOntoLane = false;
         const pose = glidingOntoLane
           ? {
               x: v.x + ((lanePose.x - v.x) / jumpDist) * maxGlide,
               y: v.y + ((lanePose.y - v.y) / jumpDist) * maxGlide,
-              heading: Math.atan2(lanePose.y - v.y, lanePose.x - v.x),
+              heading: lanePose.heading,
             }
           : lanePose;
         const dh = angleDiff(pose.heading, v.heading);
         const candHeading = v.heading + dh * Math.min(1, dt * 8.0);
         let blockerId = this.findYieldBlocker(v, pose.x, pose.y, candHeading);
-        // If gliding off a moored berth is clipped by a docked neighbor while the lane pose itself is clear, step cleanly around it
+        // If gliding off a moored berth or waiting pocket is clipped by a neighbor OR shoreline/bridge corner,
+        // steer smoothly around it in open water at strictly <= maxGlide (F0, F2, F34, F37)!
         let finalPose = pose;
         let finalHeading = candHeading;
         let finalGliding = glidingOntoLane;
-        if (blockerId !== -1 && glidingOntoLane) {
-          const blk = this.vesselById.get(blockerId);
-          const clearAtLane = this.findYieldBlocker(v, lanePose.x, lanePose.y, lanePose.heading) === -1;
-          if (
-            blk &&
-            clearAtLane &&
-            (blk.state === 'docked' || blk.state === 'idle' || blk.yieldingTo === v.id || v.yieldSeconds >= 2)
-          ) {
-            // Step forward toward lanePose (breaking any launch-glide mutual yield with an approaching boat behind us!)
-            const stepX = jumpDist <= maxGlide * 1.4 ? lanePose.x : v.x + ((lanePose.x - v.x) / jumpDist) * maxGlide;
-            const stepY = jumpDist <= maxGlide * 1.4 ? lanePose.y : v.y + ((lanePose.y - v.y) / jumpDist) * maxGlide;
-            if (this.findYieldBlocker(v, stepX, stepY, lanePose.heading) === -1) {
-              finalPose = { x: stepX, y: stepY, heading: lanePose.heading };
-              finalHeading = lanePose.heading;
-              finalGliding = jumpDist > maxGlide * 1.4;
-              blockerId = -1;
-            } else if (blk.state === 'docked' || blk.state === 'idle') {
-              finalPose = lanePose;
-              finalHeading = lanePose.heading;
-              finalGliding = false;
-              blockerId = -1;
+        const glideTerrainBlocked =
+          glidingOntoLane &&
+          (!this.isHullInOpenWater(pose.x, pose.y, candHeading, spec.lengthM, spec.beamM, 0.35) ||
+            !this.isHullClearOfBridges(pose.x, pose.y, candHeading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM));
+        if ((blockerId !== -1 || glideTerrainBlocked) && glidingOntoLane) {
+          const baseAng = Math.atan2(lanePose.y - v.y, lanePose.x - v.x);
+          const steerAngles = [0, 0.45, -0.45, 0.9, -0.9, 1.35, -1.35, 1.8, -1.8];
+          const stepFracs = [1.0, 0.6];
+          let bestSteer: { x: number; y: number; h: number; d: number } | null = null;
+          for (const frac of stepFracs) {
+            const stepLen = maxGlide * frac;
+            for (const da of steerAngles) {
+              const ang = baseAng + da;
+              const sx = v.x + Math.cos(ang) * stepLen;
+              const sy = v.y + Math.sin(ang) * stepLen;
+              const sh = lanePose.heading;
+              if (this.findYieldBlocker(v, sx, sy, sh) !== -1) continue;
+              if (!this.isHullInOpenWater(sx, sy, sh, spec.lengthM, spec.beamM, 0.35)) continue;
+              if (!this.isHullClearOfBridges(sx, sy, sh, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)) continue;
+              const dRem = Math.hypot(lanePose.x - sx, lanePose.y - sy);
+              if (!bestSteer || dRem < bestSteer.d) {
+                bestSteer = { x: sx, y: sy, h: sh, d: dRem };
+              }
             }
+            if (bestSteer) break;
+          }
+          if (bestSteer) {
+            finalPose = { x: bestSteer.x, y: bestSteer.y, heading: bestSteer.h };
+            finalHeading = bestSteer.h;
+            finalGliding = true;
+            blockerId = -1;
+          } else if (glideTerrainBlocked && blockerId === -1) {
+            // Stay safely in current open-water pocket if no open-water step exists yet
+            blockerId = v.id;
           }
         }
         if (blockerId !== -1) {
@@ -3988,6 +4158,25 @@ export class MarineSim {
           v.yieldSeconds += dt;
           if (v.yieldSeconds > this.maxYieldSeconds) this.maxYieldSeconds = v.yieldSeconds;
           if (v.yieldSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.yieldSeconds;
+          // If an off-fairway merging vessel is boxed in behind a docked/waiting neighbor for >= 6 s, release its
+          // rio/junction lock cleanly so the parked neighbor can depart first (prevents pocket-lock cycles!).
+          if (v.mergingOntoLane && v.yieldSeconds >= 6) {
+            this.releaseRioLock(v);
+            this.releaseJunction(v);
+            v.mergingOntoLane = false;
+            v.yieldingTo = -1;
+            v.yieldSeconds = 0;
+            v.waterSpeedMs = 0;
+            v.groundSpeedMs = 0;
+            if (v.heldBerthKey !== null) {
+              v.state = 'waiting-berth';
+              v.waitSeconds = 0;
+            } else {
+              v.state = 'waiting-rio';
+              v.waitSeconds = 0;
+            }
+            continue;
+          }
           // Roll back edge transition AND rio lock atomically if transition was rejected by yield check
           if (v.heldRioEdge !== prevHeldRio) {
             this.releaseRioLock(v);
@@ -4208,12 +4397,31 @@ export class MarineSim {
 
     if (v.kind === 'gondola') {
       if (v.bookedPersonId !== null) {
+        const homeSt = this.net.stazioById.get(v.homeId);
+        const atHome = homeSt !== undefined && v.nodeId === homeSt.canalNode;
+        if (!atHome && this.canalNodeShoreDist[v.nodeId] > 75) {
+          // Mid-lagoon termination without shoreline access: sail to nearest shore or hold safely aboard (F13)!
+          const toShore = this.findNearestShoreRoute(v, lagoonLevelM);
+          if (toShore && toShore.length > 0) {
+            v.activeFareEur = 0;
+            v.route = toShore;
+            v.routeIndex = 0;
+            v.edgeProgressM = 0;
+            v.state = 'underway';
+            return;
+          }
+          v.state = 'docked';
+          this.placeAtBerth(v);
+          v.dwellRemainingS = 10;
+          return;
+        }
         const pid = v.bookedPersonId;
-        const fare = v.activeFareEur;
+        const completed = atHome && v.activeFareEur > 0;
+        const fare = completed ? v.activeFareEur : 0;
         this.alightTrackedPassenger(v, pid);
         v.bookedPersonId = null;
         v.activeFareEur = 0;
-        this.cb.onGondolaDropoff?.(v, pid, v.nodeId, fare, fare > 0);
+        this.cb.onGondolaDropoff?.(v, pid, v.nodeId, fare, completed);
       }
       v.state = 'docked';
       this.placeAtBerth(v);
@@ -4253,9 +4461,14 @@ export class MarineSim {
             (!this.isSingleDir(trip[0].edge) || this.acquireRioLock(v, trip[0]))
           ) {
             const pose = this.net.sampleDirected(trip[0], 0, this.starboardOf(trip[0]));
-            v.x = pose.x;
-            v.y = pose.y;
-            v.heading = pose.heading;
+            if (Math.hypot(pose.x - v.x, pose.y - v.y) <= spec.maxSpeedMs) {
+              v.x = pose.x;
+              v.y = pose.y;
+              v.heading = pose.heading;
+              v.mergingOntoLane = false;
+            } else {
+              v.mergingOntoLane = true;
+            }
             v.state = 'underway';
           } else {
             this.releaseJunction(v);
@@ -4446,8 +4659,20 @@ export class MarineSim {
         const re = v.route[ri];
         h = Math.imul(h ^ ((re.edgeId << 1) | (re.reversed ? 1 : 0)), 2654435761) >>> 0;
       }
-      // F39: Hash full future ACTV stop itinerary & direction so schedule mutations alter checksum!
-      h = Math.imul(h ^ (v.direction + 2), 1597334677) >>> 0;
+      // F39: Hash full future ACTV stop itinerary, direction & exact service-clock state so ANY schedule mutation alters checksum!
+      h = Math.imul(
+        h ^ (v.direction + 2) ^ (v.scheduledLegPending ? 0x9e3779b1 : 0) ^ (v.mergingOntoLane ? 0x85ebca6b : 0),
+        1597334677,
+      ) >>> 0;
+      HASH_F64[0] = v.sinceLastCallS;
+      h = Math.imul(h ^ HASH_U32[0], 2654435761) >>> 0;
+      h = Math.imul(h ^ HASH_U32[1], 1597334677) >>> 0;
+      HASH_F64[0] = v.expectedLegBudgetS;
+      h = Math.imul(h ^ HASH_U32[0], 2246822519) >>> 0;
+      h = Math.imul(h ^ HASH_U32[1], 3266489917) >>> 0;
+      if (v.idleGlideTarget) {
+        h = Math.imul(h ^ Math.round(v.idleGlideTarget.x * 10) ^ Math.imul(Math.round(v.idleGlideTarget.y * 10), 31), 668265263) >>> 0;
+      }
       for (let si = 0; si < v.stopIds.length; si += 1) {
         const sid = v.stopIds[si];
         let sh = sid.length;

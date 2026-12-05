@@ -112,3 +112,25 @@ export function elevationAt(x: number, y: number): number {
   if (s === 'san-giorgio') elev += 0.16;
   return Math.round(Math.max(0.80, Math.min(1.55, elev)) * 100) / 100;
 }
+
+/**
+ * Rendered railway track top surface elevation (metres above ZMPS) for Santa Lucia tracks.
+ * Shared verbatim by `src/render/static/bridges.ts`, `tools/osm/canals.ts`, and `src/sim/marine/marine.ts`
+ * so viaduct soffits over Canale della Scomenzera and Canale di Santa Chiara match exact marine clearances (F2).
+ */
+export function railElevationAt(x: number, y: number): number {
+  const base = elevationAt(x, y) + 0.16;
+  // Flat-topped elevated viaduct plateau (+5.5 m above base => ~6.9 m top / 6.6 m soffit) across Canale della Scomenzera
+  if (x > -1620 && x < -1290 && y > 690 && y < 990) {
+    const r = Math.min(1, Math.hypot((x + 1455) / 160, (y - 845) / 145));
+    const lift = r <= 0.72 ? 1 : Math.max(0, 1 - ((r - 0.72) / 0.28) ** 2);
+    return base + lift * 5.5;
+  }
+  // Flat-topped elevated viaduct plateau across Canale di Santa Chiara / Canal Grande west entrance
+  if (x > -1360 && x < -1140 && y > 370 && y < 580) {
+    const r = Math.min(1, Math.hypot((x + 1255) / 105, (y - 475) / 100));
+    const lift = r <= 0.72 ? 1 : Math.max(0, 1 - ((r - 0.72) / 0.28) ** 2);
+    return base + lift * 5.5;
+  }
+  return base;
+}

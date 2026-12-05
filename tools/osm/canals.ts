@@ -4,7 +4,7 @@
 
 import { alongFlatPolyline, bridgeArchOffset, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
 import type { BuildingData, CanalEdge, CanalKind, CanalNode, Canals, Land, Pier, Stazio, Streets, Wharf } from '../../src/shared/layout.ts';
-import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
+import { elevationAt, railElevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
 import { CONFIG } from '../../src/sim/config.ts';
 import type { OsmData } from './lib/osm.ts';
 import { flat } from './land.ts';
@@ -679,7 +679,7 @@ export function buildCanals(
     return true;
   };
 
-  /** Exact piecewise-linear bridge deck soffit matching src/render/static/bridges.ts across full oriented hulls (F2). */
+  /** Exact piecewise-linear bridge & rail viaduct soffit matching src/render/static/bridges.ts across full oriented hulls (F2). */
   const computeEdgeBridgeClearance = (ptsFlat: readonly number[], edgeLen: number, edgeW: number): number => {
     let clr = 99;
     const laneOff = edgeW < 18.5 ? 0 : Math.min(8.5, edgeW * 0.5 * CONFIG.marine.laneOffsetFraction);
@@ -687,56 +687,127 @@ export function buildCanals(
     const hb = laneOff > 0 ? 2.15 : 0.85;
     const laneCenters = laneOff > 0 ? [-laneOff, laneOff] : [0];
     const cSteps = Math.max(8, Math.ceil(edgeLen));
+
+    // Exact AABB over the entire canal edge (never miss a mid-segment bridge like Ponte Manin on a 2-vertex straight edge!)
+    let eMinX = Infinity;
+    let eMaxX = -Infinity;
+    let eMinY = Infinity;
+    let eMaxY = -Infinity;
+    for (let k = 0; k < ptsFlat.length; k += 2) {
+      const px = ptsFlat[k];
+      const py = ptsFlat[k + 1];
+      if (px < eMinX) eMinX = px;
+      if (px > eMaxX) eMaxX = px;
+      if (py < eMinY) eMinY = py;
+      if (py > eMaxY) eMaxY = py;
+    }
+    const edgePad = laneOff + hl + hb + 2;
+
+    // Pre-filter candidate bridges and rail segments overlapping this canal edge's padded AABB
+    const nearBridges: {
+      br: (typeof streets.bridges)[number];
+      bdx: number;
+      bdy: number;
+      bLen: number;
+      bLen2: number;
+      baseZ: number;
+      deckThick: number;
+      segs: number;
+      halfBridgeW: number;
+    }[] = [];
     for (const br of streets.bridges) {
       const bdx = br.x1 - br.x0;
       const bdy = br.y1 - br.y0;
       const bLen = Math.hypot(bdx, bdy);
       if (bLen < 1) continue;
+      const halfBridgeW = br.width * 0.5 + 0.35;
+      const bMinX = Math.min(br.x0, br.x1) - halfBridgeW;
+      const bMaxX = Math.max(br.x0, br.x1) + halfBridgeW;
+      const bMinY = Math.min(br.y0, br.y1) - halfBridgeW;
+      const bMaxY = Math.max(br.y0, br.y1) + halfBridgeW;
+      if (bMaxX < eMinX - edgePad || bMinX > eMaxX + edgePad || bMaxY < eMinY - edgePad || bMinY > eMaxY + edgePad) {
+        continue;
+      }
       const bmx = (br.x0 + br.x1) * 0.5;
       const bmy = (br.y0 + br.y1) * 0.5;
-      const baseZ = elevationAt(bmx, bmy);
-      const deckThick = br.style === 'rialto' ? 1.0 : 0.42;
-      const segs = br.style === 'rialto' ? 14 : 10;
-      const halfBridgeW = br.width * 0.5 + 0.35;
-      let nearBridge = false;
-      const bPad = bLen * 0.5 + halfBridgeW + hl + 4;
-      for (let k = 0; k < ptsFlat.length; k += 2) {
-        if (Math.abs(ptsFlat[k] - bmx) <= bPad && Math.abs(ptsFlat[k + 1] - bmy) <= bPad) {
-          nearBridge = true;
-          break;
-        }
-      }
-      if (!nearBridge) continue;
+      const isMajor =
+        br.style === 'rialto' || br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione';
+      nearBridges.push({
+        br,
+        bdx,
+        bdy,
+        bLen,
+        bLen2: bLen * bLen,
+        baseZ: elevationAt(bmx, bmy),
+        deckThick: br.style === 'rialto' ? 1.0 : 0.42,
+        segs: isMajor ? 10 : 6,
+        halfBridgeW,
+      });
+    }
 
-      for (let s = 0; s <= cSteps; s += 1) {
-        const distS = (s / cSteps) * edgeLen;
-        const sample = alongFlatPolyline(ptsFlat, distS);
-        const pB = alongFlatPolyline(ptsFlat, Math.max(0, distS - 10));
-        const pF = alongFlatPolyline(ptsFlat, Math.min(edgeLen, distS + 10));
-        const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
-        const ch = Math.cos(h);
-        const sh = Math.sin(h);
-        const sx = Math.sin(h);
-        const sy = -Math.cos(h);
-        for (const lc of laneCenters) {
-          const cx0 = sample.x + sx * lc;
-          const cy0 = sample.y + sy * lc;
-          for (const fl of [-hl, -hl * 0.5, 0, hl * 0.5, hl]) {
-            for (const fb of [-hb, 0, hb]) {
-              const px = cx0 + ch * fl - sh * fb;
-              const py = cy0 + sh * fl + ch * fb;
-              const uRaw = ((px - br.x0) * bdx + (py - br.y0) * bdy) / (bLen * bLen);
+    const nearRailSegs: { ax: number; ay: number; dx: number; dy: number; len2: number }[] = [];
+    const railHalfW = 1.4 + 0.35;
+    for (const rail of streets.rails) {
+      for (let k = 0; k < rail.length - 2; k += 2) {
+        const ax = rail[k];
+        const ay = rail[k + 1];
+        const bx = rail[k + 2];
+        const by = rail[k + 3];
+        const rMinX = Math.min(ax, bx) - railHalfW;
+        const rMaxX = Math.max(ax, bx) + railHalfW;
+        const rMinY = Math.min(ay, by) - railHalfW;
+        const rMaxY = Math.max(ay, by) + railHalfW;
+        if (rMaxX < eMinX - edgePad || rMinX > eMaxX + edgePad || rMaxY < eMinY - edgePad || rMinY > eMaxY + edgePad) {
+          continue;
+        }
+        const dx = bx - ax;
+        const dy = by - ay;
+        const len2 = dx * dx + dy * dy;
+        if (len2 > 1e-4) nearRailSegs.push({ ax, ay, dx, dy, len2 });
+      }
+    }
+
+    if (nearBridges.length === 0 && nearRailSegs.length === 0) return 99;
+
+    for (let s = 0; s <= cSteps; s += 1) {
+      const distS = (s / cSteps) * edgeLen;
+      const sample = alongFlatPolyline(ptsFlat, distS);
+      const pB = alongFlatPolyline(ptsFlat, Math.max(0, distS - 10));
+      const pF = alongFlatPolyline(ptsFlat, Math.min(edgeLen, distS + 10));
+      const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
+      const ch = Math.cos(h);
+      const sh = Math.sin(h);
+      const sx = Math.sin(h);
+      const sy = -Math.cos(h);
+      for (const lc of laneCenters) {
+        const cx0 = sample.x + sx * lc;
+        const cy0 = sample.y + sy * lc;
+        for (const fl of [-hl, -hl * 0.5, 0, hl * 0.5, hl]) {
+          for (const fb of [-hb, 0, hb]) {
+            const px = cx0 + ch * fl - sh * fb;
+            const py = cy0 + sh * fl + ch * fb;
+            for (const nb of nearBridges) {
+              const uRaw = ((px - nb.br.x0) * nb.bdx + (py - nb.br.y0) * nb.bdy) / nb.bLen2;
               if (uRaw < -0.02 || uRaw > 1.02) continue;
               const u = Math.max(0, Math.min(1, uRaw));
-              const bx = br.x0 + bdx * u;
-              const by = br.y0 + bdy * u;
-              if (Math.hypot(px - bx, py - by) <= halfBridgeW) {
-                const segF = u * segs;
-                const i0 = Math.min(segs - 1, Math.floor(segF));
+              const bx = nb.br.x0 + nb.bdx * u;
+              const by = nb.br.y0 + nb.bdy * u;
+              if (Math.hypot(px - bx, py - by) <= nb.halfBridgeW) {
+                const segF = u * nb.segs;
+                const i0 = Math.min(nb.segs - 1, Math.floor(segF));
                 const frac = segF - i0;
-                const z0 = baseZ + 0.25 + bridgeArchOffset(i0 / segs, br.arch);
-                const z1 = baseZ + 0.25 + bridgeArchOffset((i0 + 1) / segs, br.arch);
-                const soffit = z0 + (z1 - z0) * frac - deckThick;
+                const z0 = nb.baseZ + 0.25 + bridgeArchOffset(i0 / nb.segs, nb.br.arch);
+                const z1 = nb.baseZ + 0.25 + bridgeArchOffset((i0 + 1) / nb.segs, nb.br.arch);
+                const soffit = z0 + (z1 - z0) * frac - nb.deckThick;
+                if (soffit < clr) clr = Math.max(0.5, soffit);
+              }
+            }
+            for (const rs of nearRailSegs) {
+              const u = Math.max(0, Math.min(1, ((px - rs.ax) * rs.dx + (py - rs.ay) * rs.dy) / rs.len2));
+              const rx = rs.ax + rs.dx * u;
+              const ry = rs.ay + rs.dy * u;
+              if (Math.hypot(px - rx, py - ry) <= railHalfW) {
+                const soffit = railElevationAt(rx, ry) - 0.3;
                 if (soffit < clr) clr = Math.max(0.5, soffit);
               }
             }
@@ -1341,7 +1412,7 @@ export function buildCanals(
     const uy = d > 0.5 ? (sy - py) / d : 0;
     const segmentStaysOnLand = (ax: number, ay: number, bx: number, by: number): boolean => {
       const segL = Math.hypot(bx - ax, by - ay);
-      const st = Math.max(6, Math.ceil(segL * 2));
+      const st = Math.max(16, Math.ceil(segL * 6));
       for (let k = 0; k <= st; k += 1) {
         const t = k / st;
         if (isOpenWater(ax + (bx - ax) * t, ay + (by - ay) * t, 0)) return false;

@@ -39,20 +39,24 @@ function nearestStreetNode(
   allowedComps?: ReadonlySet<number>,
   comp?: Int32Array,
   validMask?: Uint8Array,
+  filterFn?: (sx: number, sy: number) => boolean,
+  maxDist = Infinity,
 ): number {
   let best = -1;
-  let bestD = Infinity;
+  let bestD = maxDist;
   for (let i = 0; i < streets.nodes.length; i += 3) {
     const id = i / 3;
     if (validMask && !validMask[id]) continue;
     if (allowedComps && comp && !allowedComps.has(comp[id])) continue;
-    const d = Math.hypot(streets.nodes[i] - x, streets.nodes[i + 1] - y);
-    if (d < bestD) {
-      bestD = d;
-      best = id;
-    }
+    const sx = streets.nodes[i];
+    const sy = streets.nodes[i + 1];
+    const d = Math.hypot(sx - x, sy - y);
+    if (d >= bestD) continue;
+    if (filterFn && !filterFn(sx, sy)) continue;
+    bestD = d;
+    best = id;
   }
-  return best === -1 ? 0 : best;
+  return best;
 }
 
 function nearestWharfIdOnComponent(canals: Canals, x: number, y: number, compId: number, comp: Int32Array): string {
@@ -182,8 +186,17 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
       }
       if (!found) return false;
     }
-    // Keep EVERY business door strictly on solid ground on its OWN island's street network (<= 65 m, F7).
+    // Keep EVERY business door strictly on solid ground on its OWN dry bank (no unbridged canal between site & door, <= 65 m, F7).
     const needsFreight = kind !== 'museum' && kind !== 'hospital';
+    const sameBank = (sx: number, sy: number): boolean => {
+      const segL = Math.hypot(sx - x, sy - y);
+      const steps = Math.max(10, Math.ceil(segL * 3));
+      for (let k = 0; k <= steps; k += 1) {
+        const t = k / steps;
+        if (!isOnLand(x + (sx - x) * t, y + (sy - y) * t)) return false;
+      }
+      return true;
+    };
     const streetNode = nearestStreetNode(
       streets,
       x,
@@ -191,8 +204,10 @@ export function buildPlaces(osm: OsmData, land: Land, canals: Canals, streets: S
       needsFreight && wharfComps.size > 0 ? wharfComps : undefined,
       streetComp,
       landStreetMask,
+      sameBank,
+      65.1,
     );
-    if (!landStreetMask[streetNode]) return false;
+    if (streetNode === -1 || !landStreetMask[streetNode]) return false;
     const doorDist = Math.hypot(streets.nodes[streetNode * 3] - x, streets.nodes[streetNode * 3 + 1] - y);
     if (doorDist > 65) return false;
     const wharfId = nearestWharfIdOnComponent(canals, x, y, streetComp[streetNode], streetComp);

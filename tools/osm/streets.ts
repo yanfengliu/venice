@@ -205,37 +205,52 @@ export function buildStreets(
       continue;
     }
     bridgeCenters.push([cx, cy]);
+    // Seat every OSM footbridge 1.2 m onto both stone abutments so walking edges entering/leaving
+    // the bridge deck never cross a hairline water gap between bank and square bridge end (F41).
+    const ux = (b[0] - a[0]) / len;
+    const uy = (b[1] - a[1]) / len;
+    const seat = Math.min(1.4, len * 0.2);
     rawBridges.push({
       id: bridgeId++,
       ...(w.tags.name ? { name: w.tags.name } : {}),
-      x0: round1(a[0]),
-      y0: round1(a[1]),
-      x1: round1(b[0]),
-      y1: round1(b[1]),
-      width: round1(spec.width),
+      x0: round1(a[0] - ux * seat),
+      y0: round1(a[1] - uy * seat),
+      x1: round1(b[0] + ux * seat),
+      y1: round1(b[1] + uy * seat),
+      width: round1(Math.max(2.6, spec.width)),
       arch: round1(spec.arch),
       style: spec.style,
     });
   }
 
+  /** Exact rectangular bridge deck footprint matching src/render/static/bridges.ts (square ends, len >= 1 m, F41). */
   const pointOnBridgeDeck = (x: number, y: number, pad = 0.0): boolean => {
     for (const br of rawBridges) {
-      const halfW = br.width * 0.5 + pad;
-      if (x < Math.min(br.x0, br.x1) - halfW || x > Math.max(br.x0, br.x1) + halfW) continue;
-      if (y < Math.min(br.y0, br.y1) - halfW || y > Math.max(br.y0, br.y1) + halfW) continue;
-      if (closestOnSegment([x, y], [br.x0, br.y0], [br.x1, br.y1]).distance <= halfW) return true;
+      const dx = br.x1 - br.x0;
+      const dy = br.y1 - br.y0;
+      const len = Math.hypot(dx, dy);
+      if (len < 1.0) continue;
+      const halfW = Math.max(0.1, br.width * 0.5 + pad);
+      const minX = Math.min(br.x0, br.x1) - halfW;
+      const maxX = Math.max(br.x0, br.x1) + halfW;
+      const minY = Math.min(br.y0, br.y1) - halfW;
+      const maxY = Math.max(br.y0, br.y1) + halfW;
+      if (x < minX || x > maxX || y < minY || y > maxY) continue;
+      const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
+      if (proj < -pad || proj > len + pad) continue;
+      const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
+      if (perp <= halfW) return true;
     }
     return false;
   };
-  const segmentCrossesUnsupportedWater = (pa: Vec2, pb: Vec2, bridgePad = 0.0): boolean => {
+  const segmentCrossesUnsupportedWater = (pa: Vec2, pb: Vec2, bridgePad = -0.02, density = 4): boolean => {
     const len = dist(pa, pb);
-    for (const steps of [Math.max(8, Math.ceil(len)), Math.max(12, Math.ceil(len * 2))]) {
-      for (let s = 0; s <= steps; s += 1) {
-        const t = s / steps;
-        const x = pa[0] + (pb[0] - pa[0]) * t;
-        const y = pa[1] + (pb[1] - pa[1]) * t;
-        if (!onSolidGround(x, y) && !pointOnBridgeDeck(x, y, bridgePad)) return true;
-      }
+    const steps = Math.max(12, Math.ceil(len * density));
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps;
+      const x = pa[0] + (pb[0] - pa[0]) * t;
+      const y = pa[1] + (pb[1] - pa[1]) * t;
+      if (!onSolidGround(x, y) && !pointOnBridgeDeck(x, y, bridgePad)) return true;
     }
     return false;
   };
@@ -250,9 +265,9 @@ export function buildStreets(
   };
 
   // ---- Build compact walkable pedestrian graph --------------------------------------------
-  // Snap coordinates to a 12.8 m grid without EVER merging opposite sides of a canal/rio,
+  // Snap coordinates to a 14.4 m grid without EVER merging opposite sides of a canal/rio,
   // keeping streets.json compact (< 960 KiB) and 100% supported by solid ground or rendered bridges.
-  const CELL = 12.8;
+  const CELL = 14.4;
   const cellBuckets = new Map<string, number[]>();
   const coords: Vec2[] = [];
   const nodeIndex = (pt: Vec2, exactBridge = false): number => {
@@ -482,15 +497,22 @@ export function buildStreets(
   }
 
   // Stitch tiny OSM gaps (<= 16 m) and fragmented walking components on solid land, emitting a real
-  // rendered BridgeData span whenever any stitched link crosses water (F41).
+  // rendered BridgeData span (always >= 1.6 m with 0.45 m dry abutment overlap) whenever a link crosses water (F41).
   const emitStitchedBridge = (pa: Vec2, pb: Vec2, len: number, width: number): void => {
-    const arch = round1(Math.min(4.2, Math.max(2.0, len * 0.14)));
+    const dx = pb[0] - pa[0];
+    const dy = pb[1] - pa[1];
+    const rawLen = Math.hypot(dx, dy);
+    const ux = rawLen > 1e-4 ? dx / rawLen : 1;
+    const uy = rawLen > 1e-4 ? dy / rawLen : 0;
+    const ext = Math.max(0.45, (1.6 - rawLen) * 0.5);
+    const effLen = Math.max(1.6, rawLen + ext * 2);
+    const arch = round1(Math.min(4.2, Math.max(2.0, Math.max(len, effLen) * 0.14)));
     rawBridges.push({
       id: bridgeId++,
-      x0: round1(pa[0]),
-      y0: round1(pa[1]),
-      x1: round1(pb[0]),
-      y1: round1(pb[1]),
+      x0: round1(pa[0] - ux * ext),
+      y0: round1(pa[1] - uy * ext),
+      x1: round1(pb[0] + ux * ext),
+      y1: round1(pb[1] + uy * ext),
       width: round1(Math.max(3.2, Math.min(4.2, width))),
       arch,
       style: 'stone',
@@ -747,14 +769,64 @@ export function buildStreets(
     const e = rawFinalEdges[ei];
     const pa = keptCoords[e.a];
     const pb = keptCoords[e.b];
-    if (!segmentCrossesUnsupportedWater(pa, pb, 0.0)) continue;
+    if (!segmentCrossesUnsupportedWater(pa, pb, -0.05, 10)) continue;
     if (stillConnectedWithout(ei, e.a, e.b)) {
       keepEdgeFlags[ei] = 0;
       droppedWaterEdges += 1;
     } else {
-      e.kind = 'bridge';
-      emitStitchedBridge(pa, pb, e.length, Math.max(3.2, e.width));
-      bridgedWaterEdges += 1;
+      // If a small water gap sits right next to an existing non-canonical stone bridge, seat that bridge slightly
+      // wider/longer rather than emitting a duplicate record; otherwise emit a real stone footbridge span (F41).
+      const mx = (pa[0] + pb[0]) * 0.5;
+      const my = (pa[1] + pb[1]) * 0.5;
+      let coveredByExtend = false;
+      for (let bi = canonicalBridges.length; bi < rawBridges.length; bi += 1) {
+        const br = rawBridges[bi];
+        const bmx = (br.x0 + br.x1) * 0.5;
+        const bmy = (br.y0 + br.y1) * 0.5;
+        if (Math.hypot(mx - bmx, my - bmy) > Math.max(6, e.length * 0.6)) continue;
+        const bdx = br.x1 - br.x0;
+        const bdy = br.y1 - br.y0;
+        const bLen = Math.hypot(bdx, bdy);
+        if (bLen < 1) continue;
+        const bux = bdx / bLen;
+        const buy = bdy / bLen;
+        // Project pa and pb onto bridge axis; extend only if aligned within 2.2 m laterally
+        const pA = (pa[0] - br.x0) * bux + (pa[1] - br.y0) * buy;
+        const pB = (pb[0] - br.x0) * bux + (pb[1] - br.y0) * buy;
+        const perpA = Math.abs(-(pa[0] - br.x0) * buy + (pa[1] - br.y0) * bux);
+        const perpB = Math.abs(-(pb[0] - br.x0) * buy + (pb[1] - br.y0) * bux);
+        const maxPerp = Math.max(perpA, perpB);
+        if (maxPerp <= Math.min(3.5, br.width * 0.5 + 1.4)) {
+          const newMin = Math.min(0, pA - 0.5, pB - 0.5);
+          const newMax = Math.max(bLen, pA + 0.5, pB + 0.5);
+          if (newMax - newMin <= bLen + 6.0) {
+            const oX0 = br.x0;
+            const oY0 = br.y0;
+            const oX1 = br.x1;
+            const oY1 = br.y1;
+            const oW = br.width;
+            br.x0 = round1(oX0 + bux * newMin);
+            br.y0 = round1(oY0 + buy * newMin);
+            br.x1 = round1(oX0 + bux * newMax);
+            br.y1 = round1(oY0 + buy * newMax);
+            br.width = round1(Math.max(oW, maxPerp * 2 + 0.4));
+            if (!segmentCrossesUnsupportedWater(pa, pb, -0.05, 10)) {
+              coveredByExtend = true;
+              break;
+            }
+            br.x0 = oX0;
+            br.y0 = oY0;
+            br.x1 = oX1;
+            br.y1 = oY1;
+            br.width = oW;
+          }
+        }
+      }
+      if (!coveredByExtend) {
+        e.kind = 'bridge';
+        emitStitchedBridge(pa, pb, e.length, Math.max(3.2, e.width));
+        bridgedWaterEdges += 1;
+      }
     }
   }
   const edges = rawFinalEdges.filter((_, idx) => keepEdgeFlags[idx] === 1);

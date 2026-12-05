@@ -489,7 +489,7 @@ export class PeopleSim {
     p.pendingMode = 'walk';
     p.waitStazioId = null;
     if (completed) {
-      if (st && this.walkNet.component[st.streetNode] === this.centroComp) {
+      if (st && canalNode === st.canalNode && this.walkNet.component[st.streetNode] === this.centroComp) {
         p.nodeId = st.streetNode;
       } else {
         const cn = this.marine.net.nodes[canalNode];

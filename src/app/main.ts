@@ -80,7 +80,7 @@ async function start(): Promise<void> {
   const world = buildStaticWorld(layout);
   const streetLife = buildStreetLife(layout, models);
   const vesselLayer = new VesselLayer(models);
-  const peopleLayer = new PeopleLayer(models);
+  const peopleLayer = new PeopleLayer(models, layout);
   stage.scene.add(world.group, streetLife, vesselLayer.group, peopleLayer.group);
 
   const [west, south, east, north] = layout.land.bounds;

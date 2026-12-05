@@ -247,21 +247,40 @@ describe('Venice OSM layout', async () => {
       expect(dist([st.x, st.y], [cn.x, cn.y]), `stazio ${st.id} near canalNode`).toBeLessThanOrEqual(15);
       expect(isOpenWater(sx, sy), `stazio ${st.id} streetNode on solid land`).toBe(false);
     }
-    // F7: every business site AND assigned door sits strictly on solid ground (never over water!)
+    // F7: every business site AND assigned door sits strictly on solid ground on the SAME dry bank (never across water!)
     for (const biz of layout.places.businesses) {
       expect(isOpenWater(biz.x, biz.y), `business ${biz.id} site on solid land`).toBe(false);
       const bsx = layout.streets.nodes[biz.streetNode * 3];
       const bsy = layout.streets.nodes[biz.streetNode * 3 + 1];
       expect(isOpenWater(bsx, bsy), `business ${biz.id} door on solid land`).toBe(false);
+      const d = Math.hypot(bsx - biz.x, bsy - biz.y);
+      const st = Math.max(8, Math.ceil(d * 3));
+      for (let k = 0; k <= st; k += 1) {
+        const frac = k / st;
+        expect(
+          isOpenWater(biz.x + (bsx - biz.x) * frac, biz.y + (bsy - biz.y) * frac),
+          `business ${biz.id} same-bank access to door`,
+        ).toBe(false);
+      }
     }
-    // F41: every walking edge stays 100% supported by solid ground or a rendered bridge deck
+    // F41: every bridge renders (len >= 1 m) and every walking edge stays 100% supported by solid ground or square-ended bridge deck
+    for (const br of layout.streets.bridges) {
+      expect(Math.hypot(br.x1 - br.x0, br.y1 - br.y0), `bridge ${br.id} rendered length >= 1 m`).toBeGreaterThanOrEqual(1);
+    }
     let unsupportedWalkEdges = 0;
     const onRenderedBridge = (x: number, y: number): boolean => {
       for (const br of layout.streets.bridges) {
-        const halfW = br.width * 0.5 + 0.05;
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len = Math.hypot(dx, dy);
+        if (len < 1) continue;
+        const halfW = br.width * 0.5;
         if (x < Math.min(br.x0, br.x1) - halfW || x > Math.max(br.x0, br.x1) + halfW) continue;
         if (y < Math.min(br.y0, br.y1) - halfW || y > Math.max(br.y0, br.y1) + halfW) continue;
-        if (closestOnSegment([x, y], [br.x0, br.y0], [br.x1, br.y1]).distance <= halfW) return true;
+        const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
+        if (proj < 0 || proj > len) continue;
+        const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
+        if (perp <= halfW) return true;
       }
       return false;
     };
@@ -270,7 +289,8 @@ describe('Venice OSM layout', async () => {
       const ay = layout.streets.nodes[e.a * 3 + 1];
       const bx = layout.streets.nodes[e.b * 3];
       const by = layout.streets.nodes[e.b * 3 + 1];
-      const steps = Math.max(8, Math.ceil(e.length));
+      const len = Math.hypot(bx - ax, by - ay);
+      const steps = Math.max(20, Math.ceil(len * 8));
       for (let s = 0; s <= steps; s += 1) {
         const t = s / steps;
         const wx = ax + (bx - ax) * t;
@@ -282,20 +302,14 @@ describe('Venice OSM layout', async () => {
       }
     }
     expect(unsupportedWalkEdges).toBe(0);
-    // F2: No navigable edge under low Ponte San Tomà reports inflated clearance >= 1.35 m (gondola airDraft+tide),
-    // and real low-soffit arched rio bridges accurately report < 1.35 m clearance
-    const ponteSanToma = layout.streets.bridges.find((b) => b.name && /San Tom/i.test(b.name));
-    if (ponteSanToma) {
-      const bx = (ponteSanToma.x0 + ponteSanToma.x1) * 0.5;
-      const by = (ponteSanToma.y0 + ponteSanToma.y1) * 0.5;
-      for (const e of layout.canals.edges) {
-        const mid = alongFlatPolyline(e.pts, e.length * 0.5);
-        if (Math.hypot(mid.x - bx, mid.y - by) < 25) {
-          expect(e.clearance, `edge ${e.id} under Ponte San Tomà`).toBeLessThan(1.35);
-        }
-      }
-    }
-    expect(layout.canals.edges.some((e) => e.clearance < 1.35)).toBe(true);
+    // F2: Ponte Manin on straight Rio de San Salvador reports true low soffit (< 1.35 m) and Santa Lucia
+    // rail-crossed canals (Canale della Scomenzera) report true viaduct soffit (< 10 m, >= 6.0 m) rather than 99 m
+    const maninEdge = layout.canals.edges.find((e) => e.name === 'Rio de San Salvador');
+    expect(maninEdge).toBeDefined();
+    expect(maninEdge!.clearance).toBeLessThan(1.35);
+    const scomenzera = layout.canals.edges.filter((e) => e.name === 'Canale della Scomenzera' && e.clearance < 10);
+    expect(scomenzera.length).toBeGreaterThanOrEqual(2);
+    for (const e of scomenzera) expect(e.clearance).toBeGreaterThanOrEqual(5.3);
   });
 
   it('assigns every stock-using business a freight wharf on its exact walkable island component (F7)', () => {

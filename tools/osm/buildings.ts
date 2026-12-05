@@ -98,6 +98,56 @@ function classifyBuilding(tags: Tags, area: number, cx: number, cy: number): { k
   return { kind, roof, h: round1(h), tone, ...(name && (kind === 'palazzo' || kind === 'church' || kind === 'civic') ? { name } : {}) };
 }
 
+function segsProperlyCross(a: Vec2, b: Vec2, c: Vec2, d: Vec2): boolean {
+  const d1 = (d[0] - c[0]) * (a[1] - c[1]) - (d[1] - c[1]) * (a[0] - c[0]);
+  const d2 = (d[0] - c[0]) * (b[1] - c[1]) - (d[1] - c[1]) * (b[0] - c[0]);
+  const d3 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const d4 = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]);
+  return ((d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6)) && ((d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6));
+}
+
+/** Quantize to 0.1 m and untangle any OSM self-intersecting building polygon via 2-opt reversal so
+ *  roof triangulation covers 100% of every building footprint with 0 boundary spillover (F21). */
+function cleanBuildingRing(ring: Vec2[]): Vec2[] {
+  const pts: Vec2[] = [];
+  for (const [x, y] of ring) {
+    const rx = round1(x);
+    const ry = round1(y);
+    if (pts.length === 0 || Math.hypot(rx - pts[pts.length - 1][0], ry - pts[pts.length - 1][1]) >= 0.15) {
+      pts.push([rx, ry]);
+    }
+  }
+  while (pts.length > 2 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 0.15) {
+    pts.pop();
+  }
+  if (pts.length < 3) return [];
+  // 2-opt untangle any self-crossing non-adjacent edges
+  for (let pass = 0; pass < 32; pass += 1) {
+    let swapped = false;
+    const n = pts.length;
+    for (let i = 0; i < n && !swapped; i += 1) {
+      const i2 = (i + 1) % n;
+      for (let j = i + 2; j < n; j += 1) {
+        const j2 = (j + 1) % n;
+        if (j2 === i) continue;
+        if (segsProperlyCross(pts[i], pts[i2], pts[j], pts[j2])) {
+          // Reverse sub-chain [i+1 .. j]
+          for (let l = i + 1, r = j; l < r; l += 1, r -= 1) {
+            const tmp = pts[l];
+            pts[l] = pts[r];
+            pts[r] = tmp;
+          }
+          swapped = true;
+          break;
+        }
+      }
+    }
+    if (!swapped) break;
+  }
+  if (ringArea(pts) < 0) pts.reverse();
+  return pts;
+}
+
 export function buildBuildings(
   osm: OsmData,
   bounds: [number, number, number, number],
@@ -121,9 +171,9 @@ export function buildBuildings(
     const tol = area > 400 ? 0.7 : 0.45;
     const simple = simplifyRing(ring, tol);
     if (simple.length < 3) return;
-    // Cap super-noisy rings while keeping architectural silhouette
-    const trimmed = simple.length > 26 ? simplifyRing(simple, 1.3) : simple;
-    if (trimmed.length < 3) return;
+    // Cap super-noisy rings while keeping architectural silhouette, then untangle any self-intersections (F21)
+    const trimmed = cleanBuildingRing(simple.length > 26 ? simplifyRing(simple, 1.3) : simple);
+    if (trimmed.length < 3 || Math.abs(ringArea(trimmed)) < 18) return;
 
     const info = area < 34 ? { kind: 'warehouse' as BuildingKind, roof: 'flat' as RoofKind, h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 } : classifyBuilding(tags, area, cx, cy);
     if (info.landmark) seenLandmarks.add(info.landmark);

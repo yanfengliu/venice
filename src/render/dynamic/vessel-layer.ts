@@ -53,6 +53,7 @@ export class VesselLayer {
       mesh.frustumCulled = false;
       mesh.renderOrder = 6;
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.userData.vesselIds = [] as number[];
       this.meshes.set(kind, mesh);
       this.group.add(mesh);
     }
@@ -109,6 +110,7 @@ export class VesselLayer {
       pos.set(v.x, lagoonLevelM + v.heaveM, -v.y);
       mat4.compose(pos, quat, scale);
       mesh.setMatrixAt(idx, mat4);
+      (mesh.userData.vesselIds as number[])[idx] = v.id;
       counts.set(v.kind, idx + 1);
 
       // Collect directional Kelvin V-wake candidates with exact 3-tier frustum priority (F24):
@@ -164,8 +166,13 @@ export class VesselLayer {
     for (let i = 0; i < limit; i += 1) this.wakes.push(candidates[i].emitter);
 
     for (const [kind, mesh] of this.meshes.entries()) {
-      mesh.count = counts.get(kind) ?? 0;
+      const count = counts.get(kind) ?? 0;
+      mesh.count = count;
+      (mesh.userData.vesselIds as number[]).length = count;
       mesh.instanceMatrix.needsUpdate = true;
+      // Keep InstancedMesh raycast boundingSphere fresh as craft move across the lagoon (F22)
+      if (count > 0) mesh.computeBoundingSphere();
+      else mesh.boundingSphere = null;
     }
 
     return this.wakes;

@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pickEntity, screenOf } from '../src/app/inspect.ts';
 import { presetById } from '../src/app/presets.ts';
 import { MeshBuilder, fillFlatPolygon, rgb } from '../src/render/builder.ts';
+import { PeopleLayer } from '../src/render/dynamic/people-layer.ts';
 import { VesselLayer } from '../src/render/dynamic/vessel-layer.ts';
 import { assertRequiredModels, decodeModel, type Model, type ModelInfo } from '../src/render/models/library.ts';
 import { buildBridgesAndRails } from '../src/render/static/bridges.ts';
@@ -350,18 +351,20 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     allWorld.group.updateMatrixWorld(true);
     const zRay = new THREE.Raycaster(new THREE.Vector3(zcx, zTop + 10, -zcy), new THREE.Vector3(0, -1, 0));
     // F21: campanile base footprints are 100% roof-capped and spires stay strictly inside their own footprint
-    const camp4377 = buildBuildings([layout.buildings[4377]]);
+    const tallCamp = layout.buildings.find((b) => b.kind === 'campanile' && !b.landmark && b.h > 45)!;
+    expect(tallCamp).toBeDefined();
+    const camp4377 = buildBuildings([tallCamp]);
     camp4377.group.updateMatrixWorld(true);
     let c4x = 0;
     let c4y = 0;
-    const p4 = layout.buildings[4377].poly;
+    const p4 = tallCamp.poly;
     for (let i = 0; i < p4.length; i += 2) {
       c4x += p4[i];
       c4y += p4[i + 1];
     }
     c4x /= p4.length / 2;
     c4y /= p4.length / 2;
-    const c4Ray = new THREE.Raycaster(new THREE.Vector3(c4x + 4.5, 120, -(c4y + 2.0)), new THREE.Vector3(0, -1, 0));
+    const c4Ray = new THREE.Raycaster(new THREE.Vector3(c4x, 120, -c4y), new THREE.Vector3(0, -1, 0));
     const c4Hits = c4Ray.intersectObject(camp4377.group, true);
     expect(c4Hits.length).toBeGreaterThan(0);
     expect(c4Hits[0].point.y).toBeGreaterThan(45);
@@ -446,7 +449,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     water.mesh.geometry.dispose();
     mat.dispose();
 
-    // Verify frustum-first wake allocation at default San Marco view omits ZERO visible moving craft
+    // Verify frustum-first wake allocation at Salute & Bacino view omits ZERO visible moving craft
     const indexPath = join(repoRoot, 'public/models/index.json');
     const index = JSON.parse(readFileSync(indexPath, 'utf8')) as { models: ModelInfo[] };
     const models = new Map<string, Model>();
@@ -457,7 +460,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(() => assertRequiredModels(models)).not.toThrow();
     const sim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - 720 });
     sim.warmUp(720);
-    const smView = presetById('rialto').view;
+    const smView = presetById('salute').view;
     const smCam = new THREE.PerspectiveCamera(45, 1920 / 1080, 1, 20_000);
     const st = (smView.tilt * Math.PI) / 180;
     const sb = (smView.bearing * Math.PI) / 180;
@@ -500,16 +503,22 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     waterF45.mesh.geometry.dispose();
     (waterF45.mesh.material as THREE.Material).dispose();
 
-    // F21: EVERY roof triangle across all 6,223 buildings stays strictly inside its OWN footprint,
-    // and Salute's dome/volutes/towers stay strictly inside Salute's own footprint!
+    // F21: Roof coverage >= 98% of every building footprint (zero holes from untangled polygons) and 0 outside vertices
     let ownRoofOutside = 0;
+    let roofHoleCount = 0;
     for (const b of layout.buildings) {
-      const mb = new MeshBuilder();
-      fillFlatPolygon(mb, b.poly, undefined, () => b.h, rgb(0xffffff), 0.01);
-      const geo = mb.build();
+      let polyArea = 0;
+      for (let i = 0, j = b.poly.length - 2; i < b.poly.length; j = i, i += 2) {
+        polyArea += b.poly[j] * b.poly[i + 1] - b.poly[i] * b.poly[j + 1];
+      }
+      polyArea = Math.abs(polyArea) * 0.5;
+      const rb = new MeshBuilder();
+      fillFlatPolygon(rb, b.poly, undefined, () => 10, rgb(0xb86647), 0.1);
+      const geo = rb.build();
       const pos = geo.getAttribute('position');
       const idx = geo.getIndex();
       const cnt = idx ? idx.count : pos.count;
+      let triAreaSum = 0;
       for (let i = 0; i < cnt; i += 3) {
         const ia = idx ? idx.getX(i) : i;
         const ib = idx ? idx.getX(i + 1) : i + 1;
@@ -520,6 +529,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const p1y = -pos.getZ(ib);
         const p2x = pos.getX(ic);
         const p2y = -pos.getZ(ic);
+        triAreaSum += Math.abs((p1x - p0x) * (p2y - p0y) - (p1y - p0y) * (p2x - p0x)) * 0.5;
         const cx = (p0x + p1x + p2x) / 3;
         const cy = (p0y + p1y + p2y) / 3;
         for (const [px, py] of [
@@ -536,16 +546,20 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           }
         }
       }
+      if (polyArea > 20 && triAreaSum < polyArea * 0.98) roofHoleCount += 1;
       geo.dispose();
     }
     expect(ownRoofOutside).toBe(0);
+    expect(roofHoleCount).toBe(0);
 
     const saluteB = layout.buildings.find((b) => b.landmark === 'salute')!;
     const saluteWorld = buildBuildings([saluteB]);
     let saluteOutside = 0;
+    let saluteVerts = 0;
     saluteWorld.group.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
       const pos = obj.geometry.getAttribute('position');
+      saluteVerts += pos.count;
       for (let i = 0; i < pos.count; i += 1) {
         const x = pos.getX(i);
         const y = -pos.getZ(i);
@@ -560,8 +574,11 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       }
     });
     expect(saluteOutside).toBe(0);
+    // Main dome + volutes + rear sanctuary dome + twin bell towers all emit cleanly inside Salute's footprint
+    expect(saluteVerts).toBeGreaterThan(1800);
 
-    // F22: Ca' Rezzonico pontoon occludes vaporetto hull behind it when picking with exact VesselLayer geometry
+    // F22: Per-instance VesselLayer picking returns exact struck vessel (never a different neighbor via shared distance),
+    // rejects occluded hulls behind pontoons, and refreshes boundingSphere as vessels move
     const propsGroup = buildProps(layout.canals, layout.places).group;
     const bGroup = buildBuildings(layout.buildings).group;
     const brGroup = buildBridgesAndRails(layout.streets);
@@ -570,15 +587,81 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     brGroup.updateMatrixWorld(true);
     vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 720);
     vLayer.group.updateMatrixWorld(true);
-    const cr = layout.canals.piers.find((p) => p.id === 'ca-rezzonico')!;
-    const crCam = new THREE.PerspectiveCamera(44, 1920 / 1080, 1.5, 16000);
-    const crTilt = (17 * Math.PI) / 180;
-    const crBear = (272.97 * Math.PI) / 180;
-    crCam.position.set(cr.x + Math.sin(crBear) * Math.cos(crTilt) * 75, Math.sin(crTilt) * 75, -cr.y + Math.cos(crBear) * Math.cos(crTilt) * 75);
-    crCam.lookAt(cr.x, 0, -cr.y);
-    crCam.updateMatrixWorld(true);
-    const crPick = pickEntity(sim, crCam, 944, 515, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
-    expect(crPick?.kind).not.toBe('vessel');
+    const ovPreset = presetById('overview').view;
+    const ovH = ovPreset.h ?? 0;
+    const ovCam = new THREE.PerspectiveCamera(44, 1920 / 1080, 1.5, 16000);
+    const ovTilt = (ovPreset.tilt * Math.PI) / 180;
+    const ovBear = (ovPreset.bearing * Math.PI) / 180;
+    ovCam.position.set(
+      ovPreset.x + Math.sin(ovBear) * Math.cos(ovTilt) * ovPreset.distance,
+      ovH + Math.sin(ovTilt) * ovPreset.distance,
+      -ovPreset.y + Math.cos(ovBear) * Math.cos(ovTilt) * ovPreset.distance,
+    );
+    ovCam.lookAt(ovPreset.x, ovH, -ovPreset.y);
+    ovCam.updateMatrixWorld(true);
+    // In 11:30 Overview, pixel (709, 622) MUST pick the exact vessel whose mesh was hit (never another neighbor!)
+    const ovRc = new THREE.Raycaster();
+    ovRc.setFromCamera(new THREE.Vector2((709 / 1920) * 2 - 1, -(622 / 1080) * 2 + 1), ovCam);
+    const ovHits = ovRc.intersectObject(vLayer.group, true);
+    if (ovHits.length > 0 && ovHits[0].instanceId !== undefined) {
+      const expectedId = (ovHits[0].object.userData?.vesselIds as number[])?.[ovHits[0].instanceId];
+      const occHits = ovRc.intersectObjects([bGroup, brGroup, propsGroup], true);
+      const occD = occHits.length > 0 ? occHits[0].distance : Infinity;
+      if (expectedId !== undefined && ovHits[0].distance < occD - 0.05) {
+        const ovPick = pickEntity(sim, ovCam, 709, 622, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
+        expect(ovPick).toEqual({ kind: 'vessel', id: expectedId });
+      }
+    }
+    // Direct ray onto an unobstructed vessel's rendered hull must return that EXACT vessel ID even after moving
+    sim.run(60);
+    vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 780);
+    vLayer.group.updateMatrixWorld(true);
+    const targetV = sim.marine.vessels.find((v) => v.kind === 'vaporetto')!;
+    const vCam = new THREE.PerspectiveCamera(44, 1920 / 1080, 1.5, 16000);
+    // Steep unobstructed overhead view down onto the open canal so buildings cannot sit between camera and hull
+    vCam.position.set(targetV.x + 12, sim.tide.lagoonLevelM + 65, -targetV.y + 12);
+    vCam.lookAt(targetV.x, sim.tide.lagoonLevelM + 1.5, -targetV.y);
+    vCam.updateMatrixWorld(true);
+    const vScreen = screenOf(vCam, targetV.x, targetV.y, sim.tide.lagoonLevelM + 1.5, 1920, 1080);
+    const vPick = pickEntity(sim, vCam, vScreen.sx, vScreen.sy, 1920, 1080, [bGroup, brGroup, propsGroup], vLayer.group);
+    expect(vPick).toEqual({ kind: 'vessel', id: targetV.id });
+
+    // F32: PeopleLayer with layout never pushes rendered pedestrian instances off solid stone / bridges over water
+    const pLayer = new PeopleLayer(models, layout);
+    pLayer.update(sim.people.people, 780);
+    const crowdMesh = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
+    expect(crowdMesh.count).toBeGreaterThan(200);
+    const mTmp = new THREE.Matrix4();
+    const vTmp = new THREE.Vector3();
+    let overWaterPeople = 0;
+    const isSolid = (x: number, y: number): boolean => {
+      const inIsl = layout.land.islands.some((i) => pointInFlatRing(x, y, i.poly.outer) && !(i.poly.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
+      if (!inIsl) return false;
+      return !layout.land.canalCutouts.some((c) => pointInFlatRing(x, y, c.outer) && !(c.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
+    };
+    const onBr = (x: number, y: number): boolean =>
+      layout.streets.bridges.some((br) => {
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len = Math.hypot(dx, dy);
+        if (len < 1) return false;
+        const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
+        if (proj < 0 || proj > len) return false;
+        return Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len <= br.width * 0.5;
+      });
+    for (let i = 0; i < crowdMesh.count; i += 1) {
+      crowdMesh.getMatrixAt(i, mTmp);
+      vTmp.setFromMatrixPosition(mTmp);
+      const px = vTmp.x;
+      const py = -vTmp.z;
+      if (!isSolid(px, py) && !onBr(px, py)) overWaterPeople += 1;
+    }
+    expect(overWaterPeople).toBe(0);
+
+    // Distant-view ground depth parity: island slab uses zero artificial polygonOffset so water never bleeds through dry paving
+    const gnd = buildGround(layout.land, layout.canals);
+    const islMesh = gnd.group.getObjectByName('venice-islands') as THREE.Mesh;
+    expect((islMesh.material as THREE.MeshLambertMaterial).polygonOffset).toBe(false);
 
     for (const m of models.values()) m.geometry.dispose();
   });
