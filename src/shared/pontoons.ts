@@ -125,24 +125,6 @@ export function resolvePontoons(
   }));
   const inBoxed = (x: number, y: number, b: { ring: readonly number[]; x0: number; y0: number; x1: number; y1: number }) =>
     x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 && pointInFlatRing(x, y, b.ring);
-  const isSolid = (x: number, y: number): boolean => {
-    let onIsl = false;
-    for (let i = 0; i < islands.length; i += 1) {
-      const isl = islands[i];
-      if (!inBoxed(x, y, isl.outer)) continue;
-      if (isl.holes.some((h) => inBoxed(x, y, h))) continue;
-      onIsl = true;
-      break;
-    }
-    if (!onIsl) return false;
-    for (let i = 0; i < cutouts.length; i += 1) {
-      const c = cutouts[i];
-      if (!inBoxed(x, y, c.outer)) continue;
-      if (c.holes.some((h) => inBoxed(x, y, h))) continue;
-      return false;
-    }
-    return true;
-  };
   const bldgBoxes = (buildings ?? []).map((b) => ringBox(b.poly));
 
   // Sample every canal travel lane (both starboard lanes AND central median band on two-way canals)
@@ -197,6 +179,30 @@ export function resolvePontoons(
     const nearBldgs = bldgBoxes.filter(
       (b) => pier.x >= b.x0 - 45 && pier.x <= b.x1 + 45 && pier.y >= b.y0 - 45 && pier.y <= b.y1 + 45,
     );
+    const nearIslands = islands.filter(
+      (isl) => pier.x >= isl.outer.x0 - 55 && pier.x <= isl.outer.x1 + 55 && pier.y >= isl.outer.y0 - 55 && pier.y <= isl.outer.y1 + 55,
+    );
+    const nearCutouts = cutouts.filter(
+      (c) => pier.x >= c.outer.x0 - 55 && pier.x <= c.outer.x1 + 55 && pier.y >= c.outer.y0 - 55 && pier.y <= c.outer.y1 + 55,
+    );
+    const isSolidLocal = (x: number, y: number): boolean => {
+      let onIsl = false;
+      for (let i = 0; i < nearIslands.length; i += 1) {
+        const isl = nearIslands[i];
+        if (!inBoxed(x, y, isl.outer)) continue;
+        if (isl.holes.some((h) => inBoxed(x, y, h))) continue;
+        onIsl = true;
+        break;
+      }
+      if (!onIsl) return false;
+      for (let i = 0; i < nearCutouts.length; i += 1) {
+        const c = nearCutouts[i];
+        if (!inBoxed(x, y, c.outer)) continue;
+        if (c.holes.some((h) => inBoxed(x, y, h))) continue;
+        return false;
+      }
+      return true;
+    };
     const inBldg = (x: number, y: number): boolean => nearBldgs.some((b) => inBoxed(x, y, b));
 
     // Helper: check if a candidate pontoon pose clears all lanes, buildings, and already-placed pontoons
@@ -242,7 +248,7 @@ export function resolvePontoons(
         const x = pier.x + tx0 * along + nx0 * perp;
         const y = pier.y + ty0 * along + ny0 * perp;
         // Center or waterward edge must be over water
-        const centerWet = !isSolid(x, y);
+        const centerWet = !isSolidLocal(x, y);
         const distPier = Math.hypot(x - pier.x, y - pier.y);
         if (distPier > 28) continue;
         for (let hi = 0; hi < headings.length; hi += 1) {
@@ -258,9 +264,9 @@ export function resolvePontoons(
           let posWater = 0;
           let negWater = 0;
           for (const dl of [-4.5, 0, 4.5]) {
-            if (isSolid(x + cH * dl + bx * 2.3, y + sH * dl + by * 2.3)) posSolid += 1;
+            if (isSolidLocal(x + cH * dl + bx * 2.3, y + sH * dl + by * 2.3)) posSolid += 1;
             else posWater += 1;
-            if (isSolid(x + cH * dl - bx * 2.3, y + sH * dl - by * 2.3)) negSolid += 1;
+            if (isSolidLocal(x + cH * dl - bx * 2.3, y + sH * dl - by * 2.3)) negSolid += 1;
             else negWater += 1;
           }
           // Flush along quay = 3/3 solid on one flank AND 3/3 open water on the opposite flank!
@@ -272,7 +278,7 @@ export function resolvePontoons(
           for (const dl of [-10, 0, 10]) {
             const vx = x + cH * dl + bx * waterDir * 5.2;
             const vy = y + sH * dl + by * waterDir * 5.2;
-            if (isSolid(vx, vy)) {
+            if (isSolidLocal(vx, vy)) {
               berthOpen = false;
               break;
             }

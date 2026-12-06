@@ -43,8 +43,9 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
     occluders: [buildings.group, bridges, props.pontoons],
     update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes): void {
       const nightStrength = Math.max(0, Math.min(1, 1 - day * 1.15 + golden * 0.35));
-      // Warm Venetian palazzo window lights fade in through golden hour into night
+      // Warm Venetian palazzo window lights & gentle Palazzo Ducale floodlight fade in at night
       buildings.wallMaterial.emissiveIntensity = nightStrength * 0.92;
+      if (buildings.ducaleMaterial) buildings.ducaleMaterial.emissiveIntensity = nightStrength * 0.085;
       ground.passerelleMesh.visible = tide.passerelleDeployed;
       props.update(tide, nightStrength);
       water.update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes);

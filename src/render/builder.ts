@@ -175,8 +175,28 @@ export class MeshBuilder {
     }
   }
 
-  /** Hemisphere / Byzantine onion dome standing on zBase with radius r and height h. */
+  /** Smoothly shaded hemisphere / Byzantine-Baroque onion dome with spherical UVs standing on zBase. */
   dome(x: number, y: number, zBase: number, r: number, h: number, segs: number, rings: number, color: RGB): void {
+    const pushSmoothTri = (
+      ax: number, ay: number, az: number, nax: number, nay: number, naz: number, ua: number, va: number, cA: RGB,
+      bx: number, by: number, bz: number, nbx: number, nby: number, nbz: number, ub: number, vb: number, cB: RGB,
+      cx: number, cy: number, cz: number, ncx: number, ncy: number, ncz: number, uc: number, vc: number, cC: RGB,
+    ): void => {
+      // Map (x, y, h) -> Three (x, h, -y) with exact smooth spherical outward normals
+      this.pos.push(ax, az, -ay, bx, bz, -by, cx, cz, -cy);
+      this.nor.push(nax, naz, -nay, nbx, nbz, -nby, ncx, ncz, -ncy);
+      this.uv.push(ua, va, ub, vb, uc, vc);
+      this.col.push(cA[0], cA[1], cA[2], cB[0], cB[1], cB[2], cC[0], cC[1], cC[2]);
+    };
+    const surfNorm = (a: number, phi: number): [number, number, number] => {
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const nx = Math.cos(phi) * ca * h;
+      const ny = Math.cos(phi) * sa * h;
+      const nz = Math.sin(phi) * r;
+      const inv = 1 / (Math.hypot(nx, ny, nz) || 1);
+      return [nx * inv, ny * inv, nz * inv];
+    };
     for (let j = 0; j < rings; j += 1) {
       const t0 = j / rings;
       const t1 = (j + 1) / rings;
@@ -187,10 +207,13 @@ export class MeshBuilder {
       const r1 = r * Math.cos(phi1) * (1 + 0.06 * Math.sin(phi1 * 2));
       const z0 = zBase + h * Math.sin(phi0);
       const z1 = zBase + h * Math.sin(phi1);
-      const col = tint(color, 0.86 + 0.18 * t1);
+      const col0 = tint(color, 0.88 + 0.14 * t0);
+      const col1 = tint(color, 0.88 + 0.14 * t1);
       for (let i = 0; i < segs; i += 1) {
-        const a0 = (i / segs) * Math.PI * 2;
-        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        const u0 = i / segs;
+        const u1 = (i + 1) / segs;
+        const a0 = u0 * Math.PI * 2;
+        const a1 = u1 * Math.PI * 2;
         const x00 = x + Math.cos(a0) * r0;
         const y00 = y + Math.sin(a0) * r0;
         const x10 = x + Math.cos(a1) * r0;
@@ -199,10 +222,27 @@ export class MeshBuilder {
         const y01 = y + Math.sin(a0) * r1;
         const x11 = x + Math.cos(a1) * r1;
         const y11 = y + Math.sin(a1) * r1;
+        const [n00x, n00y, n00z] = surfNorm(a0, phi0);
+        const [n10x, n10y, n10z] = surfNorm(a1, phi0);
         if (j === rings - 1) {
-          this.tri(x00, y00, z0, x10, y10, z0, x, y, zBase + h, col);
+          pushSmoothTri(
+            x00, y00, z0, n00x, n00y, n00z, u0, t0, col0,
+            x10, y10, z0, n10x, n10y, n10z, u1, t0, col0,
+            x, y, zBase + h, 0, 0, 1, (u0 + u1) * 0.5, 1, col1,
+          );
         } else {
-          this.quad(x00, y00, z0, x10, y10, z0, x11, y11, z1, x01, y01, z1, col);
+          const [n01x, n01y, n01z] = surfNorm(a0, phi1);
+          const [n11x, n11y, n11z] = surfNorm(a1, phi1);
+          pushSmoothTri(
+            x00, y00, z0, n00x, n00y, n00z, u0, t0, col0,
+            x10, y10, z0, n10x, n10y, n10z, u1, t0, col0,
+            x11, y11, z1, n11x, n11y, n11z, u1, t1, col1,
+          );
+          pushSmoothTri(
+            x00, y00, z0, n00x, n00y, n00z, u0, t0, col0,
+            x11, y11, z1, n11x, n11y, n11z, u1, t1, col1,
+            x01, y01, z1, n01x, n01y, n01z, u0, t1, col1,
+          );
         }
       }
     }
@@ -230,7 +270,14 @@ export function fillFlatPolygon(
   color: RGB,
   uvScale = 0.05,
   maxEdgeM = 0,
+  uvAngle = 0,
+  uvOffU = 0,
+  uvOffV = 0,
 ): void {
+  const cosA = uvAngle !== 0 ? Math.cos(uvAngle) : 1;
+  const sinA = uvAngle !== 0 ? Math.sin(uvAngle) : 0;
+  const uvU = (x: number, y: number): number => (x * cosA + y * sinA) * uvScale + uvOffU;
+  const uvV = (x: number, y: number): number => (-x * sinA + y * cosA) * uvScale + uvOffV;
   const contour: THREE.Vector2[] = [];
   for (let i = 0; i < outer.length; i += 2) contour.push(new THREE.Vector2(outer[i], outer[i + 1]));
   if (contour.length < 3) return;
@@ -291,12 +338,12 @@ export function fillFlatPolygon(
       cy,
       heightFn(cx, cy),
       color,
-      ax * uvScale,
-      ay * uvScale,
-      bx * uvScale,
-      by * uvScale,
-      cx * uvScale,
-      cy * uvScale,
+      uvU(ax, ay),
+      uvV(ax, ay),
+      uvU(bx, by),
+      uvV(bx, by),
+      uvU(cx, cy),
+      uvV(cx, cy),
     );
   };
 

@@ -114,14 +114,36 @@ interface BridgeRect {
   maxY: number;
 }
 
-/** 24 Venetian outfit colors: 0..9 chic locals, 10..20 vibrant tourists, 21 staff, 22 porter high-vis. */
+/** 24 authentic Venetian street-wardrobe colors: tailored locals, sunlit tourists, café staff, facchini porters. */
 const OUTFIT_HEX = [
-  0x2c3e50, 0x4a5568, 0x6b4c3b, 0x3b4d3b, 0x5d4a5a, 0x8c7a6b, 0x263238, 0x7c5c4a, 0x455a64, 0x5c4033,
-  0xd96b43, 0xe8a838, 0x4389a2, 0xc84b52, 0x6ba368, 0xe07a5f, 0x3d85c6, 0xd4a373, 0xb56576, 0x52b788, 0xe9c46a,
-  0xf2eee6, // 21: café/restaurant/hotel worker
-  0x1e6091, // 22: Venetian facchino porter jacket
-  0xd65a31, // 23: market vendor
+  0x243447, 0x425264, 0x6b4735, 0x354d38, 0x5c3e4d, 0x8a7560, 0x1e2c36, 0x7c4e3d, 0x3c5866, 0x583a2c,
+  0xdc623a, 0xe8a430, 0x36809e, 0xc83e48, 0x5d995c, 0xe27252, 0x2f7ac0, 0xd8a169, 0xb8586c, 0x46b07f, 0xebd0b0,
+  0xf5efe6, // 21: café/restaurant/hotel worker
+  0x1a5b8e, // 22: Venetian facchino porter jacket
+  0xd8522a, // 23: market vendor
 ];
+
+/** Build a soft radial ground contact-shadow DataTexture (32x32, works in both WebGL2 and Node). */
+function contactShadowTexture(): THREE.DataTexture {
+  const S = 32;
+  const data = new Uint8Array(S * S * 4);
+  for (let y = 0; y < S; y += 1) {
+    for (let x = 0; x < S; x += 1) {
+      const dx = (x + 0.5) / S * 2 - 1;
+      const dy = (y + 0.5) / S * 2 - 1;
+      const r = Math.hypot(dx, dy);
+      const a = Math.max(0, 1 - r);
+      const idx = (y * S + x) * 4;
+      data[idx] = 18;
+      data[idx + 1] = 16;
+      data[idx + 2] = 14;
+      data[idx + 3] = Math.round(a * a * 125);
+    }
+  }
+  const tex = new THREE.DataTexture(data, S, S, THREE.RGBAFormat);
+  tex.needsUpdate = true;
+  return tex;
+}
 
 const mat4 = new THREE.Matrix4();
 const pos = new THREE.Vector3();
@@ -133,6 +155,7 @@ const col = new THREE.Color();
 export class PeopleLayer {
   readonly group = new THREE.Group();
   private readonly peopleMesh: THREE.InstancedMesh | null = null;
+  private readonly shadowMesh: THREE.InstancedMesh | null = null;
   private readonly cartMesh: THREE.InstancedMesh | null = null;
   private readonly maxPeople = 2800;
   private readonly maxCarts = 80;
@@ -256,6 +279,23 @@ export class PeopleLayer {
       if (mesh.instanceColor) mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
       this.peopleMesh = mesh;
       this.group.add(mesh);
+
+      // Soft ground contact-shadow discs beneath every pedestrian so crowds visually anchor onto stone paving
+      const shGeom = new THREE.PlaneGeometry(1.15, 1.15);
+      shGeom.rotateX(-Math.PI / 2);
+      const shMat = new THREE.MeshBasicMaterial({
+        map: contactShadowTexture(),
+        transparent: true,
+        depthWrite: false,
+      });
+      const shMesh = new THREE.InstancedMesh(shGeom, shMat, this.maxPeople);
+      shMesh.name = 'venice-crowd-shadows';
+      shMesh.count = 0;
+      shMesh.frustumCulled = false;
+      shMesh.renderOrder = 5;
+      shMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.shadowMesh = shMesh;
+      this.group.add(shMesh);
     }
 
     const cartModel = models.get('venice-handcart');
@@ -621,6 +661,13 @@ export class PeopleLayer {
       this.peopleMesh.setMatrixAt(pCount, mat4);
       this.peopleMesh.setColorAt(pCount, col.setHex(OUTFIT_HEX[p.outfit % OUTFIT_HEX.length]));
       (this.peopleMesh.userData.personIds as number[])[pCount] = p.id;
+      if (this.shadowMesh) {
+        scale.set(s, 1, s);
+        quat.identity();
+        pos.set(rx, rz + 0.032, -ry);
+        mat4.compose(pos, quat, scale);
+        this.shadowMesh.setMatrixAt(pCount, mat4);
+      }
       pCount += 1;
 
       // Draw a loaded Venetian handcart (carrello) rolled ahead of active porters with EVERY decoded wheel/chassis
@@ -648,6 +695,10 @@ export class PeopleLayer {
     (this.peopleMesh.userData.personIds as number[]).length = pCount;
     this.peopleMesh.instanceMatrix.needsUpdate = true;
     if (this.peopleMesh.instanceColor) this.peopleMesh.instanceColor.needsUpdate = true;
+    if (this.shadowMesh) {
+      this.shadowMesh.count = pCount;
+      this.shadowMesh.instanceMatrix.needsUpdate = true;
+    }
 
     if (this.cartMesh) {
       this.cartMesh.count = cCount;

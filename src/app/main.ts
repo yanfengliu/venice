@@ -3,6 +3,7 @@
 
 import * as THREE from 'three';
 import { MapCamera } from '../render/camera.ts';
+import { BirdsLayer } from '../render/dynamic/birds-layer.ts';
 import { PeopleLayer } from '../render/dynamic/people-layer.ts';
 import { VesselLayer } from '../render/dynamic/vessel-layer.ts';
 import { assertRequiredModels, loadModels, type Models } from '../render/models/library.ts';
@@ -81,7 +82,9 @@ async function start(): Promise<void> {
   const streetLife = buildStreetLife(layout, models);
   const vesselLayer = new VesselLayer(models);
   const peopleLayer = new PeopleLayer(models, layout);
-  stage.scene.add(world.group, streetLife, vesselLayer.group, peopleLayer.group);
+  const birdsLayer = new BirdsLayer();
+  stage.scene.add(world.group, streetLife.group, vesselLayer.group, peopleLayer.group, birdsLayer.group);
+  stage.bindReflectiveMaterials(stage.scene);
 
   const [west, south, east, north] = layout.land.bounds;
   camera.area = { west: west + 150, south: south + 150, east: east - 150, north: north - 150 };
@@ -375,6 +378,8 @@ async function start(): Promise<void> {
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
     const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera);
     peopleLayer.update(sim.people.people, animSeconds);
+    streetLife.update(sim.tide.lagoonLevelM);
+    birdsLayer.update(animSeconds, stage.day);
     world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
     stage.renderer.render(stage.scene, stage.camera);
 

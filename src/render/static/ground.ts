@@ -1,24 +1,33 @@
-// Venice islands, stencilled canal cutouts, mossy Istrian stone embankments, campi/parks,
-// piers, Acqua Alta wooden passerelle, oak lagoon bricole and Grand Canal pali da casada.
+// Venice islands, stencilled canal cutouts, mossy Istrian stone & brick embankments, masegni
+// campi/parks, Piazza San Marco Istrian marble bands, piers, Acqua Alta wooden passerelle,
+// oak lagoon bricole and striped Grand Canal pali da casada.
 
 import * as THREE from 'three';
-import { pointInFlatRing } from '../../shared/geo.ts';
+import { pointInFlatRing, project } from '../../shared/geo.ts';
 import type { Canals, Land, SurfaceKind } from '../../shared/layout.ts';
-import { elevationAt } from '../../shared/sestieri.ts';
-import { MeshBuilder, fillFlatPolygon, ribbonPolyline, rgb, tint, type RGB } from '../builder.ts';
-import { pavingTexture } from '../textures.ts';
+import { elevationAt, subdividePolyline } from '../../shared/sestieri.ts';
+import { MeshBuilder, fillFlatPolygon, ribbonPolyline, rgb, type RGB } from '../builder.ts';
+import {
+  embankmentTextures,
+  enhanceVeniceMaterial,
+  istrianStoneTextures,
+  parkGroundTextures,
+  pavingTexture,
+} from '../textures.ts';
 
 const SURFACE_COLOR: Record<SurfaceKind, RGB> = {
-  campo: rgb(0xcfc6b6), // Warm Venetian masegni & Istrian stone piazza paving
-  park: rgb(0x5d7e4b),
-  garden: rgb(0x698a52),
-  wood: rgb(0x4a693e),
-  grass: rgb(0x719156),
-  marina: rgb(0x8e877b),
-  rail: rgb(0x6d6964),
-  road: rgb(0x7c7a76),
-  industrial: rgb(0x9a9184),
+  campo: rgb(0xc8bfb0), // Warm Venetian masegni & Istrian stone piazza paving
+  park: rgb(0x4f7242),
+  garden: rgb(0x5c7e47),
+  wood: rgb(0x3f5e36),
+  grass: rgb(0x64864b),
+  marina: rgb(0x888176),
+  rail: rgb(0x68635c),
+  road: rgb(0x75726d),
+  industrial: rgb(0x928a7e),
 };
+
+const GREEN_SURFACES = new Set<SurfaceKind>(['park', 'garden', 'wood', 'grass']);
 
 export interface GroundWorld {
   group: THREE.Group;
@@ -40,9 +49,7 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   const group = new THREE.Group();
   group.name = 'venice-ground';
 
-  // ---- Pass 1: Stencil cutout mask for all 192 OSM canal water polygons -------------------
-  // Writes stencil = 1 everywhere a canal/rio/darsena cuts through an island so the real
-  // GLSL lagoon water plane shows cleanly inside every Venetian canal with zero z-fighting.
+  // ---- Pass 1: Stencil cutout mask for all 173 OSM canal water polygons -------------------
   const maskBuilder = new MeshBuilder();
   const maskColor = rgb(0xffffff);
   for (const cutout of land.canalCutouts) {
@@ -67,19 +74,21 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   group.add(maskMesh);
 
   // ---- Pass 2: Island pavement slabs at real Venetian elevationAt(x, y) -------------------
-  // Because Piazza San Marco sits at ~0.82 m ZMPS while Castello/Santa Lucia sit at 1.25–1.40 m,
-  // raising the real GLSL water mesh during Acqua Alta physically floods San Marco first!
   const slabBuilder = new MeshBuilder();
-  const basePaving = rgb(0xbcb3a4);
+  const basePaving = rgb(0xb8afa0);
   for (const island of land.islands) {
-    fillFlatPolygon(slabBuilder, island.poly.outer, island.poly.holes, elevationAt, basePaving, 0.08, 120);
+    fillFlatPolygon(slabBuilder, island.poly.outer, island.poly.holes, elevationAt, basePaving, 0.14, 120);
   }
-  const pavingMap = pavingTexture();
+  const pavingPbr = pavingTexture();
   const slabMat = outsideCanals(
-    new THREE.MeshLambertMaterial({
-      vertexColors: true,
-      map: pavingMap,
-    }),
+    enhanceVeniceMaterial(
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        map: pavingPbr.map,
+        polygonOffset: false,
+      }),
+      { macroStrength: 0.24, hueDrift: 0.05, key: 'ground-slab' },
+    ),
   );
   const slabMesh = new THREE.Mesh(slabBuilder.build(), slabMat);
   slabMesh.renderOrder = 2;
@@ -87,18 +96,57 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   slabMesh.name = 'venice-islands';
   group.add(slabMesh);
 
-  // ---- Pass 3: Campi, parks, gardens and rail yards (also respecting canal stencil) -------
+  // ---- Pass 3a: Paved Campi, Piazzas, Rail Yards & Piazzale Roma (masegni stone PBR) ------
   const coverBuilder = new MeshBuilder();
+  const parkBuilder = new MeshBuilder();
   for (const surf of land.surfaces) {
     const col = SURFACE_COLOR[surf.kind];
-    const lift = surf.kind === 'campo' ? 0.012 : 0.05;
-    fillFlatPolygon(coverBuilder, surf.poly.outer, surf.poly.holes, (x, y) => elevationAt(x, y) + lift, col, 0.07, surf.kind === 'campo' ? 28 : 120);
+    const lift = surf.kind === 'campo' ? 0.012 : 0.045;
+    if (GREEN_SURFACES.has(surf.kind)) {
+      fillFlatPolygon(parkBuilder, surf.poly.outer, surf.poly.holes, (x, y) => elevationAt(x, y) + lift, col, 0.09, 120);
+    } else {
+      fillFlatPolygon(
+        coverBuilder,
+        surf.poly.outer,
+        surf.poly.holes,
+        (x, y) => elevationAt(x, y) + lift,
+        col,
+        surf.kind === 'campo' ? 0.14 : 0.11,
+        surf.kind === 'campo' ? 28 : 120,
+      );
+    }
   }
+  // Authentic Piazza San Marco geometric white Istrian stone inlay stripes (liste di pietra d'Istria)
+  // Subdivided every 6 m so bands hug the piazza bowl cleanly at elevationAt + 0.025 (< 0.85 m for Acqua Alta, F14)
+  const [smX, smY] = project(45.43416, 12.3379);
+  const smAng = 0.07; // Piazza long axis alignment
+  const smC = Math.cos(smAng);
+  const smS = Math.sin(smAng);
+  const istrianBand = rgb(0xf4efe4);
+  const addPiazzaBand = (u0: number, v0: number, u1: number, v1: number, w = 0.92): void => {
+    const ax = smX + u0 * smC - v0 * smS;
+    const ay = smY + u0 * smS + v0 * smC;
+    const bx = smX + u1 * smC - v1 * smS;
+    const by = smY + u1 * smS + v1 * smC;
+    ribbonPolyline(coverBuilder, subdividePolyline([ax, ay, bx, by], 6), w, (x, y) => elevationAt(x, y) + 0.025, istrianBand, 0.15);
+  };
+  // Longitudinal white marble runners + transverse geometric bay frames across the main Piazza expanse
+  for (const vOff of [-22, -11, 0, 11, 22]) {
+    addPiazzaBand(-62, vOff, 48, vOff, Math.abs(vOff) === 22 ? 1.05 : 0.78);
+  }
+  for (let uOff = -62; uOff <= 48; uOff += 11) {
+    addPiazzaBand(uOff, -22, uOff, 22, 0.72);
+  }
+
   const coverMat = outsideCanals(
-    new THREE.MeshLambertMaterial({
-      vertexColors: true,
-      map: pavingMap,
-    }),
+    enhanceVeniceMaterial(
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        map: pavingPbr.map,
+        polygonOffset: false,
+      }),
+      { macroStrength: 0.22, hueDrift: 0.04, key: 'ground-campo' },
+    ),
   );
   const coverMesh = new THREE.Mesh(coverBuilder.build(), coverMat);
   coverMesh.renderOrder = 3;
@@ -106,10 +154,25 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   coverMesh.name = 'venice-surfaces';
   group.add(coverMesh);
 
-  // ---- Pass 4: Istrian stone & mossy waterline brick canal embankments --------------------
-  // Emitted strictly along true solid-land-to-water shorelines (clipped against stencilled canal
-  // cutouts and inset 0.05 m onto the stone quay side so zero ghost walls ever protrude into
-  // navigable canals or intersect floating hulls, F0).
+  // ---- Pass 3b: Lush Mediterranean Parks, Gardens & Wooded Lawns (organic turf PBR) -------
+  const parkPbr = parkGroundTextures();
+  const parkMat = outsideCanals(
+    enhanceVeniceMaterial(
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        map: parkPbr.map,
+        polygonOffset: false,
+      }),
+      { macroStrength: 0.30, hueDrift: 0.07, key: 'ground-parks' },
+    ),
+  );
+  const parkMesh = new THREE.Mesh(parkBuilder.build(), parkMat);
+  parkMesh.renderOrder = 3;
+  parkMesh.receiveShadow = true;
+  parkMesh.name = 'venice-parks';
+  group.add(parkMesh);
+
+  // ---- Pass 4: Weathered Istrian stone, red brick & mossy algae canal embankments ---------
   const ringBounds = (ring: readonly number[]) => {
     let minX = Infinity;
     let maxX = -Infinity;
@@ -168,7 +231,7 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
     bottomColor: RGB,
     topColor: RGB,
     flip: boolean,
-    uvScale = 0.2,
+    uvScale = 0.22,
   ): void => {
     const n = ring.length;
     for (let i = 0; i < n; i += 2) {
@@ -179,7 +242,6 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
       const by0 = flip ? ring[i + 1] : ring[j + 1];
       const segLen = Math.hypot(bx0 - ax0, by0 - ay0);
       if (segLen < 0.05) continue;
-      // Right-hand outward normal of (ax0 -> bx0) points toward water on CCW island / flipped cutout rings
       const nx = (by0 - ay0) / segLen;
       const ny = -(bx0 - ax0) / segLen;
       const steps = Math.max(1, Math.ceil(segLen / 1.5));
@@ -196,7 +258,8 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
         const ta = elevationAt(lx0, ly0);
         const tb = elevationAt(lx1, ly1);
         const subLen = segLen * (t1 - t0);
-        builder.quad(lx0, ly0, zBottom, lx1, ly1, zBottom, lx1, ly1, tb, lx0, ly0, ta, bottomColor, 0, 0, subLen * uvScale, (ta - zBottom) * uvScale, topColor);
+        // Map V cleanly from 0 (algae waterline) to 1 (Istrian coping top)
+        builder.quad(lx0, ly0, zBottom, lx1, ly1, zBottom, lx1, ly1, tb, lx0, ly0, ta, bottomColor, 0, 0, subLen * uvScale, 1.0, topColor);
         runStart = -1;
         runSign = 0;
       };
@@ -221,17 +284,16 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
     }
   };
   const wallBuilder = new MeshBuilder();
-  const wetAlgae = rgb(0x3a4d3f); // Authentic green-olive Venetian waterline algae band
-  const istrianCap = rgb(0xdad2c4); // White Istrian stone fondamenta coping
+  const baseTint = rgb(0xc8c8c0);
+  const topTint = rgb(0xf2ede4);
   for (const island of land.islands) {
-    wallShoreRing(wallBuilder, island.poly.outer, -1.8, wetAlgae, istrianCap, false, 0.2);
+    wallShoreRing(wallBuilder, island.poly.outer, -1.8, baseTint, topTint, false, 0.22);
   }
   for (const cutout of land.canalCutouts) {
-    // Flip inward so canal bank walls face into the canal water
-    wallShoreRing(wallBuilder, cutout.outer, -1.8, wetAlgae, istrianCap, true, 0.2);
+    wallShoreRing(wallBuilder, cutout.outer, -1.8, baseTint, topTint, true, 0.22);
     if (cutout.holes) {
       for (const hole of cutout.holes) {
-        wallShoreRing(wallBuilder, hole, -1.8, wetAlgae, istrianCap, false, 0.2);
+        wallShoreRing(wallBuilder, hole, -1.8, baseTint, topTint, false, 0.22);
       }
     }
   }
@@ -240,9 +302,17 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   for (const line of land.piers) {
     ribbonPolyline(wallBuilder, line, 2.2, () => 1.35, pierTimber, 0.25);
   }
+  const embPbr = embankmentTextures();
   const wallMesh = new THREE.Mesh(
     wallBuilder.build(),
-    new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),
+    enhanceVeniceMaterial(
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        side: THREE.DoubleSide,
+        map: embPbr.map,
+      }),
+      { macroStrength: 0.22, hueDrift: 0.04, key: 'ground-embankment' },
+    ),
   );
   wallMesh.renderOrder = 4;
   wallMesh.receiveShadow = true;
@@ -250,10 +320,9 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   group.add(wallMesh);
 
   // ---- Pass 5: Acqua Alta raised wooden passerelle walkways -------------------------------
-  // Automatically toggled visible whenever tide >= 0.85 m ZMPS.
   const passBuilder = new MeshBuilder();
-  const plankCol = rgb(0xdcb072);
-  const legCol = rgb(0x6d747a);
+  const plankCol = rgb(0xd9ac6c);
+  const legCol = rgb(0x525a60);
   const DECK_H = 1.48;
   for (const line of land.passerelle) {
     ribbonPolyline(passBuilder, line, 1.85, () => DECK_H, plankCol, 0.4);
@@ -263,33 +332,58 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
       passBuilder.box(x, y, 0.72, DECK_H, 0.16, 1.75, 0, legCol, legCol);
     }
   }
-  const passerelleMesh = new THREE.Mesh(passBuilder.build(), new THREE.MeshLambertMaterial({ vertexColors: true }));
+  const stonePbr = istrianStoneTextures();
+  const passerelleMesh = new THREE.Mesh(
+    passBuilder.build(),
+    new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      map: stonePbr.map,
+    }),
+  );
   passerelleMesh.renderOrder = 6;
   passerelleMesh.visible = false;
   passerelleMesh.name = 'acqua-alta-passerelle';
   group.add(passerelleMesh);
 
-  // ---- Pass 6: Iconic Venetian oak Bricole (3-pile channel markers) & Pali da Casada ------
+  // ---- Pass 6: Iconic Venetian oak Bricole (3-pile channel markers) & Striped Pali da Casada
   const poleBuilder = new MeshBuilder();
-  const oakCol = rgb(0x685440);
-  const oakWet = rgb(0x3a3b30);
+  const oakCol = rgb(0x6c5640);
+  const oakWet = rgb(0x363a2e);
+  const ironBand = rgb(0x2c3033);
   for (let i = 0; i < canals.bricole.length; i += 2) {
     const x = canals.bricole[i];
     const y = canals.bricole[i + 1];
-    // Iconic triad of oak pilings bound at top
+    // Iconic triad of weathered oak pilings bound near the crown with an iron collar
     for (let k = 0; k < 3; k += 1) {
       const a = (k * Math.PI * 2) / 3;
-      poleBuilder.cylinder(x + Math.cos(a) * 0.35, y + Math.sin(a) * 0.35, -0.5, 3.6, 0.22, 0.16, 6, oakCol, oakWet);
+      poleBuilder.cylinder(x + Math.cos(a) * 0.34, y + Math.sin(a) * 0.34, -0.5, 3.65, 0.22, 0.16, 7, oakCol, oakWet);
     }
+    poleBuilder.cylinder(x, y, 2.75, 3.05, 0.56, 0.54, 7, ironBand, ironBand);
   }
-  const poleColors = [rgb(0x284e78), rgb(0xa8362e), rgb(0xc9963a), rgb(0x2b6254), rgb(0xd8cfc0)];
+  // Striped barber-pole Venetian palazzo mooring posts (pali da casada) with white collars & gilded finials!
+  const poleColors = [rgb(0x1f4978), rgb(0xa62e26), rgb(0xc48b2c), rgb(0x215b4b), rgb(0x6e2b45)];
+  const ivory = rgb(0xede7d8);
+  const finialGold = rgb(0xdfb14c);
   for (let i = 0; i < canals.mooringPoles.length; i += 2) {
     const x = canals.mooringPoles[i];
     const y = canals.mooringPoles[i + 1];
     const col = poleColors[(i / 2) % poleColors.length];
-    poleBuilder.cylinder(x, y, -0.4, 2.75, 0.15, 0.13, 6, col, tint(col, 1.15));
+    // Dark mossy base -> alternating heraldic color & ivory stripes -> turned finial cap
+    poleBuilder.cylinder(x, y, -0.4, 0.65, 0.16, 0.15, 7, oakWet, oakWet);
+    poleBuilder.cylinder(x, y, 0.65, 1.25, 0.15, 0.145, 7, col, col);
+    poleBuilder.cylinder(x, y, 1.25, 1.72, 0.145, 0.14, 7, ivory, ivory);
+    poleBuilder.cylinder(x, y, 1.72, 2.28, 0.14, 0.135, 7, col, col);
+    poleBuilder.cylinder(x, y, 2.28, 2.68, 0.135, 0.13, 7, ivory, ivory);
+    poleBuilder.cylinder(x, y, 2.68, 2.98, 0.17, 0.04, 7, finialGold, finialGold);
   }
-  const polesMesh = new THREE.Mesh(poleBuilder.build(), new THREE.MeshLambertMaterial({ vertexColors: true }));
+  const polesMesh = new THREE.Mesh(
+    poleBuilder.build(),
+    new THREE.MeshLambertMaterial({
+      vertexColors: true,
+    }),
+  );
+  polesMesh.castShadow = false;
+  polesMesh.receiveShadow = true;
   polesMesh.renderOrder = 6;
   polesMesh.name = 'venice-bricole-and-poles';
   group.add(polesMesh);

@@ -1,53 +1,74 @@
-// Historic Venetian buildings & architectural landmarks: 6,224 real OSM footprints with
-// warm Canaletto stucco pigments, arched window facades (glowing warmly at night), terracotta
-// pantile roofs, Venetian chimneys and bespoke silhouettes for Venice's iconic monuments.
+// Historic Venetian buildings & architectural landmarks: 6,220 real OSM footprints with
+// 512px PBR Canaletto lime-stucco facades, Gothic/Renaissance arched windows & louvered shutters,
+// eave-aligned curved terracotta coppi pantile roofs, rooftop altane & Venetian funnel chimneys,
+// metallic ribbed lead domes and detailed iconic monuments.
 
 import * as THREE from 'three';
-import { ringCentroid, type Vec2 } from '../../shared/geo.ts';
-import { pointInFlatRing } from '../../shared/geo.ts';
+import { pointInFlatRing, ringCentroid, type Vec2 } from '../../shared/geo.ts';
 import type { BuildingData } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import { MeshBuilder, fillFlatPolygon, mixRgb, rgb, tint, type RGB } from '../builder.ts';
-import { roofTileTexture, venetianFacadeTextures } from '../textures.ts';
+import {
+  enhanceVeniceMaterial,
+  istrianStoneTextures,
+  leadDomeTextures,
+  palazzoDucaleTexture,
+  roofTileTexture,
+  venetianFacadeTextures,
+} from '../textures.ts';
 
 /** 16 authentic Venetian architectural pigments inspired by Canaletto & Turner. */
 const VENICE_TONES: readonly RGB[] = [
   rgb(0xdcb47e), // Warm Venetian ochre
-  rgb(0xc87456), // Terracotta sienna
-  rgb(0xd7a08a), // Faded Venetian rose
-  rgb(0xe0cfb6), // Sunlit cream stucco
-  rgb(0xcf9b5e), // Golden mustard plaster
-  rgb(0xb8664e), // Burnt Venetian red
-  rgb(0xd8c39e), // Warm sandstone plaster
-  rgb(0xc98d72), // Apricot terracotta
-  rgb(0xd99c52), // Palazzo amber ochre
-  rgb(0xc05e4b), // Deep Venetian crimson-ochre
-  rgb(0xe3cbb8), // Palazzo pale rose
-  rgb(0xded7c8), // Warm Istrian cream
-  rgb(0xd0c6b5), // Civic limestone
-  rgb(0xa85842), // Venetian campanile brick
-  rgb(0xe7e1d4), // Istrian marble / Baroque church stone
-  rgb(0x9b8e7e), // Weathered Arsenale brick
+  rgb(0xc67152), // Terracotta sienna
+  rgb(0xd49c85), // Faded Venetian rose
+  rgb(0xded0b9), // Sunlit cream stucco
+  rgb(0xcc9658), // Golden mustard plaster
+  rgb(0xb46148), // Burnt Venetian red
+  rgb(0xd6c09a), // Warm sandstone plaster
+  rgb(0xc7896e), // Apricot terracotta
+  rgb(0xd5974e), // Palazzo amber ochre
+  rgb(0xba5a47), // Deep Venetian crimson-ochre
+  rgb(0xdfc7b4), // Palazzo pale rose
+  rgb(0xdad2c2), // Warm Istrian cream
+  rgb(0xccc2b0), // Civic limestone
+  rgb(0xa4543e), // Venetian campanile brick
+  rgb(0xe3ddd0), // Istrian marble / Baroque church stone
+  rgb(0x968978), // Weathered Arsenale brick
 ];
 
 const ROOF_TONES: readonly RGB[] = [
-  rgb(0xc87452), // Warm sunlit Venetian terracotta
-  rgb(0xbd6548), // Weathered clay pantile
-  rgb(0xd4885e), // Golden apricot tile
-  rgb(0xb46246), // Aged terracotta sienna
-  rgb(0xc98a5f), // Sun-bleached Venetian ochre-tile
+  rgb(0xc6714d), // Warm sunlit Venetian terracotta
+  rgb(0xb86143), // Weathered clay pantile
+  rgb(0xd08358), // Golden apricot tile
+  rgb(0xae5c41), // Aged terracotta sienna
+  rgb(0xc4855a), // Sun-bleached Venetian ochre-tile
+  rgb(0xb56d4e), // Dusty lagoon rose-terracotta
 ];
 
 export interface BuildingsWorld {
   group: THREE.Group;
   wallMaterial: THREE.MeshLambertMaterial;
+  ducaleMaterial: THREE.MeshLambertMaterial | null;
 }
 
-function polyBounds(poly: readonly number[]): { cx: number; cy: number; rx: number; ry: number; minX: number; maxX: number; minY: number; maxY: number } {
+function polyBounds(poly: readonly number[]): {
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  rot: number;
+} {
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
+  let rot = 0;
+  let bestEdgeLen = 0;
   const ring: Vec2[] = [];
   for (let i = 0; i < poly.length; i += 2) {
     const x = poly[i];
@@ -57,9 +78,17 @@ function polyBounds(poly: readonly number[]): { cx: number; cy: number; rx: numb
     if (x > maxX) maxX = x;
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
+    const j = (i + 2) % poly.length;
+    const dx = poly[j] - x;
+    const dy = poly[j + 1] - y;
+    const len = Math.hypot(dx, dy);
+    if (len > bestEdgeLen) {
+      bestEdgeLen = len;
+      rot = Math.atan2(dy, dx);
+    }
   }
   const [cx, cy] = ringCentroid(ring);
-  return { cx, cy, rx: (maxX - minX) / 2, ry: (maxY - minY) / 2, minX, maxX, minY, maxY };
+  return { cx, cy, rx: (maxX - minX) / 2, ry: (maxY - minY) / 2, minX, maxX, minY, maxY, rot };
 }
 
 /** Exact inscribed radius from `(x, y)` to the nearest edge of polygon `poly` (0 if outside `poly`, F21). */
@@ -88,34 +117,26 @@ function addLandmarkDetail(
   walls: MeshBuilder,
   roofs: MeshBuilder,
   stone: MeshBuilder,
+  domes: MeshBuilder,
+  ducale: MeshBuilder,
   baseZ: number,
 ): boolean {
-  const { cx, cy, rx, ry } = polyBounds(b.poly);
-  const brick = rgb(0xb35942);
-  const marble = rgb(0xebe5d8);
-  const roseMarble = rgb(0xe4c2b5);
-  const leadDome = rgb(0x9ea5a6);
-  const gold = rgb(0xe8bd57);
-  const copper = rgb(0x7c9684);
+  const { cx, cy, rx, ry, rot } = polyBounds(b.poly);
+  const brick = rgb(0xae553e);
+  const brickRib = rgb(0x9a4834);
+  const marble = rgb(0xebe5d7);
+  const marbleWarm = rgb(0xdfd6c6);
+  const leadDome = rgb(0xa4acab);
+  const darkRecess = rgb(0x282320);
+  const gold = rgb(0xe6ba52);
+  const copper = rgb(0x6f8e7a);
 
   if (b.landmark === 'campanile-san-marco') {
-    // Iconic 98.6 m brick shaft, marble belfry loggia, attic and golden pyramid spire,
-    // extruded over the exact rotated OSM footprint with every upper tier strictly inside b.poly (F21).
-    extrudeFootprint(b, stone, baseZ - 1, baseZ + 48, brick, false);
-    fillFlatPolygon(roofs, b.poly, undefined, () => baseZ + 48, brick, 0.04);
-    // Align upper belfry, attic & pyramidal spire to the Campanile's actual footprint orientation
-    let rot = 0;
-    let bestEdgeLen = 0;
-    for (let i = 0; i < b.poly.length; i += 2) {
-      const j = (i + 2) % b.poly.length;
-      const dx = b.poly[j] - b.poly[i];
-      const dy = b.poly[j + 1] - b.poly[i + 1];
-      const len = Math.hypot(dx, dy);
-      if (len > bestEdgeLen) {
-        bestEdgeLen = len;
-        rot = Math.atan2(dy, dx);
-      }
-    }
+    // Iconic 98.6 m brick shaft with pilaster ribs, open 3-bay marble belfry loggia,
+    // sculpted marble attic, copper-terracotta pyramid spire & golden Archangel Gabriel —
+    // every single vertex strictly inside the rotated OSM footprint (F21).
+    extrudeFootprint(b, stone, baseZ - 1, baseZ + 48, brick, false, 0);
+    fillFlatPolygon(roofs, b.poly, undefined, () => baseZ + 48, brick, 0.08, 0, -rot);
     const cR = Math.cos(rot);
     const sR = Math.sin(rot);
     const squareFits = (hw: number): boolean => {
@@ -138,100 +159,188 @@ function addLandmarkDetail(
     }
     const belfryW = maxHw * 2;
     const shaftW = Math.max(4.0, belfryW - 0.5);
-    // White Istrian marble belfry loggia strictly inside footprint
-    stone.box(cx, cy, baseZ + 48, baseZ + 60, belfryW, belfryW, rot, marble, marble);
-    // Dark arched bell chamber recesses inset flush with belfry faces
-    const recessSpan = belfryW - 0.04;
-    const recessW = Math.min(4.8, belfryW * 0.45);
-    stone.box(cx, cy, baseZ + 50, baseZ + 58, recessSpan, recessW, rot, rgb(0x2a2420), rgb(0x2a2420));
-    stone.box(cx, cy, baseZ + 50, baseZ + 58, recessW, recessSpan, rot, rgb(0x2a2420), rgb(0x2a2420));
-    // Sculpted attic & balustrade
-    stone.box(cx, cy, baseZ + 60, baseZ + 69, shaftW, shaftW, rot, tint(marble, 0.95), marble);
-    // Iconic pyramidal spire (strictly inside footprint inscribed radius)
+    // Recessed marble cornice collar between brick shaft and belfry
+    stone.box(cx, cy, baseZ + 47.0, baseZ + 49.0, belfryW, belfryW, rot, marble, marble);
+    // Open 3-bay Istrian marble belfry loggia: dark inner bell chamber + 4 corner piers + 8 marble columns
+    const coreW = Math.max(2.6, belfryW - 1.35);
+    stone.box(cx, cy, baseZ + 49.0, baseZ + 59.5, coreW, coreW, rot, darkRecess, darkRecess);
+    const colOff = maxHw - 0.42;
+    const pts: [number, number][] = [
+      [-colOff, -colOff],
+      [colOff, -colOff],
+      [colOff, colOff],
+      [-colOff, colOff],
+      [-colOff * 0.34, -colOff],
+      [colOff * 0.34, -colOff],
+      [-colOff * 0.34, colOff],
+      [colOff * 0.34, colOff],
+      [-colOff, -colOff * 0.34],
+      [-colOff, colOff * 0.34],
+      [colOff, -colOff * 0.34],
+      [colOff, colOff * 0.34],
+    ];
+    for (let p = 0; p < pts.length; p += 1) {
+      const [lx, ly] = pts[p];
+      const wx = cx + lx * cR - ly * sR;
+      const wy = cy + lx * sR + ly * cR;
+      const cw = p < 4 ? 0.82 : 0.46;
+      stone.box(wx, wy, baseZ + 49.0, baseZ + 59.8, cw, cw, rot, marble, marble);
+    }
+    // Belfry entablature cornice & balustrade
+    stone.box(cx, cy, baseZ + 59.5, baseZ + 61.2, belfryW, belfryW, rot, marble, marbleWarm);
+    // Sculpted Istrian marble attic with golden Lion of St. Mark relief band
+    stone.box(cx, cy, baseZ + 61.2, baseZ + 68.8, shaftW, shaftW, rot, marbleWarm, marble);
+    stone.box(cx, cy, baseZ + 63.6, baseZ + 66.2, shaftW + 0.08, shaftW * 0.48, rot, gold, gold);
+    stone.box(cx, cy, baseZ + 63.6, baseZ + 66.2, shaftW * 0.48, shaftW + 0.08, rot, gold, gold);
+    // Subtle vertical pilaster shadow bands inset inside upper shaft
+    stone.box(cx, cy, baseZ + 48.0, baseZ + 48.2, shaftW, shaftW, rot, brickRib, marble);
+    // Iconic tapered pyramid spire (strictly inside footprint inscribed radius)
     const spireR = Math.min(5.6, inscribedRadius(cx, cy, b.poly) * 0.92);
-    stone.cylinder(cx, cy, baseZ + 69, baseZ + 95, spireR, 0.01, 4, rgb(0xcf9b5e), gold);
+    stone.cylinder(cx, cy, baseZ + 68.8, baseZ + 95.0, spireR, 0.02, 4, rgb(0xc48b52), gold);
     // Golden Archangel Gabriel finial
-    stone.cylinder(cx, cy, baseZ + 95, baseZ + 99.5, 0.7, 0.05, 6, gold, gold);
+    stone.cylinder(cx, cy, baseZ + 95.0, baseZ + 99.6, 0.72, 0.06, 8, gold, gold);
     return true;
   }
 
   if (b.landmark === 'basilica-san-marco') {
-    // Byzantine five-dome basilica on its real footprint
+    // Byzantine five-dome basilica on its real footprint with smooth ribbed lead domes & golden lanterns
     const top = baseZ + 17;
-    extrudeFootprint(b, walls, baseZ, top, marble, false);
-    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x8c877c), 0.04);
-    // Five iconic lead-covered Byzantine domes + golden lanterns in a Greek cross (strictly inside footprint, F21)
+    extrudeFootprint(b, stone, baseZ, baseZ + 10.5, marbleWarm, false, 1);
+    extrudeFootprint(b, walls, baseZ + 10.5, top, marble, true, 1);
+    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x888378), 0.08, 0, -rot);
+    // Five iconic lead-covered Byzantine domes + windowed drums + golden lanterns in a Greek cross (F21)
     const offsets: [number, number, number, number][] = [
-      [0, 0, 9.5, 11.5],
-      [-15, 0, 7.6, 9.2],
-      [15, 0, 7.6, 9.2],
-      [0, -14, 7.4, 9.0],
-      [0, 14, 7.4, 9.0],
+      [0, 0, 9.5, 11.8],
+      [-15, 0, 7.6, 9.4],
+      [15, 0, 7.6, 9.4],
+      [0, -14, 7.4, 9.2],
+      [0, 14, 7.4, 9.2],
     ];
     for (const [dx, dy, r, h] of offsets) {
       const rIns = inscribedRadius(cx + dx, cy + dy, b.poly);
       const safeR = Math.min(r, rIns * 0.94);
       if (safeR < 2.2) continue;
       const safeH = h * (safeR / r);
-      stone.cylinder(cx + dx, cy + dy, top, top + 2.8, safeR * 0.96, safeR * 0.96, 12, marble, marble);
-      stone.dome(cx + dx, cy + dy, top + 2.6, safeR, safeH, 14, 6, leadDome);
-      stone.cylinder(cx + dx, cy + dy, top + 2.6 + safeH, top + 5.6 + safeH, 1.1, 0.25, 6, gold, gold);
+      // Marble windowed drum + dark clerestory ring
+      stone.cylinder(cx + dx, cy + dy, top, top + 3.2, safeR * 0.96, safeR * 0.95, 20, marble, marble);
+      stone.cylinder(cx + dx, cy + dy, top + 0.8, top + 2.4, safeR * 0.98, safeR * 0.98, 12, darkRecess, marble);
+      // Smooth 24-segment metallic ribbed Byzantine lead dome!
+      domes.dome(cx + dx, cy + dy, top + 3.0, safeR, safeH, 24, 9, leadDome);
+      // Golden Byzantine cupola lantern + orb
+      stone.cylinder(cx + dx, cy + dy, top + 2.9 + safeH, top + 6.4 + safeH, 1.15, 0.30, 10, gold, gold);
+      stone.cylinder(cx + dx, cy + dy, top + 6.2 + safeH, top + 8.0 + safeH, 0.16, 0.06, 6, gold, gold);
     }
     return true;
   }
 
   if (b.landmark === 'palazzo-ducale') {
-    // Gothic colonnaded lower arcade + pale rose-and-white Istrian marble upper block + crenellations
-    const mid = baseZ + 9;
-    const top = baseZ + 21;
-    extrudeFootprint(b, stone, baseZ, mid, rgb(0xdad4c7), false);
-    extrudeFootprint(b, walls, mid, top, roseMarble, true);
-    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x9a9387), 0.04);
-    // Decorative white marble roof cornice band
-    extrudeFootprint(b, stone, top - 0.8, top + 1.2, marble, false);
+    // Iconic Gothic double-tier colonnade + quatrefoil loggia + rose-and-ivory Verona marble diamond facade!
+    const top = baseZ + 21.4;
+    const pureWhite = rgb(0xfbf8f2);
+    const extrudeDucaleRing = (ring: readonly number[]): void => {
+      const n = ring.length;
+      for (let i = 0; i < n; i += 2) {
+        const j = (i + 2) % n;
+        const ax = ring[i];
+        const ay = ring[i + 1];
+        const bx = ring[j];
+        const by = ring[j + 1];
+        const len = Math.hypot(bx - ax, by - ay);
+        if (len < 0.1) continue;
+        const shade = 0.92 + 0.08 * Math.abs((bx - ax) / len);
+        const col = tint(pureWhite, shade);
+        ducale.quad(ax, ay, baseZ - 0.3, bx, by, baseZ - 0.3, bx, by, top, ax, ay, top, col, 0, 0, len / 18.0, 1.0, col);
+      }
+    };
+    extrudeDucaleRing(b.poly);
+    if (b.holes) {
+      for (let h = 0; h < b.holes.length; h += 1) extrudeDucaleRing(b.holes[h]);
+    }
+    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x989185), 0.12, 0, -rot);
+    // Decorative Istrian white marble cornice & Gothic rooftop cresting band
+    extrudeFootprint(b, stone, top - 0.6, top + 1.35, marble, false, 2);
+    return true;
+  }
+
+  if (b.landmark === 'santa-lucia') {
+    // 1950s modernist Venezia Santa Lucia terminal: pale Istrian limestone facade, dark panoramic concourse
+    // glass band, and silver-grey zinc & skylight station roof (strictly inside b.poly!)
+    const top = baseZ + Math.max(10.5, b.h);
+    extrudeFootprint(b, stone, baseZ, baseZ + 4.0, marble, false, 5);
+    extrudeFootprint(b, stone, baseZ + 4.0, top - 2.2, rgb(0x36444e), false, 5);
+    extrudeFootprint(b, stone, top - 2.2, top, marbleWarm, false, 5);
+    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x9ba2a6), 0.10, 0, -rot);
     return true;
   }
 
   if (b.landmark === 'salute') {
-    // Santa Maria della Salute: monumental octagonal Baroque church (north-south axis) with giant main dome,
-    // rear sanctuary dome & twin baroque bell towers — every vertex strictly inside b.poly (F21).
-    const bodyTop = baseZ + 18;
-    extrudeFootprint(b, stone, baseZ, bodyTop, marble, false);
-    fillFlatPolygon(roofs, b.poly, b.holes, () => bodyTop, rgb(0x9c9990), 0.04);
+    // Santa Maria della Salute: monumental octagonal Baroque marble church with soaring 28-segment
+    // ribbed metallic lead dome, windowed tambour, curved Baroque scroll volutes, lantern cupola,
+    // rear sanctuary dome & twin domed campanili — every vertex strictly inside b.poly (F21).
+    const bodyTop = baseZ + 18.2;
+    extrudeFootprint(b, stone, baseZ, bodyTop, marble, false, 3);
+    fillFlatPolygon(roofs, b.poly, b.holes, () => bodyTop, rgb(0x98948b), 0.08, 0, -rot);
     const mainX = cx;
     const mainY = inscribedRadius(cx, cy + 13.5, b.poly) > inscribedRadius(cx, cy, b.poly) ? cy + 13.5 : cy;
     const rIns = inscribedRadius(mainX, mainY, b.poly);
     const mainR = Math.min(14.5, Math.max(4.0, rIns * 0.74));
     const domeR = Math.min(14.2, mainR * 0.98);
-    const domeH = Math.min(16.5, domeR * 1.15);
-    // Main octagonal drum & soaring dome
-    stone.cylinder(mainX, mainY, bodyTop, bodyTop + 11, mainR, mainR * 0.96, 8, marble, marble);
-    stone.dome(mainX, mainY, bodyTop + 10.5, domeR, domeH, 16, 7, leadDome);
-    stone.cylinder(mainX, mainY, bodyTop + 10.5 + domeH, bodyTop + 18.2 + domeH, Math.min(2.4, domeR * 0.18), Math.min(1.4, domeR * 0.1), 8, marble, gold);
-    // Scroll buttresses (volute) around drum base strictly inside footprint
-    const volDist = Math.max(mainR * 0.88, Math.min(16.2, rIns - 2.4));
+    const domeH = Math.min(17.2, domeR * 1.2);
+    // Octagonal Baroque tambour drum with recessed arched clerestory windows + cornice rings
+    stone.cylinder(mainX, mainY, bodyTop, bodyTop + 11.4, mainR, mainR * 0.97, 16, marble, marble);
+    stone.cylinder(mainX, mainY, bodyTop + 9.8, bodyTop + 11.5, mainR * 1.01, mainR * 1.01, 16, marbleWarm, marble);
+    for (let i = 0; i < 8; i += 1) {
+      const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+      const wx = mainX + Math.cos(a) * (mainR * 0.94);
+      const wy = mainY + Math.sin(a) * (mainR * 0.94);
+      if (inscribedRadius(wx, wy, b.poly) >= 1.5) {
+        stone.box(wx, wy, bodyTop + 2.8, bodyTop + 8.6, 1.3, 2.4, a, darkRecess, darkRecess);
+      }
+    }
+    // Smooth 28-segment metallic ribbed Baroque lead dome!
+    domes.dome(mainX, mainY, bodyTop + 11.0, domeR, domeH, 28, 10, leadDome);
+    // Columned marble lantern cupola + dark arched openings + metallic dome cap + golden orb
+    const lantZ = bodyTop + 10.8 + domeH;
+    const lantR = Math.min(2.5, domeR * 0.19);
+    stone.cylinder(mainX, mainY, lantZ, lantZ + 5.6, lantR, lantR * 0.92, 12, marble, marble);
+    stone.cylinder(mainX, mainY, lantZ + 1.0, lantZ + 4.4, lantR * 1.03, lantR * 1.03, 8, darkRecess, marble);
+    domes.dome(mainX, mainY, lantZ + 5.4, lantR * 0.96, lantR * 1.15, 14, 5, leadDome);
+    stone.cylinder(mainX, mainY, lantZ + 5.4 + lantR * 1.15, lantZ + 8.2 + lantR * 1.15, 0.25, 0.08, 6, gold, gold);
+    // Stepped Baroque scroll buttresses (volute) curving around the drum base strictly inside footprint
+    const volDist = Math.max(mainR * 0.90, Math.min(16.2, rIns - 2.4));
     for (let i = 0; i < 8; i += 1) {
       const a = (i / 8) * Math.PI * 2;
       const vx = mainX + Math.cos(a) * volDist;
       const vy = mainY + Math.sin(a) * volDist;
       if (inscribedRadius(vx, vy, b.poly) >= 2.2) {
-        stone.box(vx, vy, bodyTop, bodyTop + 7.5, 3.6, 2.4, a, tint(marble, 0.94), marble);
+        stone.box(vx, vy, bodyTop, bodyTop + 7.2, 3.6, 2.2, a, marbleWarm, marble);
+        // Sculpted upper scroll curl
+        const sx = mainX + Math.cos(a) * (volDist - 0.8);
+        const sy = mainY + Math.sin(a) * (volDist - 0.8);
+        if (inscribedRadius(sx, sy, b.poly) >= 1.4) {
+          stone.box(sx, sy, bodyTop + 7.2, bodyTop + 9.4, 2.2, 1.8, a, marble, marble);
+        }
       }
     }
-    // Rear sanctuary dome strictly inside Salute's south apse footprint
+    // Rear sanctuary drum & smooth 20-segment lead dome strictly inside Salute's south apse footprint
     const secX = cx;
     const secY = cy - 12;
     const secR = Math.min(7.5, inscribedRadius(secX, secY, b.poly) * 0.88);
     if (secR >= 2.5) {
-      stone.dome(secX, secY, bodyTop + 2, secR, secR * 1.2, 12, 5, leadDome);
+      stone.cylinder(secX, secY, bodyTop, bodyTop + 3.2, secR * 0.96, secR * 0.94, 16, marble, marble);
+      domes.dome(secX, secY, bodyTop + 3.0, secR, secR * 1.22, 20, 8, leadDome);
+      stone.cylinder(secX, secY, bodyTop + 2.9 + secR * 1.22, bodyTop + 6.2 + secR * 1.22, 1.0, 0.25, 8, marble, gold);
     }
-    // Twin flanking baroque bell towers strictly inside Salute's rear sanctuary flanks (half-diag 2.83 m < 4.8 m)
+    // Twin flanking baroque bell towers with recessed belfry openings & copper onion caps
     for (const [tx, ty] of [
       [cx - 8, cy - 18],
       [cx + 8, cy - 18],
     ]) {
       if (inscribedRadius(tx, ty, b.poly) >= 3.1) {
-        stone.box(tx, ty, bodyTop, bodyTop + 18, 4.0, 4.0, 0, marble, copper);
+        stone.box(tx, ty, bodyTop, bodyTop + 13.5, 4.0, 4.0, 0, marble, marbleWarm);
+        stone.box(tx, ty, bodyTop + 13.5, bodyTop + 17.5, 3.2, 3.2, 0, darkRecess, marble);
+        stone.box(tx, ty, bodyTop + 17.3, bodyTop + 18.6, 4.1, 4.1, 0, marble, marble);
+        domes.dome(tx, ty, bodyTop + 18.5, 1.85, 3.2, 12, 5, copper);
       }
     }
     return true;
@@ -239,20 +348,21 @@ function addLandmarkDetail(
 
   if (b.landmark === 'san-giorgio' || b.landmark === 'redentore' || b.landmark === 'san-giovanni-paolo') {
     const top = baseZ + 18;
-    extrudeFootprint(b, stone, baseZ, top, b.landmark === 'san-giovanni-paolo' ? brick : marble, false);
-    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0xb35d40), 0.05);
+    extrudeFootprint(b, stone, baseZ, top, b.landmark === 'san-giovanni-paolo' ? brick : marble, false, 4);
+    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0xb35d40), 0.14, 0, -rot);
     const rIns = inscribedRadius(cx, cy, b.poly);
     const safeDomeR = rIns > 0 ? Math.min(11, Math.min(rx, ry) * 0.48, rIns * 0.92) : 0;
     if (safeDomeR >= 2.5) {
-      stone.cylinder(cx, cy, top, top + 5.5, safeDomeR * 0.95, safeDomeR * 0.92, 12, marble, marble);
-      stone.dome(cx, cy, top + 5.2, safeDomeR, safeDomeR * 1.15, 14, 6, leadDome);
-      stone.cylinder(cx, cy, top + 5.2 + safeDomeR * 1.15, top + 9 + safeDomeR * 1.15, 1.3, 0.3, 6, marble, gold);
+      stone.cylinder(cx, cy, top, top + 5.8, safeDomeR * 0.95, safeDomeR * 0.92, 20, marble, marble);
+      domes.dome(cx, cy, top + 5.5, safeDomeR, safeDomeR * 1.18, 22, 8, leadDome);
+      stone.cylinder(cx, cy, top + 5.4 + safeDomeR * 1.18, top + 9.4 + safeDomeR * 1.18, 1.3, 0.3, 8, marble, gold);
     }
     if (b.landmark === 'san-giorgio' && inscribedRadius(cx + 22, cy + 12, b.poly) >= 6.2) {
-      // Iconic San Giorgio Maggiore red-brick campanile with white conical spire
+      // Iconic San Giorgio Maggiore red-brick campanile with open marble belfry & white conical spire
       stone.box(cx + 22, cy + 12, baseZ - 1, baseZ + 44, 8.2, 8.2, 0, brick, marble);
-      stone.box(cx + 22, cy + 12, baseZ + 44, baseZ + 52, 8.6, 8.6, 0, marble, marble);
-      stone.cylinder(cx + 22, cy + 12, baseZ + 52, baseZ + 66, 4.5, 0.05, 8, marble, gold);
+      stone.box(cx + 22, cy + 12, baseZ + 44, baseZ + 52, 7.6, 7.6, 0, darkRecess, marble);
+      stone.box(cx + 22, cy + 12, baseZ + 51.5, baseZ + 53.0, 8.6, 8.6, 0, marble, marble);
+      stone.cylinder(cx + 22, cy + 12, baseZ + 53.0, baseZ + 67.5, 4.4, 0.06, 12, marble, gold);
     }
     return true;
   }
@@ -313,7 +423,7 @@ function chimneyFitsFootprint(
   return true;
 }
 
-/** Extrude a flat polygon building footprint (outer ring + optional CW inner courtyard walls) with Venetian waterline plinth. */
+/** Extrude a flat polygon building footprint (outer ring + CW inner courtyard walls) with damp Istrian plinth & roof eave cornice. */
 function extrudeFootprint(
   b: BuildingData,
   builder: MeshBuilder,
@@ -321,11 +431,17 @@ function extrudeFootprint(
   z1: number,
   color: RGB,
   textured: boolean,
+  uPhase: number,
 ): void {
-  const plinthH = Math.min(z0 + 1.4, z1);
-  const wetTint = mixRgb(color, rgb(0x4b5349), 0.35);
-  const uvU = textured ? 1 / 12 : 0.1;
-  const uvV = textured ? 1 / 12 : 0.1;
+  const plinthH = Math.min(z0 + 1.5, z1);
+  const corniceH = textured && b.kind === 'palazzo' && z1 > plinthH + 2.4 ? 0.38 : 0;
+  const wallTop = z1 - corniceH;
+  const wetTint = mixRgb(color, rgb(0x4c5347), 0.36);
+  const istrianCornice = rgb(0xe4ddd0);
+  // 512px facade atlas holds 6 bays (~16.5 m) horizontally x 4 storeys (~12.8 m) vertically
+  const uvU = textured ? 1 / 16.5 : 0.14;
+  const uvV = textured ? 1 / 12.8 : 0.14;
+  const u0 = textured ? (uPhase * 0.1667) % 1 : 0;
 
   const extrudeRing = (ring: readonly number[]): void => {
     const n = ring.length;
@@ -337,14 +453,57 @@ function extrudeFootprint(
       const by = ring[j + 1];
       const len = Math.hypot(bx - ax, by - ay);
       if (len < 0.1) continue;
-      // Slight directional shading variation per wall orientation
-      const dirShade = 0.91 + 0.09 * Math.abs((bx - ax) / len);
+      // Subtle orientation variation between sunlit east-west and shaded north-south walls
+      const dirShade = 0.90 + 0.10 * Math.abs((bx - ax) / len);
       const wallCol = tint(color, dirShade);
       const baseCol = tint(wetTint, dirShade);
-      // Main facade with damp lower plinth gradient
-      builder.quad(ax, ay, z0 - 0.5, bx, by, z0 - 0.5, bx, by, plinthH, ax, ay, plinthH, baseCol, 0, 0, len * uvU, 0.12, wallCol);
-      if (z1 > plinthH + 0.1) {
-        builder.quad(ax, ay, plinthH, bx, by, plinthH, bx, by, z1, ax, ay, z1, wallCol, 0, 0, len * uvU, (z1 - plinthH) * uvV, tint(wallCol, 1.04));
+      const u1 = u0 + len * uvU;
+      // Ground-floor Istrian stone & damp waterline plinth (maps v = 0..0.05 stone stringcourse band)
+      builder.quad(ax, ay, z0 - 0.5, bx, by, z0 - 0.5, bx, by, plinthH, ax, ay, plinthH, baseCol, u0, 0, u1, textured ? 0.055 : 0.25, wallCol);
+      if (wallTop > plinthH + 0.1) {
+        builder.quad(
+          ax,
+          ay,
+          plinthH,
+          bx,
+          by,
+          plinthH,
+          bx,
+          by,
+          wallTop,
+          ax,
+          ay,
+          wallTop,
+          wallCol,
+          u0,
+          0,
+          u1,
+          (wallTop - plinthH) * uvV,
+          tint(wallCol, 1.03),
+        );
+      }
+      // Crisp sunlit Istrian stone roof cornice band right below eaves (maps v = 0..0.05 pure stone trim)
+      if (corniceH > 0) {
+        builder.quad(
+          ax,
+          ay,
+          wallTop,
+          bx,
+          by,
+          wallTop,
+          bx,
+          by,
+          z1,
+          ax,
+          ay,
+          z1,
+          tint(istrianCornice, dirShade),
+          0,
+          0,
+          len * 0.15,
+          0.04,
+          tint(istrianCornice, dirShade * 1.03),
+        );
       }
     }
   };
@@ -364,29 +523,36 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
   const walls = new MeshBuilder();
   const roofs = new MeshBuilder();
   const stone = new MeshBuilder();
-  const istrianTrim = rgb(0xe2dcd0);
+  const domes = new MeshBuilder();
+  const ducale = new MeshBuilder();
+  const istrianTrim = rgb(0xe4ded0);
 
   for (let idx = 0; idx < buildings.length; idx += 1) {
     const b = buildings[idx];
-    const { cx, cy, rx, ry } = polyBounds(b.poly);
+    const { cx, cy, rx, ry, rot } = polyBounds(b.poly);
     const baseZ = elevationAt(cx, cy);
 
-    if (b.landmark && addLandmarkDetail(b, walls, roofs, stone, baseZ)) {
+    if (b.landmark && addLandmarkDetail(b, walls, roofs, stone, domes, ducale, baseZ)) {
       continue;
     }
 
-    const color = VENICE_TONES[b.tone % VENICE_TONES.length];
+    const baseTone = VENICE_TONES[b.tone % VENICE_TONES.length];
+    // Per-building organic pigment variation so neighboring houses never share flat identical stucco
+    const jitter = 0.93 + ((idx * 2654435761) >>> 24) / 255 * 0.14;
+    const color = tint(baseTone, jitter);
     const topZ = baseZ + b.h;
     const useWindowFacade = b.kind !== 'campanile' && b.kind !== 'warehouse';
-    extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, color, useWindowFacade);
+    extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, color, useWindowFacade, idx);
 
-    // Roof silhouette
+    // Roof silhouette with building-aligned UVs (ZERO diagonal world-axis graph paper!)
     const hasHoles = Boolean(b.holes && b.holes.length > 0);
-    const roofCol = b.kind === 'warehouse' ? rgb(0x888177) : ROOF_TONES[idx % ROOF_TONES.length];
+    const roofBase = b.kind === 'warehouse' ? rgb(0x888076) : ROOF_TONES[idx % ROOF_TONES.length];
+    const roofCol = tint(roofBase, 0.90 + ((idx * 1597334677) >>> 24) / 255 * 0.20);
+    const uvOffU = ((idx * 0.371) % 1);
+    const uvOffV = ((idx * 0.619) % 1);
+
     if (b.roof === 'spire' || b.kind === 'campanile') {
-      // Always cap the ENTIRE tower/campanile base footprint so 0 m² is ever left open (F21)
-      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, tint(roofCol, 0.9), 0.06);
-      // Compute exact inscribed radius from (cx, cy) to every polygon edge so belfry & spire stay 100% inside footprint (F21)
+      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, tint(roofCol, 0.9), 0.14, 0, -rot, uvOffU, uvOffV);
       let rInscribed = Math.min(rx, ry);
       const pn = b.poly.length;
       for (let i = 0; i < pn; i += 2) {
@@ -408,18 +574,20 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
         stone.cylinder(cx, cy, topZ, topZ + Math.min(16, r * 3.1), r * 0.92, 0.05, 4, roofCol, rgb(0xe2b859));
       }
     } else if (b.roof === 'dome') {
-      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, roofCol, 0.06);
+      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, roofCol, 0.14, 0, -rot, uvOffU, uvOffV);
       const rIns = hasHoles ? 0 : inscribedRadius(cx, cy, b.poly);
       const r = Math.min(9, rIns * 0.92);
-      if (r >= 2.0) stone.dome(cx, cy, topZ, r, r * 1.05, 10, 4, rgb(0x9ca4a4));
+      if (r >= 2.0) {
+        // Smooth 18-segment metallic lead Venetian parish church dome!
+        domes.dome(cx, cy, topZ, r, r * 1.08, 18, 7, rgb(0xa0a8a7));
+      }
     } else if (b.roof === 'flat') {
-      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, tint(roofCol, 0.85), 0.06);
+      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, tint(roofCol, 0.88), 0.14, 0, -rot, uvOffU, uvOffV);
     } else {
       // Sloped Venetian hip/pitched terracotta pantile roof raising gently toward building centre
-      const ridgeLift = Math.min(3.4, Math.max(1.2, Math.min(rx, ry) * 0.28));
+      const ridgeLift = Math.min(3.5, Math.max(1.3, Math.min(rx, ry) * 0.29));
       const poly = b.poly;
       const n = poly.length;
-      // Only fan to centroid if footprint has NO inner courtyards, is strictly star-shaped from (cx, cy), AND every fan triangle lies inside poly (F21)
       let starShaped = !hasHoles && n <= 24 && pointInFlatRing(cx, cy, poly);
       if (starShaped) {
         for (let i = 0; i < n; i += 2) {
@@ -435,7 +603,6 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
           }
           const tcx = (ax + bx + cx) / 3;
           const tcy = (ay + by + cy) / 3;
-          // Test centroid and nudged midpoints of spokes (ax->cx, bx->cx) strictly inside footprint
           if (
             !pointInFlatRing(tcx, tcy, poly) ||
             !pointInFlatRing((ax + cx) * 0.5 * 0.98 + tcx * 0.02, (ay + cy) * 0.5 * 0.98 + tcy * 0.02, poly) ||
@@ -447,45 +614,78 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
         }
       }
       if (starShaped) {
-        // Fan triangles to centroid for crisp pitched terracotta roof
+        // Each hip slope aligns its coppi tile courses strictly perpendicular to its own eave!
         for (let i = 0; i < n; i += 2) {
           const j = (i + 2) % n;
           const ax = poly[i];
           const ay = poly[i + 1];
           const bx = poly[j];
           const by = poly[j + 1];
-          roofs.tri(ax, ay, topZ, bx, by, topZ, cx, cy, topZ + ridgeLift, roofCol, ax * 0.12, ay * 0.12, bx * 0.12, by * 0.12, cx * 0.12, cy * 0.12);
+          const eLen = Math.hypot(bx - ax, by - ay) || 1;
+          const ex = (bx - ax) / eLen;
+          const ey = (by - ay) / eLen;
+          // Inward upslope unit perpendicular to eave
+          const nx = -ey;
+          const ny = ex;
+          const uScale = 0.14;
+          const ua = uvOffU;
+          const ub = uvOffU + eLen * uScale;
+          const uc = uvOffU + ((cx - ax) * ex + (cy - ay) * ey) * uScale;
+          const vc = uvOffV + Math.hypot((cx - ax) * nx + (cy - ay) * ny, ridgeLift) * uScale;
+          // Subtle slope aspect tone variation
+          const slopeTone = tint(roofCol, 0.94 + 0.09 * Math.abs(ex));
+          roofs.tri(ax, ay, topZ, bx, by, topZ, cx, cy, topZ + ridgeLift, slopeTone, ua, uvOffV, ub, uvOffV, uc, vc);
         }
       } else {
-        fillFlatPolygon(roofs, poly, b.holes, () => topZ, roofCol, 0.09);
+        fillFlatPolygon(roofs, poly, b.holes, () => topZ, roofCol, 0.14, 0, -rot, uvOffU, uvOffV);
       }
 
-      // Signature Venetian flared funnel chimney on ~25% of palazzi & houses, strictly inside owning footprint & outside courtyards (F21)
-      if (idx % 4 === 0 && (b.kind === 'palazzo' || b.kind === 'house')) {
+      // Signature Venetian flared funnel chimneys (~46% of palazzi & houses) + wooden rooftop altane
+      // Strictly verified via `chimneyFitsFootprint` inside owning polygon & outside all courtyards (F21)
+      if (idx % 2 === 0 && (b.kind === 'palazzo' || b.kind === 'house')) {
+        const signX = idx % 4 === 0 ? 1 : -1;
+        const signY = idx % 6 === 0 ? 1 : -1;
         const candPts: [number, number][] = [
-          [cx + rx * 0.22, cy - ry * 0.18],
+          [cx + rx * 0.22 * signX, cy - ry * 0.18 * signY],
           [cx, cy],
         ];
         for (const [chx, chy] of candPts) {
-          if (!chimneyFitsFootprint(chx, chy, 0.65, poly, b.holes)) continue;
+          if (!chimneyFitsFootprint(chx, chy, 0.68, poly, b.holes)) continue;
           const chBase = topZ;
-          const shaftTop = starShaped ? topZ + ridgeLift + 0.95 : topZ + 1.4;
-          stone.cylinder(chx, chy, chBase, shaftTop, 0.28, 0.28, 5, rgb(0xc46b4d), rgb(0xc46b4d));
-          stone.cylinder(chx, chy, shaftTop, shaftTop + 0.7, 0.28, 0.56, 5, rgb(0xd38866), rgb(0x453b34));
+          const shaftTop = starShaped ? topZ + ridgeLift + 0.95 : topZ + 1.45;
+          const stackCol = idx % 6 === 0 ? rgb(0xd3c4ae) : rgb(0xc2694b);
+          const bellCol = idx % 6 === 0 ? rgb(0xddd0bc) : rgb(0xd08360);
+          stone.cylinder(chx, chy, chBase, shaftTop, 0.28, 0.27, 6, stackCol, stackCol);
+          stone.cylinder(chx, chy, shaftTop, shaftTop + 0.72, 0.27, 0.56, 6, bellCol, rgb(0x3f3630));
           break;
+        }
+      }
+      // Iconic Venetian wooden rooftop terrace (altana) on ~14% of wide flat/courtyard roofs (strictly inside footprint!)
+      if (!starShaped && idx % 7 === 1 && (b.kind === 'palazzo' || b.kind === 'house') && rx >= 5 && ry >= 5) {
+        const ax = cx + rx * 0.15;
+        const ay = cy + ry * 0.12;
+        // Bounding half-diagonal of 3.2 m x 2.2 m box is 1.94 m -> require 2.35 m strict disk clearance!
+        if (chimneyFitsFootprint(ax, ay, 2.35, poly, b.holes)) {
+          const woodDeck = rgb(0x8c6645);
+          const woodRail = rgb(0x6d4d34);
+          stone.box(ax, ay, topZ + 0.02, topZ + 0.85, 3.0, 2.0, rot, woodRail, woodDeck);
+          stone.box(ax, ay, topZ + 0.85, topZ + 1.05, 3.2, 2.2, rot, woodDeck, woodDeck);
         }
       }
     }
   }
 
-  const { map: facadeMap, emissiveMap } = venetianFacadeTextures();
-  const wallMaterial = new THREE.MeshLambertMaterial({
-    vertexColors: true,
-    map: facadeMap,
-    emissive: new THREE.Color(0xffbd6b),
-    emissiveMap,
-    emissiveIntensity: 0,
-  });
+  const facadePbr = venetianFacadeTextures();
+  const wallMaterial = enhanceVeniceMaterial(
+    new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      map: facadePbr.map,
+      emissive: new THREE.Color(0xffbe68),
+      emissiveMap: facadePbr.emissiveMap,
+      emissiveIntensity: 0,
+    }),
+    { macroStrength: 0.26, groundAo: true, hueDrift: 0.06, key: 'buildings-facades' },
+  );
 
   const wallMesh = new THREE.Mesh(walls.build(), wallMaterial);
   wallMesh.castShadow = true;
@@ -494,9 +694,16 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
   wallMesh.name = 'venice-facades';
   group.add(wallMesh);
 
+  const roofPbr = roofTileTexture();
   const roofMesh = new THREE.Mesh(
     roofs.build(),
-    new THREE.MeshLambertMaterial({ vertexColors: true, map: roofTileTexture() }),
+    enhanceVeniceMaterial(
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        map: roofPbr.map,
+      }),
+      { macroStrength: 0.30, hueDrift: 0.06, key: 'buildings-roofs' },
+    ),
   );
   roofMesh.castShadow = true;
   roofMesh.receiveShadow = true;
@@ -504,12 +711,67 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
   roofMesh.name = 'venice-roofs';
   group.add(roofMesh);
 
-  const stoneMesh = new THREE.Mesh(stone.build(), new THREE.MeshLambertMaterial({ vertexColors: true }));
+  const stonePbr = istrianStoneTextures();
+  const stoneMesh = new THREE.Mesh(
+    stone.build(),
+    enhanceVeniceMaterial(
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        map: stonePbr.map,
+      }),
+      { macroStrength: 0.22, groundAo: true, hueDrift: 0.04, key: 'buildings-stone' },
+    ),
+  );
   stoneMesh.castShadow = true;
   stoneMesh.receiveShadow = true;
   stoneMesh.renderOrder = 6;
   stoneMesh.name = 'venice-landmarks-and-stone';
   group.add(stoneMesh);
 
-  return { group, wallMaterial };
+  if (domes.count > 0) {
+      const domePbr = leadDomeTextures();
+      const domeMesh = new THREE.Mesh(
+        domes.build(),
+        enhanceVeniceMaterial(
+          new THREE.MeshStandardMaterial({
+            vertexColors: true,
+            map: domePbr.map,
+            normalMap: domePbr.normalMap,
+            normalScale: new THREE.Vector2(0.85, 0.85),
+            roughnessMap: domePbr.roughnessMap,
+            roughness: 1.0,
+            metalness: 0.48,
+          }),
+          { macroStrength: 0.16, hueDrift: 0.03, key: 'buildings-domes' },
+        ),
+      );
+    domeMesh.castShadow = true;
+    domeMesh.receiveShadow = true;
+    domeMesh.renderOrder = 6;
+    domeMesh.name = 'venice-domes';
+    group.add(domeMesh);
+  }
+
+  let ducaleMaterial: THREE.MeshLambertMaterial | null = null;
+  if (ducale.count > 0) {
+    const ducaleTex = palazzoDucaleTexture();
+    ducaleMaterial = enhanceVeniceMaterial(
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        map: ducaleTex.map,
+        emissive: new THREE.Color(0xffc988),
+        emissiveMap: ducaleTex.map,
+        emissiveIntensity: 0,
+      }),
+      { macroStrength: 0.12, groundAo: true, hueDrift: 0.02, key: 'buildings-ducale' },
+    );
+    const ducaleMesh = new THREE.Mesh(ducale.build(), ducaleMaterial);
+    ducaleMesh.castShadow = true;
+    ducaleMesh.receiveShadow = true;
+    ducaleMesh.renderOrder = 6;
+    ducaleMesh.name = 'venice-palazzo-ducale';
+    group.add(ducaleMesh);
+  }
+
+  return { group, wallMaterial, ducaleMaterial };
 }

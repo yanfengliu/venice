@@ -490,18 +490,44 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(inFrustumMoving.length).toBeGreaterThan(0);
     expect(inFrustumWakes.length).toBe(Math.min(48, inFrustumMoving.length));
 
-    // F45: dynamic water uWakeBounds encloses outer-lagoon active wakes beyond the old 2800 m box
+    // F45: dynamic water uWakeBounds & 4-quadrant uClusterBounds enclose 100% of active wakes (including outer lagoon)
     const waterF45 = createWaterLayer();
-    waterF45.update(0, sim.tide, [0.4, 0.8, 0.4], 1, 0, 0, new THREE.Color(0xc4d8e8), 0.00005, [
+    const multiWakes = [
       { x: 2848.03, y: -1334.01, dx: 1, dy: 0, radius: 20, intensity: 1.0 },
-    ]);
-    const wb = (waterF45.mesh.material as THREE.ShaderMaterial).uniforms.uWakeBounds.value as THREE.Vector4;
-    expect(2848.03).toBeGreaterThanOrEqual(wb.x);
-    expect(2848.03).toBeLessThanOrEqual(wb.z);
-    expect(-1334.01).toBeGreaterThanOrEqual(wb.y);
-    expect(-1334.01).toBeLessThanOrEqual(wb.w);
+      { x: -1100, y: 420, dx: 0, dy: 1, radius: 14, intensity: 0.8 },
+      { x: 520, y: 610, dx: -1, dy: 0, radius: 16, intensity: 0.9 },
+      { x: -780, y: -620, dx: 0, dy: -1, radius: 12, intensity: 0.7 },
+    ];
+    waterF45.update(0, sim.tide, [0.4, 0.8, 0.4], 1, 0, 0, new THREE.Color(0xc4d8e8), 0.00005, multiWakes);
+    const wMat = waterF45.mesh.material as THREE.ShaderMaterial;
+    const wb = wMat.uniforms.uWakeBounds.value as THREE.Vector4;
+    const cBounds = wMat.uniforms.uClusterBounds.value as THREE.Vector4[];
+    const cRanges = wMat.uniforms.uClusterRange.value as THREE.Vector2[];
+    const uWakes = wMat.uniforms.uWakes.value as THREE.Vector4[];
+    let packedActive = 0;
+    for (let c = 0; c < 4; c += 1) {
+      const s = Math.round(cRanges[c].x);
+      const e = Math.round(cRanges[c].y);
+      for (let i = s; i < e; i += 1) {
+        const wk = uWakes[i];
+        const trail = wk.z * 3.6;
+        expect(wk.x - trail).toBeGreaterThanOrEqual(cBounds[c].x);
+        expect(wk.x + trail).toBeLessThanOrEqual(cBounds[c].z);
+        expect(wk.y - trail).toBeGreaterThanOrEqual(cBounds[c].y);
+        expect(wk.y + trail).toBeLessThanOrEqual(cBounds[c].w);
+        packedActive += 1;
+      }
+    }
+    expect(packedActive).toBe(multiWakes.length);
+    for (const mw of multiWakes) {
+      const trail = mw.radius * 3.6;
+      expect(mw.x - trail).toBeGreaterThanOrEqual(wb.x);
+      expect(mw.x + trail).toBeLessThanOrEqual(wb.z);
+      expect(mw.y - trail).toBeGreaterThanOrEqual(wb.y);
+      expect(mw.y + trail).toBeLessThanOrEqual(wb.w);
+    }
     waterF45.mesh.geometry.dispose();
-    (waterF45.mesh.material as THREE.Material).dispose();
+    wMat.dispose();
 
     // F21: Roof coverage >= 98% of every building footprint (zero holes from untangled polygons) and 0 outside vertices
     let ownRoofOutside = 0;

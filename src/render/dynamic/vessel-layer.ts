@@ -31,7 +31,7 @@ const wakeCenter = new THREE.Vector3();
 export class VesselLayer {
   readonly group = new THREE.Group();
   private readonly meshes = new Map<VesselClass, THREE.InstancedMesh>();
-  private readonly glowMats: { kind: VesselClass; mat: THREE.MeshLambertMaterial }[] = [];
+  private readonly glowMats: { kind: VesselClass; mat: THREE.MeshStandardMaterial }[] = [];
   readonly wakes: WakeEmitter[] = [];
 
   constructor(models: Models) {
@@ -39,11 +39,16 @@ export class VesselLayer {
     for (const [kind, spec] of Object.entries(CLASS_TO_MODEL) as [VesselClass, (typeof CLASS_TO_MODEL)[VesselClass]][]) {
       const model = models.get(spec.id);
       if (!model) continue;
+      // Lacquered Venetian mahogany taxis & gloss black gondolas catch gleaming lagoon sky reflections
+      const gloss = kind === 'waterTaxi' || kind === 'gondola' ? 0.28 : kind === 'vaporetto' || kind === 'emergency' ? 0.42 : 0.62;
+      const metal = kind === 'waterTaxi' || kind === 'gondola' ? 0.16 : 0.10;
       const mat =
         model.info.glowSlots && model.info.glowSlots.length > 0
-          ? glowingModelMaterial(model.info.glowSlots, spec.glowHex)
-          : flatModelMaterial();
-      if (model.info.glowSlots?.length) this.glowMats.push({ kind, mat });
+          ? glowingModelMaterial(model.info.glowSlots, spec.glowHex, gloss, metal)
+          : flatModelMaterial(gloss, metal);
+      if (model.info.glowSlots?.length && mat instanceof THREE.MeshStandardMaterial) {
+        this.glowMats.push({ kind, mat });
+      }
 
       const mesh = new THREE.InstancedMesh(model.geometry, mat, spec.max);
       mesh.name = `vessels-${kind}`;
