@@ -101,9 +101,11 @@ export function firstOpaqueOccluderDist(
   rc: THREE.Raycaster,
   occluders: readonly THREE.Object3D[],
   layout?: Layout,
+  includeWater = true,
 ): number {
   if (occluders.length === 0) return Infinity;
   for (let i = 0; i < occluders.length; i += 1) {
+    occluders[i].updateMatrixWorld();
     occluders[i].traverse((obj) => {
       if (obj instanceof THREE.InstancedMesh && obj.count > 0 && !obj.boundingSphere) {
         obj.computeBoundingSphere();
@@ -114,6 +116,7 @@ export function firstOpaqueOccluderDist(
   for (let i = 0; i < hits.length; i += 1) {
     const hit = hits[i];
     if (!isObjectVisible(hit.object)) continue;
+    if (!includeWater && hit.object.name === 'venice-lagoon-water') continue;
     if (layout && isCanalStencilledMesh(hit.object)) {
       if (isInsideCanalCutout(hit.point.x, -hit.point.z, layout.land)) continue;
     }
@@ -163,8 +166,9 @@ export function pickEntity(
   clickOrigin.copy(raycaster.ray.origin);
   clickDir.copy(raycaster.ray.direction);
   // Measure exact foreground opaque occlusion along the click ray (buildings, bridges, pontoons,
-  // dry island paving outside canal stencils, trees, and street furniture like café parasols/stalls, F22!)
-  const rayOccluderDist = firstOpaqueOccluderDist(raycaster, occluders, sim.layout);
+  // dry island paving outside canal stencils, trees, street furniture, and opaque floodwater, F22!)
+  const rayOccluderDist = firstOpaqueOccluderDist(raycaster, occluders, sim.layout, true);
+  const raySolidOccluderDist = firstOpaqueOccluderDist(raycaster, occluders, sim.layout, false);
 
   let best: Selection | null = null;
   let bestDist = 30;
@@ -181,7 +185,7 @@ export function pickEntity(
       const vid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
       if (vid === undefined) continue;
       if (!exactHitDistByVessel.has(vid)) exactHitDistByVessel.set(vid, hit.distance);
-      if (!directVesselPick && hit.distance < rayOccluderDist - 0.05) {
+      if (!directVesselPick && hit.distance < rayOccluderDist - 0.005) {
         directVesselPick = { id: vid, dist: hit.distance };
       }
     }
@@ -199,7 +203,7 @@ export function pickEntity(
           const ids = hit.object.userData?.personIds as number[] | undefined;
           const pid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
           if (pid === undefined) continue;
-          if (hit.distance < rayOccluderDist - 0.05 && (!directPersonPick || hit.distance < directPersonPick.dist)) {
+          if (hit.distance < rayOccluderDist - 0.005 && (!directPersonPick || hit.distance < directPersonPick.dist)) {
             directPersonPick = { id: pid, dist: hit.distance };
           }
           break;
@@ -291,7 +295,7 @@ export function pickEntity(
             if (localRay.intersectTriangle(va, vb, vc, true, hitLocal)) {
               hitWorld.copy(hitLocal).applyMatrix4(tmpWorldM);
               const hitD = hitWorld.distanceTo(ro);
-              if (hitD < rayOccluderDist - 0.05 && (!directPersonPick || hitD < directPersonPick.dist)) {
+              if (hitD < rayOccluderDist - 0.005 && (!directPersonPick || hitD < directPersonPick.dist)) {
                 directPersonPick = { id: pid, dist: hitD };
               }
             }
@@ -350,18 +354,18 @@ export function pickEntity(
       if (vesselGroup) {
         // Exact per-vessel triangle hit: if this vessel was not hit unoccluded above, reject (occluded or empty air corner)!
         const ownHitDist = exactHitDistByVessel.get(v.id);
-        if (ownHitDist === undefined || ownHitDist >= rayOccluderDist - 0.05) continue;
+        if (ownHitDist === undefined || ownHitDist >= rayOccluderDist - 0.005) continue;
       } else {
         // OBB-only fallback (no vessel mesh): require BOTH entry `tMin` AND interior midpoint `(tMin + tMax) * 0.5`
         // strictly in front of the occluder so grazing an empty air corner in front of a pontoon cannot pierce it (F22)!
-        if (tMin >= rayOccluderDist - 0.05) continue;
-        if (tMax > rayOccluderDist && (tMin + tMax) * 0.5 >= rayOccluderDist - 0.05) continue;
+        if (tMin >= rayOccluderDist - 0.005) continue;
+        if (tMax > rayOccluderDist && (tMin + tMax) * 0.5 >= rayOccluderDist - 0.005) continue;
       }
     } else {
       // Near-miss pixel: ONLY allow open-water near-miss picking when the click ray did NOT hit an opaque
-      // building/bridge/pontoon façade (`rayOccluderDist === Infinity`) and did NOT intersect an occluded
+      // building/bridge/pontoon façade (`raySolidOccluderDist === Infinity`) and did NOT intersect an occluded
       // vessel behind a façade (`exactHitDistByVessel.size === 0`), and vessel LOS is unoccluded (F22)!
-      if (rayOccluderDist < Infinity || exactHitDistByVessel.size > 0) continue;
+      if (raySolidOccluderDist < Infinity || exactHitDistByVessel.size > 0) continue;
       if (isOccluded(camera, v.x, v.y, h, occluders, 0.08, sim.layout)) continue;
     }
     if (d < bestDist || camDist < bestCamDist) {

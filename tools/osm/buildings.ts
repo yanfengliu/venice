@@ -337,6 +337,22 @@ export function buildBuildings(
     if (ring) pushPoly(ring, w.tags);
   }
 
+  // Also include standalone OSM bell-tower / tower building:part ways without a `building` tag
+  // (e.g. Sant'Elena's 45 m brick campanile and 27 other historic Venetian church bell towers).
+  for (const w of osm.ways.values()) {
+    const tags = w.tags;
+    if (!tags || tags.building || isFloatingFerryShelter(tags)) continue;
+    if (relOuterWayIds.has(w.id)) continue;
+    const part = tags['building:part'];
+    const isTowerPart =
+      part === 'bell_tower' ||
+      part === 'tower' ||
+      (Boolean(part) && part !== 'no' && (tags.man_made === 'tower' || tags['tower:type'] === 'bell_tower'));
+    if (!isTowerPart) continue;
+    const ring = osm.wayRing(w);
+    if (ring) pushPoly(ring, tags);
+  }
+
   // Deduplicate any remaining standalone solid (hole-less) building polygon that duplicates a multipolygon's
   // outer footprint over its preserved courtyard hole, NEVER erasing smaller/exact inner-courtyard buildings (F21).
   const dropDuplicateOverCourtyard = (list: BuildingData[], allOwners: BuildingData[]): BuildingData[] => {

@@ -18,7 +18,11 @@ export interface PontoonPose {
 export const PONTOON_LENGTH_M = 10.0;
 export const PONTOON_WIDTH_M = 3.0;
 
-const PONTOON_CACHE = new WeakMap<Canals, readonly PontoonPose[]>();
+const NO_BUILDINGS_KEY: readonly BuildingData[] = [];
+const PONTOON_CACHE = new WeakMap<
+  Canals,
+  WeakMap<Land, WeakMap<readonly BuildingData[], readonly PontoonPose[]>>
+>();
 
 /** 2D SAT overlap test between two oriented boxes with extra separation margin on all sides. */
 export function obbOverlap(
@@ -236,7 +240,8 @@ export function resolvePontoons(
       widthM: PONTOON_WIDTH_M,
     }));
   }
-  const cached = PONTOON_CACHE.get(canals);
+  const bKey = buildings ?? NO_BUILDINGS_KEY;
+  const cached = PONTOON_CACHE.get(canals)?.get(land)?.get(bKey);
   if (cached) return cached;
 
   // Build fast slab-indexed island/cutout/building predicates (matching MarineSim SLAB=16 so resolvePontoons runs in <30 ms!)
@@ -673,6 +678,16 @@ export function resolvePontoons(
     });
   }
 
-  PONTOON_CACHE.set(canals, poses);
+  let byLand = PONTOON_CACHE.get(canals);
+  if (!byLand) {
+    byLand = new WeakMap();
+    PONTOON_CACHE.set(canals, byLand);
+  }
+  let byBldg = byLand.get(land);
+  if (!byBldg) {
+    byBldg = new WeakMap();
+    byLand.set(land, byBldg);
+  }
+  byBldg.set(bKey, poses);
   return poses;
 }

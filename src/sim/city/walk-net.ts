@@ -28,9 +28,11 @@ export class WalkNet {
   /** Real rendered bridge index matched to each street bridge edge (-1 when outside any rendered bridge, F20). */
   readonly edgeBridgeIdx: Int32Array;
   readonly edgeBridgeBaseZ: Float32Array;
+  /** Optional secondary bridge indices when an approach edge touches bridge ends at both vertices. */
+  private readonly edgeExtraBridges = new Map<number, number[]>();
   private readonly bridgeGrid = new Map<string, number[]>();
   private readonly bridgeBaseZ: Float32Array;
-  /** Precomputed walking surface elevation per node: max of ground elevation and any covering rendered bridge deck (F41). */
+  /** Precomputed walking surface elevation per node: max of ground elevation and incident bridge-edge elevations (F41). */
   private readonly nodeSurfaceZ: Float32Array;
   /** Sorted unique street flood thresholds (`edge.elevation + 0.04`) for exact threshold-regime cache keying (F17). */
   private readonly floodThresholds: Float64Array;
@@ -74,26 +76,28 @@ export class WalkNet {
       }
     }
 
-    // Precompute exact walking surface elevation at every node (including rendered bridge decks over open water, F41)
-    this.nodeSurfaceZ = new Float32Array(this.nodeCount);
-    for (let i = 0; i < this.nodeCount; i += 1) {
-      const raw = streets.nodes[i * 3 + 2];
-      const deckZ = this.maxBridgeDeckZAt(streets.nodes[i * 3], streets.nodes[i * 3 + 1]);
-      this.nodeSurfaceZ[i] = deckZ > raw ? deckZ : raw;
-    }
-
-    // Match each street bridge edge to its rendered BridgeData span so `elevationOnEdge` evaluates exact deck bounds (F20)!
+    // Pass 1: Match every explicit `bridge` edge to its rendered BridgeData span (F20).
     this.edgeBridgeIdx = new Int32Array(streets.edges.length).fill(-1);
     this.edgeBridgeBaseZ = new Float32Array(streets.edges.length);
-    for (let i = 0; i < streets.edges.length; i += 1) {
-      const e = streets.edges[i];
-      if (e.kind !== 'bridge') continue;
-      const ax = this.x(e.a);
-      const ay = this.y(e.a);
-      const bx = this.x(e.b);
-      const by = this.y(e.b);
+    const bridgeDeckInfo = (bi: number, px: number, py: number): { z: number; u: number } | null => {
+      const br = streets.bridges[bi];
+      const dx = br.x1 - br.x0;
+      const dy = br.y1 - br.y0;
+      const len2 = dx * dx + dy * dy;
+      if (len2 < 1) return null;
+      const u = ((px - br.x0) * dx + (py - br.y0) * dy) / len2;
+      if (u < -1e-4 || u > 1 + 1e-4) return null;
+      const uc = u < 0 ? 0 : u > 1 ? 1 : u;
+      const cx = br.x0 + dx * uc;
+      const cy = br.y0 + dy * uc;
+      if (Math.hypot(px - cx, py - cy) > br.width * 0.5 + 0.05) return null;
+      return { z: this.bridgeBaseZ[bi] + 0.25 + bridgeArchOffset(uc, br.arch), u: uc };
+    };
+    const bridgeDeckAt = (bi: number, px: number, py: number): number => bridgeDeckInfo(bi, px, py)?.z ?? -Infinity;
+    const matchExplicitBridge = (ax: number, ay: number, bx: number, by: number): number => {
       const mx = (ax + bx) * 0.5;
       const my = (ay + by) * 0.5;
+      let bestBi = -1;
       let bestPerp = Infinity;
       for (let bi = 0; bi < streets.bridges.length; bi += 1) {
         const br = streets.bridges[bi];
@@ -108,10 +112,110 @@ export class WalkNet {
         const perp = Math.hypot(mx - cx, my - cy);
         if (perp <= br.width * 0.5 + 4.0 && perp < bestPerp) {
           bestPerp = perp;
-          this.edgeBridgeIdx[i] = bi;
-          this.edgeBridgeBaseZ[i] = this.bridgeBaseZ[bi];
+          bestBi = bi;
         }
       }
+      return bestBi;
+    };
+    for (let i = 0; i < streets.edges.length; i += 1) {
+      const e = streets.edges[i];
+      if (e.kind !== 'bridge') continue;
+      const bi = matchExplicitBridge(this.x(e.a), this.y(e.a), this.x(e.b), this.y(e.b));
+      if (bi !== -1) {
+        this.edgeBridgeIdx[i] = bi;
+        this.edgeBridgeBaseZ[i] = this.bridgeBaseZ[bi];
+      }
+    }
+
+    // Pass 2: Match ground approach-ramp edges to an incident explicit bridge `bi` ONLY when walking from the
+    // non-bridge end onto `bi` enters smoothly through the bridge foot without creating a vertical cliff at an
+    // underpass or overlapping higher bridge!
+    const incidentExplicitBridges = (node: number): Set<number> => {
+      const s = new Set<number>();
+      for (const a of adj[node]) {
+        if (a.edge.kind === 'bridge' && this.edgeBridgeIdx[a.edgeIdx] !== -1) {
+          s.add(this.edgeBridgeIdx[a.edgeIdx]);
+        }
+      }
+      return s;
+    };
+    for (let i = 0; i < streets.edges.length; i += 1) {
+      if (this.edgeBridgeIdx[i] !== -1) continue;
+      const e = streets.edges[i];
+      const incA = incidentExplicitBridges(e.a);
+      const incB = incidentExplicitBridges(e.b);
+      if (incA.size === 0 && incB.size === 0) continue;
+      const ax = this.x(e.a);
+      const ay = this.y(e.a);
+      const bx = this.x(e.b);
+      const by = this.y(e.b);
+      const rawA = this.rawElev(e.a);
+      const rawB = this.rawElev(e.b);
+      const candidates = new Set<number>([...incA, ...incB]);
+      const accepted: number[] = [];
+      for (const bi of candidates) {
+        const onA = incA.has(bi);
+        const onB = incB.has(bi);
+        const zA = bridgeDeckAt(bi, ax, ay);
+        const zB = bridgeDeckAt(bi, bx, by);
+        // Reject if either endpoint NOT on this bridge sits beneath a high mid-span arch (> 0.55 m cliff)!
+        if (!onA && zA > rawA + 0.55) continue;
+        if (!onB && zB > rawB + 0.55) continue;
+        // Must actually touch the bridge deck on the connected side
+        const touchesBridge = (onA && zA > rawA + 0.05) || (onB && zB > rawB + 0.05);
+        if (!touchesBridge) continue;
+        // Verify smooth entry onto `bi`'s footprint along the edge: allow end-foot entries (u near 0 or 1),
+        // reject sideways mid-span parapet cliffs (> 0.55 m jump where u is well inside (0.12, 0.88))!
+        const steps = Math.max(8, Math.ceil(e.length / 0.15));
+        let prevInfo = bridgeDeckInfo(bi, ax, ay);
+        let cliff = false;
+        for (let st = 1; st <= steps; st += 1) {
+          const t = st / steps;
+          const px = ax + (bx - ax) * t;
+          const py = ay + (by - ay) * t;
+          const rawZ = rawA + (rawB - rawA) * t;
+          const info = bridgeDeckInfo(bi, px, py);
+          if (info && !prevInfo) {
+            const isEndEntry = info.u <= 0.06 || info.u >= 0.94;
+            const limit = isEndEntry ? 0.75 : 0.45;
+            if (info.z - rawZ > limit) {
+              cliff = true;
+              break;
+            }
+          }
+          if (!info && prevInfo) {
+            const pt = (st - 1) / steps;
+            const prevRaw = rawA + (rawB - rawA) * pt;
+            const isEndExit = prevInfo.u <= 0.06 || prevInfo.u >= 0.94;
+            const limit = isEndExit ? 0.75 : 0.45;
+            if (prevInfo.z - prevRaw > limit) {
+              cliff = true;
+              break;
+            }
+          }
+          prevInfo = info;
+        }
+        if (cliff) continue;
+        accepted.push(bi);
+      }
+      if (accepted.length > 0) {
+        this.edgeBridgeIdx[i] = accepted[0];
+        this.edgeBridgeBaseZ[i] = this.bridgeBaseZ[accepted[0]];
+        if (accepted.length > 1) this.edgeExtraBridges.set(i, accepted.slice(1));
+      }
+    }
+
+    // Precompute exact walking surface elevation at every node strictly from its matched incident edges
+    // (never snapping ground-level underpasses or lower overlapping bridges up onto a +5 m overpass!).
+    this.nodeSurfaceZ = new Float32Array(this.nodeCount);
+    for (let i = 0; i < this.nodeCount; i += 1) {
+      let best = streets.nodes[i * 3 + 2];
+      for (const a of adj[i]) {
+        const t = a.edge.a === i ? 0 : 1;
+        const ez = this.elevationOnEdge(a.edgeIdx, t, false);
+        if (ez > best) best = ez;
+      }
+      this.nodeSurfaceZ[i] = best;
     }
 
     // Precompute connected components for instant reachability checks
@@ -147,30 +251,6 @@ export class WalkNet {
 
   elev(node: number): number {
     return this.nodeSurfaceZ[node];
-  }
-
-  private maxBridgeDeckZAt(px: number, py: number): number {
-    let best = -Infinity;
-    const bList = this.bridgeGrid.get(`${Math.floor(px / 32)},${Math.floor(py / 32)}`);
-    if (!bList) return best;
-    for (let i = 0; i < bList.length; i += 1) {
-      const bi = bList[i];
-      const br = this.streets.bridges[bi];
-      const dx = br.x1 - br.x0;
-      const dy = br.y1 - br.y0;
-      const len2 = dx * dx + dy * dy;
-      if (len2 < 1) continue;
-      const u = ((px - br.x0) * dx + (py - br.y0) * dy) / len2;
-      if (u < -1e-4 || u > 1 + 1e-4) continue;
-      const uc = u < 0 ? 0 : u > 1 ? 1 : u;
-      const cx = br.x0 + dx * uc;
-      const cy = br.y0 + dy * uc;
-      if (Math.hypot(px - cx, py - cy) <= br.width * 0.5 + 0.05) {
-        const deckZ = this.bridgeBaseZ[bi] + 0.25 + bridgeArchOffset(uc, br.arch);
-        if (deckZ > best) best = deckZ;
-      }
-    }
-    return best;
   }
 
   sameIsland(a: number, b: number): boolean {
@@ -352,10 +432,32 @@ export class WalkNet {
   elevationOnEdge(edgeIdx: number, t: number, passerelleDeployed = false): number {
     const e = this.streets.edges[edgeIdx];
     let z = this.rawElev(e.a) * (1 - t) + this.rawElev(e.b) * t;
-    const px = this.x(e.a) + (this.x(e.b) - this.x(e.a)) * t;
-    const py = this.y(e.a) + (this.y(e.b) - this.y(e.a)) * t;
-    const deckZ = this.maxBridgeDeckZAt(px, py);
-    if (deckZ > z) z = deckZ;
+    const bi = this.edgeBridgeIdx[edgeIdx];
+    if (bi !== -1) {
+      const px = this.x(e.a) + (this.x(e.b) - this.x(e.a)) * t;
+      const py = this.y(e.a) + (this.y(e.b) - this.y(e.a)) * t;
+      const applyBridge = (bIdx: number): void => {
+        const br = this.streets.bridges[bIdx];
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len2 = dx * dx + dy * dy;
+        if (len2 < 1) return;
+        const u = ((px - br.x0) * dx + (py - br.y0) * dy) / len2;
+        if (u < -1e-4 || u > 1 + 1e-4) return;
+        const uc = u < 0 ? 0 : u > 1 ? 1 : u;
+        const cx = br.x0 + dx * uc;
+        const cy = br.y0 + dy * uc;
+        if (Math.hypot(px - cx, py - cy) <= br.width * 0.5 + 0.05) {
+          const deckZ = this.bridgeBaseZ[bIdx] + 0.25 + bridgeArchOffset(uc, br.arch);
+          if (deckZ > z) z = deckZ;
+        }
+      };
+      applyBridge(bi);
+      const extras = this.edgeExtraBridges.get(edgeIdx);
+      if (extras) {
+        for (let k = 0; k < extras.length; k += 1) applyBridge(extras[k]);
+      }
+    }
     if (passerelleDeployed && e.passerella && PASSERELLE_DECK_M > z) {
       z = PASSERELLE_DECK_M;
     }

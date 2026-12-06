@@ -350,6 +350,7 @@ export function createWaterLayer(): WaterLayer {
     mesh,
     update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes): void {
       mesh.position.y = tide.lagoonLevelM;
+      mesh.updateMatrixWorld();
       material.uniforms.uTime.value = seconds;
       const [cx, cy] = tide.currentVector();
       material.uniforms.uCurrent.value.set(cx, cy);

@@ -40,7 +40,7 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
 
   return {
     group,
-    occluders: [...ground.opaqueOccluders, buildings.group, bridges, props.pontoons, props.treesMesh, props.lanternsMesh, props.moseGates],
+    occluders: [...ground.opaqueOccluders, buildings.group, bridges, props.pontoons, props.treesMesh, props.lanternsMesh, props.moseGates, water.mesh],
     update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes): void {
       const nightStrength = Math.max(0, Math.min(1, 1 - day * 1.15 + golden * 0.35));
       // Warm Venetian palazzo window lights & gentle Palazzo Ducale floodlight fade in at night

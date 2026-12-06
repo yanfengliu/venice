@@ -404,8 +404,8 @@ describe('Venice OSM layout', async () => {
     const walkNet = new WalkNet(layout.streets);
     let belowBridgeDeckNodes = 0;
     let belowBridgeDeckEdges = 0;
-    const maxBridgeDeckZ = (x: number, y: number): number => {
-      let bestZ = -1e9;
+    const matchesAnyCoveringBridgeDeck = (x: number, y: number, zVal: number, tol: number): { hasDeck: boolean; matched: boolean } => {
+      let hasDeck = false;
       for (const br of layout.streets.bridges) {
         const dx = br.x1 - br.x0;
         const dy = br.y1 - br.y0;
@@ -415,19 +415,28 @@ describe('Venice OSM layout', async () => {
         if (proj < -1e-4 || proj > len + 1e-4) continue;
         const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
         if (perp > br.width * 0.5 + 1e-4) continue;
+        hasDeck = true;
         const u = Math.max(0, Math.min(1, proj / len));
         const z = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5) + 0.25 + bridgeArchOffset(u, br.arch);
-        if (z > bestZ) bestZ = z;
+        if (Math.abs(zVal - z) <= tol) return { hasDeck: true, matched: true };
       }
-      return bestZ;
+      return { hasDeck, matched: false };
     };
     for (let ni = 0; ni < walkNet.nodeCount; ni += 1) {
-      const dz = maxBridgeDeckZ(walkNet.x(ni), walkNet.y(ni));
-      if (dz > -1e8 && dz - walkNet.elev(ni) > 0.05) belowBridgeDeckNodes += 1;
+      // Ground-level fondamenta/calle underpasses must NOT snap up onto +4.9 m overhead bridge decks (Round 11);
+      // every bridge-connected node over open water beneath a rendered bridge deck must sit on a covering bridge deck!
+      const hasBridgeInc = walkNet.adj[ni].some((a) => a.edge.kind === 'bridge' || walkNet.edgeBridgeIdx[a.edgeIdx] !== -1);
+      if (!hasBridgeInc) continue;
+      const nx = walkNet.x(ni);
+      const ny = walkNet.y(ni);
+      if (!isOpenWater(nx, ny)) continue;
+      const chk = matchesAnyCoveringBridgeDeck(nx, ny, walkNet.elev(ni), 0.15);
+      if (chk.hasDeck && !chk.matched) belowBridgeDeckNodes += 1;
     }
     expect(belowBridgeDeckNodes).toBe(0);
     for (let ei = 0; ei < layout.streets.edges.length; ei += 1) {
       const e = layout.streets.edges[ei];
+      if (e.kind !== 'bridge') continue;
       const ax = walkNet.x(e.a);
       const ay = walkNet.y(e.a);
       const bx = walkNet.x(e.b);
@@ -438,8 +447,9 @@ describe('Venice OSM layout', async () => {
         const wx = ax + (bx - ax) * t;
         const wy = ay + (by - ay) * t;
         if (!isOpenWater(wx, wy)) continue;
-        const dz = maxBridgeDeckZ(wx, wy);
-        if (dz > -1e8 && dz - walkNet.elevationOnEdge(ei, t, false) > 0.15) {
+        const ez = walkNet.elevationOnEdge(ei, t, false);
+        const chk = matchesAnyCoveringBridgeDeck(wx, wy, ez, 0.15);
+        if (chk.hasDeck && !chk.matched) {
           belowBridgeDeckEdges += 1;
           break;
         }

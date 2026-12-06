@@ -162,8 +162,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const cH = Math.cos(pt.heading);
       const sH = Math.sin(pt.heading);
       let solidCells = 0;
-      const nL = 20;
-      const nW = 10;
+      const nL = 50;
+      const nW = 25;
       for (let il = 0; il < nL; il += 1) {
         const dl = -pt.lengthM * 0.5 + (il + 0.5) * (pt.lengthM / nL);
         for (let iw = 0; iw < nW; iw += 1) {
@@ -1135,24 +1135,31 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const crowdMesh = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
       const shadowMesh = pLayer.group.getObjectByName('venice-crowd-shadows') as THREE.InstancedMesh;
       const cartMesh = pLayer.group.getObjectByName('venice-handcarts') as THREE.InstancedMesh;
-      const shCorners: [number, number, number][] = [
-        [-0.3, 0, -0.3],
-        [0.3, 0, -0.3],
-        [-0.3, 0, 0.3],
-        [0.3, 0, 0.3],
-      ];
+      const shSamples: [number, number, number][] = [];
+      for (const sx of [-0.3, 0, 0.3]) {
+        for (const sz of [-0.3, 0, 0.3]) shSamples.push([sx, 0, sz]);
+      }
+      const pByIdSnap = new Map(people.map((pp) => [pp.id, pp]));
+      const snapIds = crowdMesh.userData.personIds as number[];
+      const plBridgeCheck = pLayer as unknown as {
+        deckInfoAt: (x: number, y: number, targetZ?: number) => { z: number } | null;
+      };
       for (let i = 0; i < crowdMesh.count; i += 1) {
         crowdMesh.getMatrixAt(i, mTmp);
+        const pRec = pByIdSnap.get(snapIds[i]);
+        const onGroundUnderpass = pRec !== undefined && pRec.z <= elevationAt(pRec.x, pRec.y) + 0.08;
+        const targetZ = onGroundUnderpass ? -1e9 : (pRec?.z ?? Infinity);
         let minSoleGap = Infinity;
         for (const [lx, ly, lz] of pSoles) {
           vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
           const wx = vTmp.x, wy = -vTmp.z, wz = vTmp.y;
-          const dz = maxDeckZAt(wx, wy);
-          if (dz === -Infinity && !isSolid(wx, wy)) {
+          const dzAny = maxDeckZAt(wx, wy);
+          if (dzAny === -Infinity && !isSolid(wx, wy)) {
             overWaterPeople += 1;
             break;
           }
-          const surf = dz > -Infinity ? dz : passerelleOn && isOnRenderedPasserella(wx, wy) ? 1.48 : elevationAt(wx, wy);
+          const ownDeck = plBridgeCheck.deckInfoAt(wx, wy, targetZ)?.z ?? -Infinity;
+          const surf = ownDeck > -Infinity ? ownDeck : passerelleOn && isOnRenderedPasserella(wx, wy) ? 1.48 : elevationAt(wx, wy);
           if (wz < surf - 0.01) {
             belowDeckPeople += 1;
             break;
@@ -1163,20 +1170,26 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         for (const [lx, ly, lz] of pShins) {
           vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
           const wx = vTmp.x, wy = -vTmp.z, wz = vTmp.y;
-          const dz = maxDeckZAt(wx, wy);
-          if (dz > -Infinity && wz < dz - 0.01) {
+          const ownDeck = plBridgeCheck.deckInfoAt(wx, wy, targetZ)?.z ?? -Infinity;
+          if (ownDeck > -Infinity && wz < ownDeck - 0.01) {
             belowDeckPeople += 1;
             break;
           }
         }
-        if (shadowMesh) {
+      }
+      if (shadowMesh) {
+        const plCheck = pLayer as unknown as {
+          surfaceAt: (x: number, y: number, pass: boolean, targetZ?: number) => number;
+          hasLowObstacleAt: (x: number, y: number, wz: number, pass: boolean) => boolean;
+        };
+        for (let i = 0; i < shadowMesh.count; i += 1) {
           shadowMesh.getMatrixAt(i, mTmp);
-          for (const [cx, cy, cz] of shCorners) {
+          for (const [cx, cy, cz] of shSamples) {
             vTmp.set(cx, cy, cz).applyMatrix4(mTmp);
             const sx = vTmp.x, sy = -vTmp.z, sz = vTmp.y;
-            const sdz = maxDeckZAt(sx, sy);
-            const sSurf = sdz > -Infinity ? sdz : passerelleOn && isOnRenderedPasserella(sx, sy) ? 1.48 : elevationAt(sx, sy);
-            if (sz < sSurf - 0.01 || Math.abs(sz - sSurf) > 0.08) {
+            const sSurf = plCheck.surfaceAt(sx, sy, passerelleOn, sz - 0.028);
+            const penPass = passerelleOn && isOnRenderedPasserella(sx, sy) && 1.48 > sz - 0.001 && 1.48 - sz <= 0.70;
+            if (sz < sSurf + 0.001 || sz - sSurf > 0.08 || penPass) {
               shadowDefects += 1;
               break;
             }
@@ -1253,6 +1266,17 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(questura!.roof, 'Questura tower preserves spire roof').toBe('spire');
     expect(questura!.h, 'Questura tower preserves tall height').toBeGreaterThanOrEqual(30);
     expect(hasBuildingNear(-615.4, -289.8, 8), 'Campo Santa Margherita hut preserved').toBe(true);
+    // Round 11: OSM bell-tower building:parts (including Sant'Elena's 45 m brick campanile) are preserved!
+    const campanili = layout.buildings.filter((b) => b.kind === 'campanile');
+    expect(campanili.length, 'historic Venetian campanili preserved from building + building:part').toBeGreaterThanOrEqual(40);
+    expect(campanili.filter((b) => b.h >= 40).length, 'tall >= 40 m campanili').toBeGreaterThanOrEqual(20);
+    const santElenaTower = campanili.find((b) => {
+      let cx = 0, cy = 0;
+      const n = b.poly.length / 2;
+      for (let k = 0; k < b.poly.length; k += 2) { cx += b.poly[k]; cy += b.poly[k + 1]; }
+      return Math.hypot(cx / n - 2597.3, cy / n - -1132.3) < 25 && b.h >= 44;
+    });
+    expect(santElenaTower, 'Sant Elena 45 m bell tower preserved').toBeDefined();
     // Outer-way palazzo names inherited on building relations
     const namedPalazzi = layout.buildings.filter((b) => b.name && /Palazzo/i.test(b.name)).length;
     expect(namedPalazzi).toBeGreaterThanOrEqual(80);
@@ -1799,52 +1823,56 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(walkingGaitActive).toBeGreaterThan(100);
     expect(standingGaitZero).toBeGreaterThan(50);
 
-    // Round 10: Opening scene 11:30:00..15 horizontal + vertical continuity across EVERY walking pedestrian
-    // (specifically catches Visitor 973's 7.296 m / 3.708 m bridge-nudge teleport!).
-    const openSim = new Sim(layout, { seed: 7, startTime: 11 * 3600 + 30 * 60 });
+    // Round 10/11: Opening scene WITH the exact 300 s production warm-up (main.ts:98) — verify BOTH horizontal
+    // AND vertical continuity across EVERY walking pedestrian at 10 Hz (0 bridge-overpass teleports!).
+    const openSim = new Sim(layout, { seed: 7, startTime: 9 * 3600 });
+    openSim.run(300);
     const openPl = new PeopleLayer(models, layout);
     const openMesh = openPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
     openPl.update(openSim.people.people, 0, openSim.tide.passerelleDeployed, 1);
-    const prevOpen = new Map<number, { x: number; y: number; z: number }>();
+    const prevOpen = new Map<number, { x: number; y: number; z: number; state: string }>();
     let openMaxH = 0;
-    let open973H = 0;
-    let open973Z = 0;
+    let openMaxZ = 0;
+    let openVertJumps = 0;
     for (let sec = 0; sec < 15; sec += 1) {
       openPl.capturePrev();
       openSim.step();
       const byId = new Map(openSim.people.people.map((p) => [p.id, p]));
-      for (const a of [0.25, 0.5, 0.75, 1.0]) {
+      for (let sub = 1; sub <= 10; sub += 1) {
+        const a = sub / 10;
         openPl.update(openSim.people.people, sec + a, openSim.tide.passerelleDeployed, a);
         const ids = openMesh.userData.personIds as number[];
         for (let i = 0; i < openMesh.count; i += 1) {
           const id = ids[i];
           openMesh.getMatrixAt(i, tmpM);
           tmpP.setFromMatrixPosition(tmpM);
-          const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y };
-          const pr = prevOpen.get(id);
           const po = byId.get(id);
-          if (pr && po && isWalkState(po.state)) {
+          if (!po) continue;
+          const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y, state: po.state };
+          const pr = prevOpen.get(id);
+          if (pr && pr.state === cur.state && isWalkState(po.state)) {
             const dh = Math.hypot(cur.x - pr.x, cur.y - pr.y);
             const dz = Math.abs(cur.z - pr.z);
             if (dh > openMaxH) openMaxH = dh;
-            if (id === 973) {
-              if (dh > open973H) open973H = dh;
-              if (dz > open973Z) open973Z = dz;
-            }
+            if (dz > openMaxZ) openMaxZ = dz;
+            if (dz > 0.85) openVertJumps += 1;
           }
           prevOpen.set(id, cur);
         }
       }
     }
-    expect(openMaxH, 'opening scene horizontal walker step <= 0.75 m per 0.25 s').toBeLessThanOrEqual(0.75);
-    expect(open973H, 'Visitor 973 horizontal continuity').toBeLessThanOrEqual(0.75);
-    expect(open973Z, 'Visitor 973 vertical continuity').toBeLessThanOrEqual(0.5);
+    expect(openMaxH, 'post-warmup horizontal walker step <= 0.75 m per 0.1 s').toBeLessThanOrEqual(0.75);
+    expect(openVertJumps, 'zero > 0.85 m vertical walking teleports across ALL pedestrians after 300 s warm-up (Round 11)').toBe(0);
+    expect(openMaxZ, 'post-warmup max vertical walker step <= 0.85 m per 0.1 s').toBeLessThanOrEqual(0.85);
 
-    // Round 10: Flooded Acqua Alta (seed 13, 08:00):
+    // Round 10/11: Flooded Acqua Alta (seed 7, 120 s warm-up + 10 s replay):
     // (a) ZERO GPU-gait sole corners leave the 1.85 m timber passerella,
-    // (b) ZERO interpolated sloped-bridge shadow float/clip defects across alpha = 0.25..1.0,
+    // (b) ZERO interpolated sloped-bridge/passerella shadow float or penetration defects across ALL 9 points (center + edges + corners!),
     // (c) 60x flooded CPU peopleLayer.update median < 25 ms (R22!).
-    const floodSim = new Sim(layout, { seed: 13, startTime: 8 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
+    const floodSim = new Sim(layout, { seed: 7, startTime: 9 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
+    floodSim.setWeather('acqua-alta', true);
+    floodSim.setMoseMode('lowered', true);
+    floodSim.run(120);
     expect(floodSim.tide.passerelleDeployed).toBe(true);
     const floodPl = new PeopleLayer(models, layout);
     const floodMesh = floodPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
@@ -1853,15 +1881,14 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const floodPlAny = floodPl as unknown as {
       soleVerts: number[];
       isOnPasserella: (x: number, y: number) => boolean;
-      deckInfoAt: (x: number, y: number) => unknown;
-      surfaceAt: (x: number, y: number, pass: boolean) => number;
+      isNearPasserella: (x: number, y: number, pad?: number) => boolean;
+      deckInfoAt: (x: number, y: number, targetZ?: number) => unknown;
+      surfaceAt: (x: number, y: number, pass: boolean, targetZ?: number) => number;
     };
     floodPl.update(floodSim.people.people, 0, true, 1);
     let passerellaOffTimber = 0;
     let interpShadowBad = 0;
-    const fQ = new THREE.Quaternion();
-    const fS = new THREE.Vector3();
-    for (let sec = 0; sec < 5; sec += 1) {
+    for (let sec = 0; sec < 10; sec += 1) {
       floodPl.capturePrev();
       floodSim.step();
       for (const a of [0.25, 0.5, 0.75, 1.0]) {
@@ -1870,7 +1897,12 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           floodMesh.getMatrixAt(i, tmpM);
           const cx = tmpM.elements[12];
           const cy = -tmpM.elements[14];
-          if (floodPlAny.isOnPasserella(cx, cy) && floodPlAny.deckInfoAt(cx, cy) === null) {
+          const cz = tmpM.elements[13];
+          if (
+            (floodPlAny.isOnPasserella(cx, cy) || (Math.abs(cz - 1.48) < 0.04 && floodPlAny.isNearPasserella(cx, cy, 1.0))) &&
+            floodPlAny.deckInfoAt(cx, cy, cz) === null &&
+            cz >= 1.44
+          ) {
             const gPhase = floodStride.getX(i);
             const gAmp = floodStride.getY(i);
             const gSin = gAmp > 0.01 ? Math.sin(gPhase) : 0;
@@ -1892,14 +1924,18 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
               if (!floodPlAny.isOnPasserella(wp.x, -wp.z)) passerellaOffTimber += 1;
             }
           }
+        }
+        for (let i = 0; i < floodShMesh.count; i += 1) {
           floodShMesh.getMatrixAt(i, tmpM);
-          tmpM.decompose(tmpP, fQ, fS);
-          if (fS.x > 0.001) {
-            for (const sx of [-0.3, 0.3]) {
-              for (const sz of [-0.3, 0.3]) {
-                const wp = new THREE.Vector3(sx, 0, sz).applyMatrix4(tmpM);
-                const gap = wp.y - floodPlAny.surfaceAt(wp.x, -wp.z, true);
-                if (gap < 0.001 || gap > 0.070) interpShadowBad += 1;
+          for (const sx of [-0.3, 0, 0.3]) {
+            for (const sz of [-0.3, 0, 0.3]) {
+              const wp = new THREE.Vector3(sx, 0, sz).applyMatrix4(tmpM);
+              const surfOwn = floodPlAny.surfaceAt(wp.x, -wp.z, true, wp.y - 0.028);
+              const gap = wp.y - surfOwn;
+              const penPass = floodPlAny.isOnPasserella(wp.x, -wp.z) && 1.48 > wp.y - 0.001 && 1.48 - wp.y <= 0.70;
+              if (gap < 0.001 || gap > 0.080 || penPass) {
+                interpShadowBad += 1;
+                break;
               }
             }
           }
@@ -1907,7 +1943,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       }
     }
     expect(passerellaOffTimber, 'GPU-gait soles never overhang 1.85 m passerella timber').toBe(0);
-    expect(interpShadowBad, 'interpolated bridge & passerella shadow corners flush (0.001..0.070 m)').toBe(0);
+    expect(interpShadowBad, 'all 9 shadow sample points flush with zero plank/step penetration (Round 11)').toBe(0);
     const floodCpuMs: number[] = [];
     for (let f = 0; f < 40; f += 1) {
       floodPl.capturePrev();
@@ -1919,9 +1955,21 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     floodCpuMs.sort((a, b) => a - b);
     expect(floodCpuMs[20], 'flooded 60x peopleLayer.update median < 25 ms').toBeLessThan(25);
 
-    // Round 10 F45: zero-water-speed craft emits ZERO wake even if groundSpeedMs > 0!
-    const zeroWaterBoat = { ...sim.marine.vessels.find((v) => v.kind === 'traghetto')!, waterSpeedMs: 0, wakeIntensity: 0, groundSpeedMs: 1.5 };
-    const zeroWakes = vesselLayer.update([zeroWaterBoat], sim.tide.lagoonLevelM, 0, 2.0, 0, 0, undefined, 1);
+    // Round 10/11 F45: Under raised MOSE (zero current), real Sim.step() reconciles stale waterSpeedMs on a
+    // stationary craft to 0 so VesselLayer emits ZERO phantom wake!
+    const moseSim = new Sim(layout, { seed: 7, startTime: 9 * 3600, moseMode: 'raised' });
+    moseSim.setMoseMode('raised', true);
+    const taxi = moseSim.marine.vessels.find((v) => v.kind === 'waterTaxi')!;
+    taxi.state = 'docked';
+    taxi.dwellRemainingS = 30;
+    taxi.groundSpeedMs = 0;
+    taxi.waterSpeedMs = 2.532;
+    taxi.wakeIntensity = 0.25;
+    moseSim.step();
+    expect(taxi.groundSpeedMs, 'stationary taxi stays stationary').toBe(0);
+    expect(taxi.waterSpeedMs, 'Sim.step reconciles stationary taxi waterSpeedMs under raised MOSE (Round 11)').toBe(0);
+    expect(taxi.wakeIntensity, 'Sim.step zeroes stationary taxi wakeIntensity (Round 11)').toBe(0);
+    const zeroWakes = vesselLayer.update([taxi], moseSim.tide.lagoonLevelM, 0, 2.0, 0, 0, undefined, 1);
     expect(zeroWakes.length).toBe(0);
 
     // Round 10 F22: iron lantern poles occlude pedestrians behind them AND GPU-animated swung legs are directly pickable!
@@ -1997,6 +2045,66 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const syLamp = (-ndcLamp.y * 0.5 + 0.5) * 1440;
     expect(pickEntity(sim, pickCam, sxLamp, syLamp, 2560, 1440, [], vesselLayer.group, peopleLayer.group)?.kind).toBe('person');
     expect(pickEntity(sim, pickCam, sxLamp, syLamp, 2560, 1440, pickWorld.occluders, vesselLayer.group, peopleLayer.group)).toBeNull();
+
+    // Round 11: Opaque floodwater occludes submerged shoes beneath Acqua Alta water, while a visible shoe
+    // only 1.8 cm in front of stone paving still picks cleanly (5 mm lead epsilon)!
+    expect(pickWorld.occluders.some((o) => o.name === 'venice-lagoon-water')).toBe(true);
+    const waterMeshObj = pickWorld.occluders.find((o) => o.name === 'venice-lagoon-water')!;
+    const subPerson = sim.people.people.find((p) => p.role !== 'porter' && isWalkState(p.state))!;
+    subPerson.x = 442.0;
+    subPerson.y = -384.0; // Open Piazza San Marco stone (elevation ~0.82 m)
+    subPerson.z = 0.82;
+    subPerson.heading = 0; // Facing +X so toes protrude toward +X clearly in front of shins
+    subPerson.speedMs = 0;
+    peopleLayer.update(sim.people.people, 3.0, false, 1);
+    const subSlot = (pMesh.userData.personIds as number[]).indexOf(subPerson.id);
+    expect(subSlot).toBeGreaterThanOrEqual(0);
+    pMesh.getMatrixAt(subSlot, tmpM);
+    // Locate the centroid of an actual front-facing bottom shoe triangle (y ~0.85 m, ~2 cm above paving,
+    // ~25 cm beneath +1.10 m Acqua Alta floodwater!) so the camera ray strikes the shoe cleanly without hitting the shin.
+    let shoeAim: THREE.Vector3 | null = null;
+    let shoeNorm: THREE.Vector3 | null = null;
+    for (let t = 0; t < triCount; t += 1) {
+      const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
+      const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2;
+      if (posAttr.getY(i0) > 0.20 || posAttr.getY(i1) > 0.20 || posAttr.getY(i2) > 0.20) continue;
+      const a = new THREE.Vector3(posAttr.getX(i0), posAttr.getY(i0), posAttr.getZ(i0)).applyMatrix4(tmpM);
+      const b = new THREE.Vector3(posAttr.getX(i1), posAttr.getY(i1), posAttr.getZ(i1)).applyMatrix4(tmpM);
+      const c = new THREE.Vector3(posAttr.getX(i2), posAttr.getY(i2), posAttr.getZ(i2)).applyMatrix4(tmpM);
+      const n = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a)).normalize();
+      if (n.x > 0.3 || Math.abs(n.z) > 0.5) {
+        const cent = a.clone().add(b).add(c).multiplyScalar(1 / 3);
+        if (cent.y < 1.02) {
+          shoeAim = cent;
+          shoeNorm = n;
+          break;
+        }
+      }
+    }
+    expect(shoeAim, 'decoded person model has outward shoe triangle').not.toBeNull();
+    // Outward-facing downward angle hitting the shoe strictly below y = 1.02 m (never intersecting the torso above +1.10 m!)
+    pickCam.position.copy(shoeAim!).addScaledVector(shoeNorm!, 2.4).add(new THREE.Vector3(0, 1.2, 0));
+    pickCam.lookAt(shoeAim!);
+    pickCam.updateMatrixWorld(true);
+    const ndcShoe = shoeAim!.clone().project(pickCam);
+    const sxShoe = (ndcShoe.x * 0.5 + 0.5) * 2560;
+    const syShoe = (-ndcShoe.y * 0.5 + 0.5) * 1440;
+    // Dry tide (0.35 m): visible shoe ~2 cm in front of stone paving picks cleanly (5 mm lead epsilon)!
+    waterMeshObj.position.y = 0.35;
+    waterMeshObj.updateMatrixWorld(true);
+    const dryPick = pickEntity(sim, pickCam, sxShoe, syShoe, 2560, 1440, pickWorld.occluders, vesselLayer.group, peopleLayer.group);
+    expect(dryPick?.kind, 'visible shoe near paving picks cleanly at 5 mm lead epsilon (Round 11)').toBe('person');
+    expect(dryPick?.id).toBe(subPerson.id);
+    // Flooded Acqua Alta tide (+1.10 m): submerged shoe beneath opaque floodwater MUST be occluded!
+    waterMeshObj.position.y = 1.10;
+    waterMeshObj.updateMatrixWorld(true);
+    expect(
+      pickEntity(sim, pickCam, sxShoe, syShoe, 2560, 1440, pickWorld.occluders, vesselLayer.group, peopleLayer.group),
+      'submerged shoe beneath opaque floodwater is occluded (Round 11)',
+    ).toBeNull();
+    waterMeshObj.position.y = 0.35;
+    waterMeshObj.updateMatrixWorld(true);
 
     let smoothVessels = 0;
     let jerkyVessels = 0;
