@@ -164,7 +164,9 @@ export function buildLand(osm: OsmData, bbox: [number, number, number, number], 
   };
   const isInternalCanal = (ring: Vec2[], name: string | undefined, area: number): boolean => {
     if (area < 40 || area > 350_000) return false;
-    if (/giudecca|bacino|san marco|san nicol|marani|orfanello|laguna|fusina|scomenzera|brentella|san secondo|san michele/i.test(name ?? '')) {
+    // Exclude open-lagoon sea basins (Giudecca, Bacino di San Marco, etc.) while preserving enclosed
+    // historic inner basins like Bacino Orseolo right behind Piazza San Marco (F0)!
+    if (/giudecca|bacino di san marco|bacino san marco|canale di san marco|san nicol|marani|orfanello|laguna|fusina|scomenzera|brentella|san secondo|san michele/i.test(name ?? '')) {
       return false;
     }
     // Check that a majority of sampled boundary points lie inside an island polygon

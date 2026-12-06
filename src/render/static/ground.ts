@@ -3,9 +3,9 @@
 // oak lagoon bricole and striped Grand Canal pali da casada.
 
 import * as THREE from 'three';
-import { pointInFlatRing, project } from '../../shared/geo.ts';
-import type { Canals, Land, SurfaceKind } from '../../shared/layout.ts';
-import { elevationAt, subdividePolyline } from '../../shared/sestieri.ts';
+import { pointInFlatRing } from '../../shared/geo.ts';
+import type { BuildingData, Canals, Land, SurfaceKind } from '../../shared/layout.ts';
+import { elevationAt, PIAZZA_SAN_MARCO_RING } from '../../shared/sestieri.ts';
 import { MeshBuilder, fillFlatPolygon, ribbonPolyline, rgb, type RGB } from '../builder.ts';
 import {
   embankmentTextures,
@@ -32,6 +32,8 @@ const GREEN_SURFACES = new Set<SurfaceKind>(['park', 'garden', 'wood', 'grass'])
 export interface GroundWorld {
   group: THREE.Group;
   passerelleMesh: THREE.Mesh;
+  /** All opaque rendered ground, paving, embankment, passerella and pole meshes (excluding canal-stencil-mask). */
+  opaqueOccluders: THREE.Object3D[];
 }
 
 /** Configure a material so it skips pixels stencilled as canal water (stencil === 1). */
@@ -45,7 +47,7 @@ function outsideCanals<T extends THREE.Material>(mat: T): T {
   return mat;
 }
 
-export function buildGround(land: Land, canals: Canals): GroundWorld {
+export function buildGround(land: Land, canals: Canals, buildings: readonly BuildingData[] = []): GroundWorld {
   const group = new THREE.Group();
   group.name = 'venice-ground';
 
@@ -119,25 +121,96 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
     }
   }
   // Authentic Piazza San Marco geometric white Istrian stone inlay stripes (liste di pietra d'Istria)
-  // Subdivided every 6 m so ALL 366 triangles hug the flat +0.81 m piazza bowl at <= +0.835 m (< +0.85 m, F14)
-  const [smX, smY] = project(45.43416, 12.3379);
-  const smAng = 0.07; // Piazza long axis alignment
+  // Aligned with the REAL OSM Piazza San Marco axis (0.5416 rad), clipped strictly to exposed open paving
+  // inside PIAZZA_SAN_MARCO_RING outside all buildings & canal cutouts, and sitting flat at +0.835 m (< +0.85 m, F14)!
+  const piazzaBldgs = buildings
+    .map((b) => {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < b.poly.length; i += 2) {
+        if (b.poly[i] < x0) x0 = b.poly[i];
+        if (b.poly[i] > x1) x1 = b.poly[i];
+        if (b.poly[i + 1] < y0) y0 = b.poly[i + 1];
+        if (b.poly[i + 1] > y1) y1 = b.poly[i + 1];
+      }
+      return { x0, y0, x1, y1, poly: b.poly, holes: b.holes ?? [] };
+    })
+    .filter((b) => b.x1 >= 350 && b.x0 <= 590 && b.y1 >= -470 && b.y0 <= -255);
+  const piazzaCutouts = land.canalCutouts
+    .map((c) => {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < c.outer.length; i += 2) {
+        if (c.outer[i] < x0) x0 = c.outer[i];
+        if (c.outer[i] > x1) x1 = c.outer[i];
+        if (c.outer[i + 1] < y0) y0 = c.outer[i + 1];
+        if (c.outer[i + 1] > y1) y1 = c.outer[i + 1];
+      }
+      return { x0, y0, x1, y1, outer: c.outer, holes: c.holes ?? [] };
+    })
+    .filter((c) => c.x1 >= 350 && c.x0 <= 590 && c.y1 >= -470 && c.y0 <= -255);
+  const openPiazzaPt = (x: number, y: number): boolean => {
+    if (!pointInFlatRing(x, y, PIAZZA_SAN_MARCO_RING)) return false;
+    for (let i = 0; i < piazzaCutouts.length; i += 1) {
+      const c = piazzaCutouts[i];
+      if (x < c.x0 || x > c.x1 || y < c.y0 || y > c.y1) continue;
+      if (pointInFlatRing(x, y, c.outer) && !c.holes.some((h) => pointInFlatRing(x, y, h))) return false;
+    }
+    for (let i = 0; i < piazzaBldgs.length; i += 1) {
+      const b = piazzaBldgs[i];
+      if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) continue;
+      if (pointInFlatRing(x, y, b.poly) && !b.holes.some((h) => pointInFlatRing(x, y, h))) return false;
+    }
+    return true;
+  };
+  const openPiazzaClear = (x: number, y: number): boolean =>
+    openPiazzaPt(x, y) &&
+    openPiazzaPt(x + 0.45, y) &&
+    openPiazzaPt(x - 0.45, y) &&
+    openPiazzaPt(x, y + 0.45) &&
+    openPiazzaPt(x, y - 0.45);
+  const smX = 442.0;
+  const smY = -384.0;
+  const smAng = 0.5416; // Exact OSM Piazza San Marco long axis (~31 deg ENE)
   const smC = Math.cos(smAng);
   const smS = Math.sin(smAng);
   const istrianBand = rgb(0xf4efe4);
-  const addPiazzaBand = (u0: number, v0: number, u1: number, v1: number, w = 0.92): void => {
+  const addPiazzaBand = (u0: number, v0: number, u1: number, v1: number, w = 0.85): void => {
     const ax = smX + u0 * smC - v0 * smS;
     const ay = smY + u0 * smS + v0 * smC;
     const bx = smX + u1 * smC - v1 * smS;
     const by = smY + u1 * smS + v1 * smC;
-    ribbonPolyline(coverBuilder, subdividePolyline([ax, ay, bx, by], 6), w, (x, y) => elevationAt(x, y) + 0.015, istrianBand, 0.15);
+    const segLen = Math.hypot(bx - ax, by - ay);
+    if (segLen < 0.5) return;
+    const nSteps = Math.max(1, Math.ceil(segLen / 3.0));
+    const hw = w * 0.5;
+    const nx = (-(by - ay) / segLen) * hw;
+    const ny = ((bx - ax) / segLen) * hw;
+    for (let k = 0; k < nSteps; k += 1) {
+      const t0 = k / nSteps;
+      const t1 = (k + 1) / nSteps;
+      const x0 = ax + (bx - ax) * t0;
+      const y0 = ay + (by - ay) * t0;
+      const x1 = ax + (bx - ax) * t1;
+      const y1 = ay + (by - ay) * t1;
+      const mx = (x0 + x1) * 0.5;
+      const my = (y0 + y1) * 0.5;
+      if (
+        !openPiazzaClear(x0 - nx, y0 - ny) ||
+        !openPiazzaClear(x0 + nx, y0 + ny) ||
+        !openPiazzaClear(x1 - nx, y1 - ny) ||
+        !openPiazzaClear(x1 + nx, y1 + ny) ||
+        !openPiazzaClear(mx, my)
+      ) {
+        continue;
+      }
+      ribbonPolyline(coverBuilder, [x0, y0, x1, y1], w, (x, y) => elevationAt(x, y) + 0.015, istrianBand, 0.15);
+    }
   };
-  // Longitudinal white marble runners + transverse geometric bay frames across the main Piazza expanse
+  // Longitudinal white Istrian marble runners + transverse bay frames strictly inside open Piazza San Marco
   for (const vOff of [-22, -11, 0, 11, 22]) {
-    addPiazzaBand(-62, vOff, 48, vOff, Math.abs(vOff) === 22 ? 1.05 : 0.78);
+    addPiazzaBand(-76, vOff, 86, vOff, Math.abs(vOff) === 22 ? 0.98 : 0.76);
   }
-  for (let uOff = -62; uOff <= 48; uOff += 11) {
-    addPiazzaBand(uOff, -22, uOff, 22, 0.72);
+  for (let uOff = -72; uOff <= 84; uOff += 12) {
+    addPiazzaBand(uOff, -24, uOff, 24, 0.72);
   }
 
   const coverMat = outsideCanals(
@@ -390,5 +463,9 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   polesMesh.name = 'venice-bricole-and-poles';
   group.add(polesMesh);
 
-  return { group, passerelleMesh };
+  return {
+    group,
+    passerelleMesh,
+    opaqueOccluders: [slabMesh, coverMesh, parkMesh, wallMesh, passerelleMesh, polesMesh],
+  };
 }

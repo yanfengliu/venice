@@ -1,7 +1,7 @@
 // Sestiere classification and realistic Venetian ground elevation above ZMPS (Zero Mareografico di Punta della Salute).
 // Piazza San Marco (~0.82 m) is Venice's lowest basin and floods first during Acqua Alta.
 
-import { project } from './geo.ts';
+import { closestOnSegment, pointInFlatRing, project } from './geo.ts';
 import type { SestiereId } from './layout.ts';
 
 export interface SestiereMeta {
@@ -44,7 +44,6 @@ export const SESTIERI: readonly SestiereMeta[] = [
 
 export const SESTIERE_BY_ID: ReadonlyMap<SestiereId, SestiereMeta> = new Map(SESTIERI.map((s) => [s.id, s]));
 
-const SAN_MARCO_XY = p(45.4342, 12.3385);
 const RIALTO_XY = p(45.4380, 12.3359);
 const ACCADEMIA_XY = p(45.4317, 12.3289);
 const SANTA_LUCIA_XY = p(45.4411, 12.3210);
@@ -72,34 +71,48 @@ export function sestiereAt(x: number, y: number): SestiereId {
   return 'san-polo';
 }
 
+/** Canonical simplified OSM polygon of Piazza San Marco (way 172349507) + Piazzetta San Marco down to the Molo. */
+export const PIAZZA_SAN_MARCO_RING: readonly number[] = [
+  521.9, -397.5, 518.6, -389.1, 506.9, -393.2, 502.6, -381.3, 523.5, -372.7,
+  522.1, -369.2, 540.4, -361.5, 525.8, -314.1, 557.7, -303.9, 556.3, -299.2,
+  561.5, -297.7, 560.9, -295.4, 572.8, -293.6, 574.2, -291.5, 564.9, -268.4,
+  558.6, -270.9, 559.4, -272.9, 548.0, -279.7, 548.9, -281.6, 514.4, -301.1,
+  513.2, -305.4, 363.1, -397.6, 382.9, -451.9,
+];
+
+function distToPiazzaRing(x: number, y: number): number {
+  if (x >= 362 && x <= 576 && y >= -453 && y <= -267 && pointInFlatRing(x, y, PIAZZA_SAN_MARCO_RING)) {
+    return 0;
+  }
+  let best = Infinity;
+  const r = PIAZZA_SAN_MARCO_RING;
+  for (let i = 0; i < r.length; i += 2) {
+    const j = (i + 2) % r.length;
+    const d = closestOnSegment([x, y], [r[i], r[i + 1]], [r[j], r[j + 1]]).distance;
+    if (d < best) best = d;
+  }
+  return best;
+}
+
 /**
  * Ground pavement elevation above ZMPS (metres) at (x, y).
  * Reflects Venice's real topography:
- * - Piazza San Marco & Molo: 0.80–0.88 m (floods first in Acqua Alta)
+ * - Piazza San Marco & Piazzetta: 0.82 m (floods completely below +0.85 m during Acqua Alta)
  * - Rialto Mercato / Riva del Vin: 0.96–1.08 m
  * - Low Cannaregio / San Polo / Dorsoduro riva: 1.05–1.20 m
  * - Castello, Giudecca, Piazzale Roma, Santa Lucia: 1.25–1.45 m
  */
 export function elevationAt(x: number, y: number): number {
-  const dSanMarco = Math.hypot(x - SAN_MARCO_XY[0], y - SAN_MARCO_XY[1]);
+  // Piazza San Marco + Piazzetta San Marco flat low basin (+0.82 m ZMPS across the entire mapped OSM Piazza
+  // plus a 24 m rim so every triangulated island/campo/marble facet over the exposed square floods below +0.85 m, F14).
+  const dPiazza = x > 140 && x < 790 && y > -680 && y < -60 ? distToPiazzaRing(x, y) : Infinity;
+  if (dPiazza <= 24) return 0.82;
+
   const dRialto = Math.hypot(x - RIALTO_XY[0], y - RIALTO_XY[1]);
   const dAccademia = Math.hypot(x - ACCADEMIA_XY[0], y - ACCADEMIA_XY[1]);
   const dRail = Math.hypot(x - SANTA_LUCIA_XY[0], y - SANTA_LUCIA_XY[1]);
 
   let elev = 1.22;
-  // Piazza San Marco bowl: real Venetian flat low basin (~0.81-0.83 m ZMPS across the entire Piazza floor
-  // from Ala Napoleonica to Basilica & Piazzetta) so Acqua Alta floods the whole piazza & marble grid below +0.85 m (F14)
-  const smPiazza = p(45.43416, 12.3379);
-  const smU = (x - smPiazza[0]) * Math.cos(0.07) + (y - smPiazza[1]) * Math.sin(0.07);
-  const smV = -(x - smPiazza[0]) * Math.sin(0.07) + (y - smPiazza[1]) * Math.cos(0.07);
-  const dPiazzaFloor = Math.hypot(Math.max(0, Math.abs(smU) - 66), Math.max(0, Math.abs(smV) - 28));
-  if (dPiazzaFloor < 210) {
-    const t = 1 - dPiazzaFloor / 210;
-    elev -= 0.41 * t * t;
-  } else if (dSanMarco < 260) {
-    const t = 1 - dSanMarco / 260;
-    elev -= 0.40 * t * t;
-  }
   // Rialto waterfront depression
   if (dRialto < 180) {
     const t = 1 - dRialto / 180;
@@ -118,6 +131,13 @@ export function elevationAt(x: number, y: number): number {
   const s = sestiereAt(x, y);
   if (s === 'castello' || s === 'giudecca' || s === 'tronchetto') elev += 0.12;
   if (s === 'san-giorgio') elev += 0.16;
+
+  // Smooth blend from the +0.82 m Piazza San Marco basin rim outward over 190 m
+  if (dPiazza < 214) {
+    const u = (dPiazza - 24) / 190;
+    const blend = u * u * (3 - 2 * u);
+    elev = 0.82 + (elev - 0.82) * blend;
+  }
   return Math.round(Math.max(0.80, Math.min(1.55, elev)) * 100) / 100;
 }
 

@@ -1,6 +1,8 @@
 // Screen-space picking for Venetian vessels, pedestrians/porters and businesses.
 
 import * as THREE from 'three';
+import { pointInFlatRing } from '../shared/geo.ts';
+import type { Land, Layout } from '../shared/layout.ts';
 import { elevationAt } from '../shared/sestieri.ts';
 import { CONFIG } from '../sim/config.ts';
 import type { Sim } from '../sim/sim.ts';
@@ -36,6 +38,90 @@ export function screenOf(
   };
 }
 
+interface CutoutBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  outer: readonly number[];
+  holes: readonly (readonly number[])[];
+}
+
+const CUTOUT_CACHE = new WeakMap<Land, readonly CutoutBox[]>();
+
+function cutoutBoxesFor(land: Land): readonly CutoutBox[] {
+  let cached = CUTOUT_CACHE.get(land);
+  if (!cached) {
+    cached = land.canalCutouts.map((c) => {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < c.outer.length; i += 2) {
+        if (c.outer[i] < x0) x0 = c.outer[i];
+        if (c.outer[i] > x1) x1 = c.outer[i];
+        if (c.outer[i + 1] < y0) y0 = c.outer[i + 1];
+        if (c.outer[i + 1] > y1) y1 = c.outer[i + 1];
+      }
+      return { x0, y0, x1, y1, outer: c.outer, holes: c.holes ?? [] };
+    });
+    CUTOUT_CACHE.set(land, cached);
+  }
+  return cached;
+}
+
+function isInsideCanalCutout(x: number, y: number, land: Land): boolean {
+  const boxes = cutoutBoxesFor(land);
+  for (let i = 0; i < boxes.length; i += 1) {
+    const b = boxes[i];
+    if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) continue;
+    if (!pointInFlatRing(x, y, b.outer)) continue;
+    if (b.holes.some((h) => pointInFlatRing(x, y, h))) continue;
+    return true;
+  }
+  return false;
+}
+
+function isObjectVisible(obj: THREE.Object3D): boolean {
+  let cur: THREE.Object3D | null = obj;
+  while (cur) {
+    if (!cur.visible) return false;
+    cur = cur.parent;
+  }
+  return true;
+}
+
+function isCanalStencilledMesh(obj: THREE.Object3D): boolean {
+  if (!(obj instanceof THREE.Mesh)) return false;
+  const mat = obj.material;
+  if (Array.isArray(mat)) return mat.some((m) => m.stencilFunc === THREE.EqualStencilFunc);
+  return mat.stencilFunc === THREE.EqualStencilFunc;
+}
+
+/** Exact foreground opaque occluder hit distance along `rc`, respecting hidden meshes (e.g. stowed passerelle),
+ *  InstancedMesh bounding spheres (e.g. café parasols / stalls), and GPU canal-cutout stencils on island slabs (F22). */
+export function firstOpaqueOccluderDist(
+  rc: THREE.Raycaster,
+  occluders: readonly THREE.Object3D[],
+  layout?: Layout,
+): number {
+  if (occluders.length === 0) return Infinity;
+  for (let i = 0; i < occluders.length; i += 1) {
+    occluders[i].traverse((obj) => {
+      if (obj instanceof THREE.InstancedMesh && obj.count > 0 && !obj.boundingSphere) {
+        obj.computeBoundingSphere();
+      }
+    });
+  }
+  const hits = rc.intersectObjects(occluders as THREE.Object3D[], true);
+  for (let i = 0; i < hits.length; i += 1) {
+    const hit = hits[i];
+    if (!isObjectVisible(hit.object)) continue;
+    if (layout && isCanalStencilledMesh(hit.object)) {
+      if (isInsideCanalCutout(hit.point.x, -hit.point.z, layout.land)) continue;
+    }
+    return hit.distance;
+  }
+  return Infinity;
+}
+
 function isOccluded(
   camera: THREE.PerspectiveCamera,
   tx: number,
@@ -43,6 +129,7 @@ function isOccluded(
   th: number,
   occluders: THREE.Object3D[],
   marginM: number,
+  layout?: Layout,
 ): boolean {
   if (occluders.length === 0) return false;
   worldPt.set(tx, th, -ty);
@@ -53,8 +140,7 @@ function isOccluded(
   losRaycaster.set(camera.position, losDir);
   losRaycaster.near = 0.5;
   losRaycaster.far = dist - marginM;
-  const hits = losRaycaster.intersectObjects(occluders, true);
-  return hits.length > 0;
+  return firstOpaqueOccluderDist(losRaycaster, occluders, layout) < Infinity;
 }
 
 export function pickEntity(
@@ -76,12 +162,9 @@ export function pickEntity(
   raycaster.far = 20_000;
   clickOrigin.copy(raycaster.ray.origin);
   clickDir.copy(raycaster.ray.direction);
-  // Measure scene occlusion along the actual click ray so roofs/walls block hidden boats/people behind them
-  let rayOccluderDist = Infinity;
-  if (occluders.length > 0) {
-    const hits = raycaster.intersectObjects(occluders, true);
-    if (hits.length > 0) rayOccluderDist = hits[0].distance;
-  }
+  // Measure exact foreground opaque occlusion along the click ray (buildings, bridges, pontoons,
+  // dry island paving outside canal stencils, trees, and street furniture like café parasols/stalls, F22!)
+  const rayOccluderDist = firstOpaqueOccluderDist(raycaster, occluders, sim.layout);
 
   let best: Selection | null = null;
   let bestDist = 30;
@@ -185,7 +268,7 @@ export function pickEntity(
       // building/bridge/pontoon façade (`rayOccluderDist === Infinity`) and did NOT intersect an occluded
       // vessel behind a façade (`exactHitDistByVessel.size === 0`), and vessel LOS is unoccluded (F22)!
       if (rayOccluderDist < Infinity || exactHitDistByVessel.size > 0) continue;
-      if (isOccluded(camera, v.x, v.y, h, occluders, 0.08)) continue;
+      if (isOccluded(camera, v.x, v.y, h, occluders, 0.08, sim.layout)) continue;
     }
     if (d < bestDist || camDist < bestCamDist) {
       bestDist = d;
@@ -232,7 +315,7 @@ export function pickEntity(
       // Never accept a distant screen-space near-miss when the click ray actually struck an opaque building/bridge façade (F22)!
       if (rayOccluderDist < Infinity || exactHitDistByVessel.size > 0) continue;
     }
-    if (isOccluded(camera, person.x, person.y, h, occluders, 0.5)) continue;
+    if (isOccluded(camera, person.x, person.y, h, occluders, 0.5, sim.layout)) continue;
     bestDist = d;
     bestCamDist = camDist;
     best = { kind: 'person', id: person.id };

@@ -30,7 +30,7 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
   const group = new THREE.Group();
   group.name = 'venice-world';
 
-  const ground = buildGround(layout.land, layout.canals);
+  const ground = buildGround(layout.land, layout.canals, layout.buildings);
   const buildings = buildBuildings(layout.buildings);
   const bridges = buildBridgesAndRails(layout.streets);
   const props = buildProps(layout.canals, layout.places, layout.land, layout.buildings);
@@ -40,7 +40,7 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
 
   return {
     group,
-    occluders: [buildings.group, bridges, props.pontoons],
+    occluders: [...ground.opaqueOccluders, buildings.group, bridges, props.pontoons, props.treesMesh, props.moseGates],
     update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes): void {
       const nightStrength = Math.max(0, Math.min(1, 1 - day * 1.15 + golden * 0.35));
       // Warm Venetian palazzo window lights & gentle Palazzo Ducale floodlight fade in at night

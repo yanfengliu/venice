@@ -20,7 +20,7 @@ import { SPEEDS, createHud, type Speed } from '../ui/hud.ts';
 import { createInspectorPanel } from '../ui/inspector.ts';
 import { createMapPanel } from '../ui/map.ts';
 import { createOpsPanel } from '../ui/ops.ts';
-import { pickEntity, positionOfSelection, screenOf, type Selection } from './inspect.ts';
+import { firstOpaqueOccluderDist, pickEntity, positionOfSelection, screenOf, type Selection } from './inspect.ts';
 import { loadLayout } from './layout-loader.ts';
 import { PRESETS, presetById } from './presets.ts';
 
@@ -80,6 +80,7 @@ async function start(): Promise<void> {
 
   const world = buildStaticWorld(layout);
   const streetLife = buildStreetLife(layout, models);
+  const pickOccluders: THREE.Object3D[] = [...world.occluders, streetLife.group];
   const vesselLayer = new VesselLayer(models);
   const peopleLayer = new PeopleLayer(models, layout);
   const birdsLayer = new BirdsLayer();
@@ -98,7 +99,14 @@ async function start(): Promise<void> {
   const createSimAt = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode, feeEur?: number): Sim => {
     const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
     const fresh = new Sim(layout, { seed, startTime: startAt, weather: weatherId, moseMode: mose, accessFeeEur: feeEur });
-    fresh.warmUp(WARM_UP_S);
+    fresh.warmUp(WARM_UP_S - 1);
+    // Seed prev-tick render snapshot right before the final warm-up step so frame 0 opens mid-stride at 60 FPS!
+    vesselLayer.resetInterpolation();
+    peopleLayer.resetInterpolation();
+    peopleLayer.update(fresh.people.people, 0, fresh.tide.passerelleDeployed, 1);
+    vesselLayer.capturePrev(fresh.marine.vessels);
+    peopleLayer.capturePrev();
+    fresh.step();
     return fresh;
   };
 
@@ -118,15 +126,21 @@ async function start(): Promise<void> {
   let animSeconds = 0;
   let fpsSmoothed = 60;
 
+  const renderedSelectionPos = (sel: Selection): { x: number; y: number; h: number } | null => {
+    if (sel.kind === 'vessel') return vesselLayer.renderedPositionOf(sel.id) ?? positionOfSelection(sim, sel);
+    if (sel.kind === 'person') return peopleLayer.renderedPositionOf(sel.id) ?? positionOfSelection(sim, sel);
+    return positionOfSelection(sim, sel);
+  };
+
   const selectAndFrame = (next: Selection | null, follow = false): void => {
     selection = next;
     if (!next) {
       camera.follow(null);
       return;
     }
-    const p = positionOfSelection(sim, next);
+    const p = renderedSelectionPos(next);
     if (follow && next.kind !== 'business') {
-      camera.follow(() => (selection ? positionOfSelection(sim, selection) : null), next.kind === 'vessel' ? 120 : 65);
+      camera.follow(() => (selection ? renderedSelectionPos(selection) : null), next.kind === 'vessel' ? 120 : 65);
     } else if (p) {
       camera.setView({ x: p.x, y: p.y, h: p.h, distance: next.kind === 'business' ? 160 : 130, tilt: 32, bearing: camera.view().bearing }, false);
     }
@@ -155,9 +169,9 @@ async function start(): Promise<void> {
       sim.setHeadwayMode(hw);
       sim.setSpeedEnforcement(enf);
       if (reg) sim.setRegattaClosure(true);
+      owed = 0;
       selection = null;
       camera.follow(null);
-      owed = 0;
     },
     onPreset(id): void {
       activePreset = id;
@@ -193,7 +207,7 @@ async function start(): Promise<void> {
     () => {
       if (!selection || selection.kind === 'business') return;
       if (camera.isFollowing) camera.follow(null);
-      else camera.follow(() => (selection ? positionOfSelection(sim, selection) : null), selection.kind === 'vessel' ? 120 : 65);
+      else camera.follow(() => (selection ? renderedSelectionPos(selection) : null), selection.kind === 'vessel' ? 120 : 65);
     },
     () => selectAndFrame(null),
   );
@@ -208,7 +222,7 @@ async function start(): Promise<void> {
       clientY,
       canvas.clientWidth,
       canvas.clientHeight,
-      world.occluders,
+      pickOccluders,
       vesselLayer.group,
       peopleLayer.group,
     );
@@ -243,7 +257,7 @@ async function start(): Promise<void> {
     } else if (k === 'f') {
       if (selection && selection.kind !== 'business') {
         if (camera.isFollowing) camera.follow(null);
-        else camera.follow(() => (selection ? positionOfSelection(sim, selection) : null), selection.kind === 'vessel' ? 120 : 65);
+        else camera.follow(() => (selection ? renderedSelectionPos(selection) : null), selection.kind === 'vessel' ? 120 : 65);
       }
     } else if (k === 'escape') {
       if (selection) selectAndFrame(null);
@@ -293,6 +307,9 @@ async function start(): Promise<void> {
     const secs = Math.max(0, ms / 1000);
     sim.run(secs);
     animSeconds += secs;
+    owed = 0;
+    vesselLayer.resetInterpolation();
+    peopleLayer.resetInterpolation();
     stage.renderer.shadowMap.needsUpdate = true;
   };
   window.__venice = {
@@ -323,7 +340,7 @@ async function start(): Promise<void> {
       if (dist < 1) return true;
       dir.multiplyScalar(1 / dist);
       const rc = new THREE.Raycaster(stage.camera.position, dir, 0.5, dist - 0.5);
-      return rc.intersectObjects(world.occluders, true).length === 0;
+      return firstOpaqueOccluderDist(rc, pickOccluders, layout) === Infinity;
     },
     renderInfo: () => ({
       frame: stage.renderer.info.render.frame,
@@ -342,7 +359,7 @@ async function start(): Promise<void> {
         clientY,
         canvas.clientWidth,
         canvas.clientHeight,
-        world.occluders,
+        pickOccluders,
         vesselLayer.group,
         peopleLayer.group,
       ),
@@ -361,6 +378,12 @@ async function start(): Promise<void> {
       owed += dt * speed;
       const maxSteps = 120;
       let ran = 0;
+      if (owed >= CONFIG.dt) {
+        // Snapshot right before advancing sim steps so 60 FPS sub-tick interpolation glides smoothly
+        // without double-updating 1,600+ crowd instances inside a single 60x fast-forward frame (R22).
+        vesselLayer.capturePrev(sim.marine.vessels);
+        peopleLayer.capturePrev();
+      }
       while (owed >= CONFIG.dt && ran < maxSteps) {
         sim.step();
         owed -= CONFIG.dt;
@@ -372,12 +395,13 @@ async function start(): Promise<void> {
       animSeconds += dt * 0.25;
     }
 
+    const interpAlpha = speed > 0 ? Math.min(1, Math.max(0, owed / CONFIG.dt)) : 1;
     camera.update(dt);
     const v = camera.view();
     stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, dt);
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
-    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera);
-    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed);
+    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera, interpAlpha);
+    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha);
     streetLife.update(sim.tide.lagoonLevelM);
     birdsLayer.update(animSeconds, stage.day);
     world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);

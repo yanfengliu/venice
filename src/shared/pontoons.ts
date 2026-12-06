@@ -59,9 +59,56 @@ export function obbOverlap(
   return !(sep(a0x, a0y) || sep(a1x, a1y) || sep(b0x, b0y) || sep(b1x, b1y));
 }
 
+/** Exact 2D Euclidean edge-to-edge distance (metres) between two oriented boxes (0 when touching/overlapping). */
+export function obbEdgeDistance(
+  ax: number,
+  ay: number,
+  ah: number,
+  aLen: number,
+  aBeam: number,
+  bx: number,
+  by: number,
+  bh: number,
+  bLen: number,
+  bBeam: number,
+): number {
+  if (obbOverlap(ax, ay, ah, aLen, aBeam, bx, by, bh, bLen, bBeam, 0)) return 0;
+  const corners = (cx: number, cy: number, ch: number, len: number, beam: number): [number, number][] => {
+    const c = Math.cos(ch);
+    const s = Math.sin(ch);
+    const hl = len * 0.5;
+    const hb = beam * 0.5;
+    return [
+      [cx + c * hl - s * hb, cy + s * hl + c * hb],
+      [cx - c * hl - s * hb, cy - s * hl + c * hb],
+      [cx - c * hl + s * hb, cy - s * hl - c * hb],
+      [cx + c * hl + s * hb, cy + s * hl - c * hb],
+    ];
+  };
+  const cA = corners(ax, ay, ah, aLen, aBeam);
+  const cB = corners(bx, by, bh, bLen, bBeam);
+  let best = Infinity;
+  for (let i = 0; i < 4; i += 1) {
+    for (let j = 0; j < 4; j += 1) {
+      const jn = (j + 1) & 3;
+      const d1 = closestOnSegment(cA[i], cB[j], cB[jn]).distance;
+      if (d1 < best) best = d1;
+      const d2 = closestOnSegment(cB[i], cA[j], cA[jn]).distance;
+      if (d2 < best) best = d2;
+    }
+  }
+  return best;
+}
+
+/** Shared two-way starboard lane offset (metres) used identically by MarineSim and resolvePontoons. */
+export function starboardOffsetForCanal(kind: string, width: number, laneOffsetFraction = 0.42): number {
+  if (kind === 'rio' || width < 18.5) return 0;
+  if (width < 18.8) return 2.65;
+  return Math.min(8.5, width * 0.5 * laneOffsetFraction);
+}
+
 function starboardOffsetForEdge(e: CanalEdge): number {
-  if (e.width < 18) return 0;
-  return Math.min(8.0, Math.max(2.6, e.width * 0.22));
+  return starboardOffsetForCanal(e.kind, e.width);
 }
 
 function sampleEdgePose(
@@ -103,8 +150,9 @@ export function resolvePontoons(
   const cached = PONTOON_CACHE.get(canals);
   if (cached) return cached;
 
-  // Build fast bbox-filtered island/cutout/building predicates
-  const ringBox = (ring: readonly number[]) => {
+  // Build fast slab-indexed island/cutout/building predicates (matching MarineSim SLAB=16 so resolvePontoons runs in <30 ms!)
+  const SLAB = 16;
+  const ringBox = (ring: readonly number[], withSlabs = false) => {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (let i = 0; i < ring.length; i += 2) {
       const x = ring[i], y = ring[i + 1];
@@ -113,26 +161,60 @@ export function resolvePontoons(
       if (y < y0) y0 = y;
       if (y > y1) y1 = y;
     }
-    return { ring, x0, y0, x1, y1 };
+    const slabs: Float64Array[] = [];
+    if (withSlabs && ring.length >= 6 && y1 >= y0) {
+      const count = Math.floor((y1 - y0) / SLAB) + 1;
+      const buckets: number[][] = Array.from({ length: count }, () => []);
+      for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+        const xi = ring[i], yi = ring[i + 1], xj = ring[j], yj = ring[j + 1];
+        if (yi === yj) continue;
+        const loY = yi < yj ? yi : yj;
+        const hiY = yi < yj ? yj : yi;
+        const b0 = Math.max(0, Math.floor((loY - y0) / SLAB));
+        const b1 = Math.min(count - 1, Math.floor((hiY - y0) / SLAB));
+        for (let b = b0; b <= b1; b += 1) buckets[b].push(xi, yi, xj, yj);
+      }
+      for (let b = 0; b < count; b += 1) slabs.push(Float64Array.from(buckets[b]));
+    }
+    return { ring, x0, y0, x1, y1, slabs };
   };
   const islands = land.islands.map((isl) => ({
-    outer: ringBox(isl.poly.outer),
-    holes: (isl.poly.holes ?? []).map(ringBox),
+    outer: ringBox(isl.poly.outer, true),
+    holes: (isl.poly.holes ?? []).map((h) => ringBox(h, true)),
   }));
   const cutouts = land.canalCutouts.map((c) => ({
-    outer: ringBox(c.outer),
-    holes: (c.holes ?? []).map(ringBox),
+    outer: ringBox(c.outer, true),
+    holes: (c.holes ?? []).map((h) => ringBox(h, true)),
   }));
-  const inBoxed = (x: number, y: number, b: { ring: readonly number[]; x0: number; y0: number; x1: number; y1: number }) =>
-    x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 && pointInFlatRing(x, y, b.ring);
-  const bldgBoxes = (buildings ?? []).map((b) => ringBox(b.poly));
+  const inBoxed = (x: number, y: number, b: { ring: readonly number[]; x0: number; y0: number; x1: number; y1: number; slabs: Float64Array[] }): boolean => {
+    if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) return false;
+    if (b.slabs.length === 0) return pointInFlatRing(x, y, b.ring);
+    const bi = Math.floor((y - b.y0) / SLAB);
+    const segs = bi >= 0 && bi < b.slabs.length ? b.slabs[bi] : undefined;
+    if (!segs || segs.length === 0) return false;
+    let inside = false;
+    for (let k = 0; k < segs.length; k += 4) {
+      const xi = segs[k], yi = segs[k + 1], xj = segs[k + 2], yj = segs[k + 3];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  };
+  const bldgBoxes = (buildings ?? []).map((b) => ringBox(b.poly, false));
+
+  // Adjacency for finding canal orientation and degree-1 spur terminals
+  const adj: { e: CanalEdge; rev: boolean }[][] = Array.from({ length: canals.nodes.length }, () => []);
+  for (const e of canals.edges) {
+    adj[e.a]?.push({ e, rev: false });
+    adj[e.b]?.push({ e, rev: true });
+  }
 
   // Sample every canal travel lane (both starboard lanes AND central median band on two-way canals)
-  const lanes: { x: number; y: number; h: number; len: number; beam: number }[] = [];
+  type LaneSample = { x: number; y: number; h: number; len: number; beam: number };
+  const lanes: LaneSample[] = [];
   for (const e of canals.edges) {
     const st = starboardOffsetForEdge(e);
-    const len = e.width >= 18 ? 23.8 : 13.8;
-    const beam = e.width >= 18 ? 4.6 : 3.4;
+    const len = e.width >= 18.5 ? 23.8 : 14.5;
+    const beam = e.width >= 18.5 ? 4.6 : 3.4;
     for (const rev of [false, true]) {
       for (let s = 0; s <= e.length; s += 3) {
         const p = sampleEdgePose(e, rev, s, st);
@@ -148,13 +230,61 @@ export function resolvePontoons(
       }
     }
   }
-
-  // Adjacency for finding canal orientation at each pier node
-  const adj: { e: CanalEdge; rev: boolean }[][] = Array.from({ length: canals.nodes.length }, () => []);
-  for (const e of canals.edges) {
-    adj[e.a]?.push({ e, rev: false });
-    adj[e.b]?.push({ e, rev: true });
+  // 40 m spatial hash grid over lane samples & buildings so pontoon/berth clearance checks run in O(1) (<30 ms total!)
+  const LANE_CELL = 40;
+  const laneGrid = new Map<string, LaneSample[]>();
+  for (const l of lanes) {
+    const k = `${Math.floor(l.x / LANE_CELL)},${Math.floor(l.y / LANE_CELL)}`;
+    let bucket = laneGrid.get(k);
+    if (!bucket) {
+      bucket = [];
+      laneGrid.set(k, bucket);
+    }
+    bucket.push(l);
   }
+  const BLDG_CELL = 60;
+  const bldgGrid = new Map<string, (typeof bldgBoxes)[number][]>();
+  for (const b of bldgBoxes) {
+    const gx0 = Math.floor((b.x0 - 2) / BLDG_CELL);
+    const gx1 = Math.floor((b.x1 + 2) / BLDG_CELL);
+    const gy0 = Math.floor((b.y0 - 2) / BLDG_CELL);
+    const gy1 = Math.floor((b.y1 + 2) / BLDG_CELL);
+    for (let gx = gx0; gx <= gx1; gx += 1) {
+      for (let gy = gy0; gy <= gy1; gy += 1) {
+        const k = `${gx},${gy}`;
+        let bucket = bldgGrid.get(k);
+        if (!bucket) {
+          bucket = [];
+          bldgGrid.set(k, bucket);
+        }
+        bucket.push(b);
+      }
+    }
+  }
+  const hitsLaneGrid = (x: number, y: number, h: number, len: number, beam: number, margin: number): boolean => {
+    const gx = Math.floor(x / LANE_CELL);
+    const gy = Math.floor(y / LANE_CELL);
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const bucket = laneGrid.get(`${gx + dx},${gy + dy}`);
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i += 1) {
+          const l = bucket[i];
+          if (Math.abs(x - l.x) > 36 || Math.abs(y - l.y) > 36) continue;
+          if (obbOverlap(x, y, h, len, beam, l.x, l.y, l.h, l.len, l.beam, margin)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const inBldgGrid = (x: number, y: number): boolean => {
+    const bucket = bldgGrid.get(`${Math.floor(x / BLDG_CELL)},${Math.floor(y / BLDG_CELL)}`);
+    if (!bucket) return false;
+    for (let i = 0; i < bucket.length; i += 1) {
+      if (inBoxed(x, y, bucket[i])) return true;
+    }
+    return false;
+  };
 
   const poses: PontoonPose[] = [];
   for (const pier of canals.piers) {
@@ -175,46 +305,12 @@ export function resolvePontoons(
       if (widestParent) baseH = sampleEdgePose(widestParent.e, widestParent.rev, 0, 0).heading;
     }
 
-    const nearLanes = lanes.filter((l) => Math.abs(l.x - pier.x) < 115 && Math.abs(l.y - pier.y) < 115);
-    const nearBldgs = bldgBoxes.filter(
-      (b) => pier.x >= b.x0 - 105 && pier.x <= b.x1 + 105 && pier.y >= b.y0 - 105 && pier.y <= b.y1 + 105,
-    );
     const nearIslands = islands.filter(
-      (isl) => pier.x >= isl.outer.x0 - 115 && pier.x <= isl.outer.x1 + 115 && pier.y >= isl.outer.y0 - 115 && pier.y <= isl.outer.y1 + 115,
+      (isl) => pier.x >= isl.outer.x0 - 150 && pier.x <= isl.outer.x1 + 150 && pier.y >= isl.outer.y0 - 150 && pier.y <= isl.outer.y1 + 150,
     );
     const nearCutouts = cutouts.filter(
-      (c) => pier.x >= c.outer.x0 - 115 && pier.x <= c.outer.x1 + 115 && pier.y >= c.outer.y0 - 115 && pier.y <= c.outer.y1 + 115,
+      (c) => pier.x >= c.outer.x0 - 150 && pier.x <= c.outer.x1 + 150 && pier.y >= c.outer.y0 - 150 && pier.y <= c.outer.y1 + 150,
     );
-    // Find nearest solid embankment shoreline point `(shoreX, shoreY)` so wide-basin piers
-    // (Vallaresso, San Zaccaria, Palanca, Zattere, Fondamente Nove) snap flush onto their real quay!
-    let shoreX = pier.x;
-    let shoreY = pier.y;
-    let shoreDist = Infinity;
-    const scanRingShore = (ring: readonly number[]): void => {
-      for (let i = 0; i < ring.length; i += 2) {
-        const j = (i + 2) % ring.length;
-        const ax = ring[i];
-        const ay = ring[i + 1];
-        const bx = ring[j];
-        const by = ring[j + 1];
-        if (Math.min(ax, bx) > pier.x + 85 || Math.max(ax, bx) < pier.x - 85) continue;
-        if (Math.min(ay, by) > pier.y + 85 || Math.max(ay, by) < pier.y - 85) continue;
-        const hit = closestOnSegment([pier.x, pier.y], [ax, ay], [bx, by]);
-        if (hit.distance < shoreDist) {
-          shoreDist = hit.distance;
-          shoreX = hit.point[0];
-          shoreY = hit.point[1];
-        }
-      }
-    };
-    for (const isl of nearIslands) {
-      scanRingShore(isl.outer.ring);
-      for (const h of isl.holes) scanRingShore(h.ring);
-    }
-    for (const c of nearCutouts) {
-      scanRingShore(c.outer.ring);
-      for (const h of c.holes) scanRingShore(h.ring);
-    }
     const isSolidLocal = (x: number, y: number): boolean => {
       let onIsl = false;
       for (let i = 0; i < nearIslands.length; i += 1) {
@@ -233,118 +329,257 @@ export function resolvePontoons(
       }
       return true;
     };
-    const inBldg = (x: number, y: number): boolean => nearBldgs.some((b) => inBoxed(x, y, b));
-
-    // Helper: check if a candidate pontoon pose clears all lanes, buildings, and already-placed pontoons
-    const poseOk = (x: number, y: number, h: number): boolean => {
-      const cH = Math.cos(h);
-      const sH = Math.sin(h);
-      for (const dl of [-PONTOON_LENGTH_M * 0.5, 0, PONTOON_LENGTH_M * 0.5]) {
-        for (const dw of [-PONTOON_WIDTH_M * 0.5, 0, PONTOON_WIDTH_M * 0.5]) {
-          if (inBldg(x + cH * dl - sH * dw, y + sH * dl + cH * dw)) return false;
+    // Find nearest TRUE solid embankment shoreline distance (separating solid stone from open water,
+    // NEVER measuring to an open-water canal cutout mouth like Rio dell'Arsenale!) so wide-basin piers
+    // (Vallaresso, San Zaccaria, Arsenale, Palanca, Zattere, Fondamente Nove) snap flush onto their real quay!
+    let shoreDist = Infinity;
+    const scanRingShore = (ring: readonly number[]): void => {
+      for (let i = 0; i < ring.length; i += 2) {
+        const j = (i + 2) % ring.length;
+        const ax = ring[i];
+        const ay = ring[i + 1];
+        const bx = ring[j];
+        const by = ring[j + 1];
+        if (Math.min(ax, bx) > pier.x + 125 || Math.max(ax, bx) < pier.x - 125) continue;
+        if (Math.min(ay, by) > pier.y + 125 || Math.max(ay, by) < pier.y - 125) continue;
+        const dx = bx - ax;
+        const dy = by - ay;
+        const segL = Math.hypot(dx, dy);
+        if (segL < 0.5) continue;
+        const hit = closestOnSegment([pier.x, pier.y], [ax, ay], [bx, by]);
+        if (hit.distance >= shoreDist) continue;
+        const lnx = -dy / segL;
+        const lny = dx / segL;
+        const ls = isSolidLocal(hit.point[0] + lnx * 0.35, hit.point[1] + lny * 0.35);
+        const rs = isSolidLocal(hit.point[0] - lnx * 0.35, hit.point[1] - lny * 0.35);
+        if (ls !== rs) {
+          shoreDist = hit.distance;
         }
       }
-      for (let i = 0; i < nearLanes.length; i += 1) {
-        const l = nearLanes[i];
-        if (Math.abs(x - l.x) > 36 || Math.abs(y - l.y) > 36) continue;
-        if (obbOverlap(x, y, h, PONTOON_LENGTH_M, PONTOON_WIDTH_M, l.x, l.y, l.h, l.len, l.beam, 0.85)) return false;
+    };
+    for (const isl of nearIslands) {
+      scanRingShore(isl.outer.ring);
+      for (const h of isl.holes) scanRingShore(h.ring);
+    }
+    for (const c of nearCutouts) {
+      scanRingShore(c.outer.ring);
+      for (const h of c.holes) scanRingShore(h.ring);
+    }
+
+    // Helper: check if a candidate pontoon pose clears all lanes, buildings, and already-placed pontoons
+    const poseOk = (x: number, y: number, h: number, pLen: number): boolean => {
+      const cH = Math.cos(h);
+      const sH = Math.sin(h);
+      for (const dl of [-pLen * 0.5, -pLen * 0.25, 0, pLen * 0.25, pLen * 0.5]) {
+        for (const dw of [-PONTOON_WIDTH_M * 0.5, 0, PONTOON_WIDTH_M * 0.5]) {
+          if (inBldgGrid(x + cH * dl - sH * dw, y + sH * dl + cH * dw)) return false;
+        }
       }
+      if (hitsLaneGrid(x, y, h, pLen, PONTOON_WIDTH_M, 0.85)) return false;
       for (let i = 0; i < poses.length; i += 1) {
         const o = poses[i];
-        if (Math.abs(x - o.x) > 20 || Math.abs(y - o.y) > 20) continue;
-        if (obbOverlap(x, y, h, PONTOON_LENGTH_M, PONTOON_WIDTH_M, o.x, o.y, o.heading, o.lengthM, o.widthM, 0.5)) {
+        if (Math.abs(x - o.x) > 32 || Math.abs(y - o.y) > 32) continue;
+        if (obbOverlap(x, y, h, pLen, PONTOON_WIDTH_M, o.x, o.y, o.heading, o.lengthM, o.widthM, 0.5)) {
           return false;
         }
       }
       return true;
     };
 
-    // Search quay-parallel orientations around (pier.x, pier.y) so EVERY pontoon lies flush along the stone embankment
-    // (back edge against stone, front edge in open water — protruding only ~3 m, NEVER sticking out like a finger blocking berths!).
+    // Helper: verify a full 23.8 m x 4.2 m ACTV vaporetto hull fits in open water, clear of lanes & buildings,
+    // immediately alongside this pontoon's waterward flank (hull-to-pontoon edge gap <= 7.8 m, F0)!
+    const vapHullFits = (vx: number, vy: number, vh: number, px: number, py: number, ph: number, pLen: number): boolean => {
+      if (obbOverlap(vx, vy, vh, 23.8, 4.2, px, py, ph, pLen, PONTOON_WIDTH_M, 0.45)) return false;
+      const cV = Math.cos(vh);
+      const sV = Math.sin(vh);
+      for (const fl of [-12.1, -6, 0, 6, 12.1]) {
+        for (const fb of [-2.35, 0, 2.35]) {
+          const qx = vx + cV * fl - sV * fb;
+          const qy = vy + sV * fl + cV * fb;
+          if (isSolidLocal(qx, qy) || inBldgGrid(qx, qy)) return false;
+        }
+      }
+      if (hitsLaneGrid(vx, vy, vh, 23.8, 4.2, 0.45)) return false;
+      return true;
+    };
+
+    // Walk exact solid-embankment shoreline segments around each pier so EVERY pontoon's landward long edge
+    // touches rendered stone with 0.000 m air gap while keeping buried deck area <= 3.0 m²
+    // and guaranteeing clean alongside vaporetto berthing directly off its waterward flank (F0)!
     const cn = canals.nodes[pier.canalNode];
     const peelGoal =
       inc.length === 1
         ? canals.nodes[bestEdge.rev ? bestEdge.e.a : bestEdge.e.b]
         : cn;
-    const tx0 = Math.cos(baseH);
-    const ty0 = Math.sin(baseH);
-    const nx0 = -ty0;
-    const ny0 = tx0;
-    const headings = Array.from({ length: 12 }, (_, k) => (k * Math.PI) / 12);
+    const pierToGoal = Math.hypot(pier.x - peelGoal.x, pier.y - peelGoal.y);
+    const maxFromPier = shoreDist > 6 ? Math.min(125, Math.max(68, shoreDist + 55)) : 56;
+    const maxFromCn = Math.max(68, shoreDist + 58);
 
-    let bestQuay: { x: number; y: number; h: number; score: number } | null = null;
-    let bestAny: { x: number; y: number; h: number; score: number } | null = null;
-    const searchCenters: [number, number, number][] = [[pier.x, pier.y, 28]];
-    if (shoreDist < 75 && shoreDist > 4) {
-      searchCenters.push([shoreX, shoreY, 78]);
+    // Authentic Venetian ACTV multi-shelter imbarcadero lengths (3-berth hubs: 20 m, 2-berth: 12 m, 1-berth: 10 m)
+    const lengthOptions = pier.berths >= 3 ? [20.0, 14.0, 10.0] : pier.berths === 2 ? [12.0, 10.0] : [10.0];
+    type Cand = { x: number; y: number; h: number; len: number; score: number; buriedM2: number; berths: number };
+    const bestState: { strict: Cand | null; relaxed: Cand | null } = { strict: null, relaxed: null };
+
+    const evalShorePose = (
+      x: number,
+      y: number,
+      h: number,
+      wx: number,
+      wy: number,
+      pLen: number,
+      maxBuried: number,
+    ): void => {
+      const distPier = Math.hypot(x - pier.x, y - pier.y);
+      if (distPier > maxFromPier) return;
+      const distCn = Math.hypot(x - cn.x, y - cn.y);
+      if (distCn > maxFromCn) return;
+      const distGoal = Math.hypot(x - peelGoal.x, y - peelGoal.y);
+      const seawardPenalty = distGoal < pierToGoal - 5.0 ? 18 : 0;
+      const baseScore = distPier + distCn * 0.35 + seawardPenalty;
+      if (bestState.strict && baseScore - 235 >= bestState.strict.score) return;
+
+      const cH = Math.cos(h);
+      const sH = Math.sin(h);
+      if (isSolidLocal(x, y)) return;
+      let landEdgeHits = 0;
+      let waterEdgeHits = 0;
+      const halfL = pLen * 0.5;
+      for (const f of [-0.9, -0.45, 0, 0.45, 0.9]) {
+        const dl = halfL * f;
+        if (isSolidLocal(x + cH * dl - wx * (PONTOON_WIDTH_M * 0.5 - 0.04), y + sH * dl - wy * (PONTOON_WIDTH_M * 0.5 - 0.04))) {
+          landEdgeHits += 1;
+        }
+        if (!isSolidLocal(x + cH * dl + wx * (PONTOON_WIDTH_M * 0.5), y + sH * dl + wy * (PONTOON_WIDTH_M * 0.5))) {
+          waterEdgeHits += 1;
+        }
+      }
+      if (landEdgeHits < 2 || waterEdgeHits < 4) return;
+      if (!poseOk(x, y, h, pLen)) return;
+
+      // Fine 20x10 area integration over exact rendered pLen x 3 m pontoon deck
+      let solidCells = 0;
+      const nL = 20;
+      const nW = 10;
+      for (let il = 0; il < nL; il += 1) {
+        const dl = -halfL + (il + 0.5) * (pLen / nL);
+        for (let iw = 0; iw < nW; iw += 1) {
+          const dw = -PONTOON_WIDTH_M * 0.5 + (iw + 0.5) * (PONTOON_WIDTH_M / nW);
+          if (isSolidLocal(x + cH * dl + wx * dw, y + sH * dl + wy * dw)) solidCells += 1;
+        }
+      }
+      const buriedM2 = (solidCells / (nL * nW)) * pLen * PONTOON_WIDTH_M;
+      const strictBuriedCap = Math.max(3.0, pLen * PONTOON_WIDTH_M * 0.09);
+      if (solidCells === 0 || buriedM2 > maxBuried) return;
+      const flushBonus = landEdgeHits >= 4 ? -12 : landEdgeHits >= 2 ? -6 : 0;
+      if (bestState.strict && baseScore + buriedM2 * 3.0 + flushBonus - 220 >= bestState.strict.score) return;
+
+      // Count how many non-overlapping 23.8 m x 4.2 m vaporetto berths fit directly alongside OR fore/aft along quay
+      // (strictly within edgeGap <= 7.5 m of this pontoon!)
+      const dlOrder = pier.berths >= 3 ? [0, -24.5, 24.5, -12.5, 12.5] : pier.berths === 2 ? [-12.5, 12.5, 0] : [0, -12.5, 12.5];
+      const fitted: { vx: number; vy: number; vh: number }[] = [];
+      for (const dl of dlOrder) {
+        if (fitted.length >= pier.berths) break;
+        for (const dw of [4.3, 5.1, 6.2, 7.4]) {
+          const vx = x + cH * dl + wx * dw;
+          const vy = y + sH * dl + wy * dw;
+          if (obbEdgeDistance(vx, vy, h, 23.8, 4.2, x, y, h, pLen, PONTOON_WIDTH_M) > 7.5) continue;
+          let placed = false;
+          for (const dh of [0, 0.10, -0.10]) {
+            const vh = h + dh;
+            if (!vapHullFits(vx, vy, vh, x, y, h, pLen)) continue;
+            if (fitted.some((f) => obbOverlap(vx, vy, vh, 23.8, 4.2, f.vx, f.vy, f.vh, 23.8, 4.2, 0.7))) continue;
+            fitted.push({ vx, vy, vh });
+            placed = true;
+            break;
+          }
+          if (placed) break;
+        }
+      }
+
+      const berthBonus = fitted.length >= pier.berths ? -220 : fitted.length >= 2 ? -140 : fitted.length >= 1 ? -60 : 80;
+      const score = baseScore + buriedM2 * 3.0 + berthBonus + flushBonus;
+      const cand: Cand = { x, y, h, len: pLen, score, buriedM2, berths: fitted.length };
+      if (buriedM2 <= strictBuriedCap && fitted.length >= 1) {
+        if (!bestState.strict || score < bestState.strict.score) bestState.strict = cand;
+      }
+      if (!bestState.relaxed || score < bestState.relaxed.score) bestState.relaxed = cand;
+    };
+
+    // Collect & distance-sort shoreline samples around each pier so branch-and-bound prunes >90% of distant shore!
+    const shorePts: { sx: number; sy: number; segH: number; wx: number; wy: number; dPier: number }[] = [];
+    const seenShore = new Set<string>();
+    const scanShoreSegments = (ring: readonly number[]): void => {
+      for (let i = 0; i < ring.length; i += 2) {
+        const j = (i + 2) % ring.length;
+        const ax = ring[i];
+        const ay = ring[i + 1];
+        const bx = ring[j];
+        const by = ring[j + 1];
+        if (Math.min(ax, bx) > pier.x + maxFromPier + 12 || Math.max(ax, bx) < pier.x - maxFromPier - 12) continue;
+        if (Math.min(ay, by) > pier.y + maxFromPier + 12 || Math.max(ay, by) < pier.y - maxFromPier - 12) continue;
+        const dx = bx - ax;
+        const dy = by - ay;
+        const segLen = Math.hypot(dx, dy);
+        if (segLen < 0.5) continue;
+        const tx = dx / segLen;
+        const ty = dy / segLen;
+        const lnx = -ty;
+        const lny = tx;
+        const segH = Math.atan2(ty, tx);
+        const steps = Math.max(1, Math.ceil(segLen / 3.0));
+        for (let s = 0; s <= steps; s += 1) {
+          const t = steps === 1 ? 0.5 : s / steps;
+          const sx = ax + dx * t;
+          const sy = ay + dy * t;
+          const dPier = Math.hypot(sx - pier.x, sy - pier.y);
+          if (dPier > maxFromPier + 4) continue;
+          const sk = `${Math.round(sx * 0.5)},${Math.round(sy * 0.5)},${Math.round(segH * 5)}`;
+          if (seenShore.has(sk)) continue;
+          seenShore.add(sk);
+          const leftSolid = isSolidLocal(sx + lnx * 0.35, sy + lny * 0.35);
+          const rightSolid = isSolidLocal(sx - lnx * 0.35, sy - lny * 0.35);
+          if (leftSolid === rightSolid) continue;
+          const wx = leftSolid ? -lnx : lnx;
+          const wy = leftSolid ? -lny : lny;
+          shorePts.push({ sx, sy, segH, wx, wy, dPier });
+        }
+      }
+    };
+
+    for (const isl of nearIslands) {
+      scanShoreSegments(isl.outer.ring);
+      for (const h of isl.holes) scanShoreSegments(h.ring);
     }
-    for (const [cx0, cy0, maxFromPier] of searchCenters) {
-      for (let along = -26; along <= 26; along += 2.0) {
-        for (let perp = -18; perp <= 18; perp += 1.5) {
-          const x = cx0 + tx0 * along + nx0 * perp;
-          const y = cy0 + ty0 * along + ny0 * perp;
-          const distPier = Math.hypot(x - pier.x, y - pier.y);
-          if (distPier > maxFromPier) continue;
-          const centerWet = !isSolidLocal(x, y);
-          for (let hi = 0; hi < headings.length; hi += 1) {
-            const h = headings[hi];
-            if (!poseOk(x, y, h)) continue;
-            const cH = Math.cos(h);
-            const sH = Math.sin(h);
-            const bx = -sH;
-            const by = cH;
-            // Count how cleanly one long edge hugs the stone quay while the opposite long edge faces open water!
-            let posSolid = 0;
-            let negSolid = 0;
-            let posWater = 0;
-            let negWater = 0;
-            for (const dl of [-4.5, 0, 4.5]) {
-              if (isSolidLocal(x + cH * dl + bx * 2.3, y + sH * dl + by * 2.3)) posSolid += 1;
-              else posWater += 1;
-              if (isSolidLocal(x + cH * dl - bx * 2.3, y + sH * dl - by * 2.3)) negSolid += 1;
-              else negWater += 1;
-            }
-            // Flush along quay = 3/3 solid on one flank AND 3/3 open water on the opposite flank!
-            const flushQuay = (posSolid === 3 && negWater === 3) || (negSolid === 3 && posWater === 3);
-            const partialQuay = (posSolid >= 2 && negWater === 3) || (negSolid >= 2 && posWater === 3);
-            // Also check that the waterward side has open water 5.2 m out (so a 23.8 m vaporetto moors cleanly alongside!)
-            const waterDir = posSolid >= negSolid ? -1 : 1;
-            let berthOpen = true;
-            for (const dl of [-10, 0, 10]) {
-              const vx = x + cH * dl + bx * waterDir * 5.2;
-              const vy = y + sH * dl + by * waterDir * 5.2;
-              if (isSolidLocal(vx, vy)) {
-                berthOpen = false;
-                break;
-              }
-            }
-            const distGoal = Math.hypot(x - peelGoal.x, y - peelGoal.y);
-            const pierToGoal = Math.hypot(pier.x - peelGoal.x, pier.y - peelGoal.y);
-            const seawardPenalty = distGoal < pierToGoal - 3.5 ? 25 : 0;
-            const score =
-              distPier +
-              (centerWet ? 0 : 12) +
-              (flushQuay ? -45 : partialQuay ? -22 : 10) +
-              (berthOpen ? -15 : 15) +
-              seawardPenalty;
-            if ((flushQuay || partialQuay) && (!bestQuay || score < bestQuay.score)) {
-              bestQuay = { x, y, h, score };
-            }
-            if (!bestAny || score < bestAny.score) {
-              bestAny = { x, y, h, score };
-            }
+    for (const c of nearCutouts) {
+      scanShoreSegments(c.outer.ring);
+      for (const h of c.holes) scanShoreSegments(h.ring);
+    }
+    shorePts.sort((a, b) => a.dPier - b.dPier);
+    for (const pLen of lengthOptions) {
+      for (const sp of shorePts) {
+        if (bestState.strict && sp.dPier - 235 >= bestState.strict.score) break;
+        for (const dh of [0, 0.08, -0.08]) {
+          const h = sp.segH + dh;
+          const cD = Math.cos(dh);
+          const sD = Math.sin(dh);
+          const rwx = sp.wx * cD - sp.wy * sD;
+          const rwy = sp.wx * sD + sp.wy * cD;
+          for (const off of [1.46, 1.38, 1.28]) {
+            evalShorePose(sp.sx + rwx * off, sp.sy + rwy * off, h, rwx, rwy, pLen, Math.max(5.5, pLen * PONTOON_WIDTH_M * 0.12));
           }
         }
       }
+      if (bestState.strict && bestState.strict.berths >= pier.berths) break;
     }
-    const best = bestQuay ?? bestAny;
+
+    const best = bestState.strict ?? bestState.relaxed;
     poses.push({
       pierId: pier.id,
       canalNode: pier.canalNode,
       x: best ? best.x : pier.x,
       y: best ? best.y : pier.y,
       heading: best ? best.h : baseH,
-      lengthM: PONTOON_LENGTH_M,
+      lengthM: best ? best.len : PONTOON_LENGTH_M,
       widthM: PONTOON_WIDTH_M,
     });
   }

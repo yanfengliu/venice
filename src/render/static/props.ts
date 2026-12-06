@@ -17,6 +17,7 @@ export interface PropsWorld {
   pierGlowMat: THREE.MeshBasicMaterial;
   moseGates: THREE.Mesh;
   pontoons: THREE.Mesh;
+  treesMesh: THREE.Mesh;
   update(tide: TideSim, nightStrength: number): void;
 }
 
@@ -259,6 +260,7 @@ export function buildProps(
     pierGlowMat,
     moseGates,
     pontoons,
+    treesMesh,
     update(tide, nightStrength): void {
       pontoons.position.y = tide.lagoonLevelM;
       moseGates.position.y = -2.4 + tide.moseElevation * 3.5;

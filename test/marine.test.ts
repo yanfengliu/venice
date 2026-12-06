@@ -1,6 +1,8 @@
 // Marine traffic, hydrodynamics, moto ondoso wake enforcement, bridge clearance, determinism and 24-hour soak tests.
 
 import { describe, expect, it } from 'vitest';
+import { project } from '../src/shared/geo.ts';
+import { obbEdgeDistance, resolvePontoons } from '../src/shared/pontoons.ts';
 import { CONFIG } from '../src/sim/config.ts';
 import { hullsOverlap } from '../src/sim/marine/marine.ts';
 import { specFor, stepHydrodynamics } from '../src/sim/marine/physics.ts';
@@ -11,6 +13,8 @@ describe('Venice marine traffic and hydrodynamics', async () => {
   const layout = await loadDiskLayout();
 
   it('runs a full 24-hour marine day with zero OBB collisions, bounded waits, zero wait-pocket teleports, legal berths and >=95% ACTV completion (F1-F4, F37)', () => {
+    const pontoons = resolvePontoons(layout.canals, layout.land, layout.buildings);
+    const pontoonByNode = new Map(pontoons.map((pt) => [pt.canalNode, pt]));
     const sim = new Sim(layout, { seed: 7, startTime: 5 * 3600, weather: 'clear', moseMode: 'auto' });
     const prevX = sim.marine.vessels.map((v) => v.x);
     const prevY = sim.marine.vessels.map((v) => v.y);
@@ -19,6 +23,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     let maxSpeedMismatch = 0;
     let stationaryNonZeroSpeed = 0;
     let midGlideBoardings = 0;
+    let offshoreBoardings = 0;
     let zeroSpdMoves = 0;
     let dryDocked = 0;
     let maxPierDist = 0;
@@ -26,23 +31,61 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     // with at least one navigable exit edge at normal tide (F0 — eliminates permanently trapped Bacino slots!)
     expect(sim.marine.vessels.length).toBe(81);
     expect(sim.marine.vessels.filter((v) => v.berthSlotId === -1).length).toBe(0);
+    // Round 9 Finding 1: EVERY ACTV pier berth slot sits directly beside its rendered floating pontoon (edgeGap <= 8.0 m)
+    const allSlots = (sim.marine as unknown as { allBerthSlots: { nodeId: number; role: string; x: number; y: number; heading: number; len: number; beam: number }[] }).allBerthSlots;
+    for (const pier of layout.canals.piers) {
+      const pt = pontoonByNode.get(pier.canalNode)!;
+      const pSlots = allSlots.filter((sl) => sl.nodeId === pier.canalNode && sl.role === 'pier');
+      expect(pSlots.length, `pier ${pier.id} has pontoon-side berths`).toBeGreaterThanOrEqual(1);
+      for (const sl of pSlots) {
+        const edgeGap = obbEdgeDistance(sl.x, sl.y, sl.heading, sl.len, sl.beam, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
+        expect(edgeGap, `pier ${pier.id} slot edge gap`).toBeLessThanOrEqual(8.05);
+      }
+    }
+    // Round 9 Finding 3: Stazio Bacino Orseolo sits inside its real OSM basin behind Piazza San Marco (NOT by Rialto!),
+    // and its 3 gondolas spawn inside Bacino Orseolo and sail > 150 m out through Rio Orseolo/Fuseri/San Luca!
+    const bacinoStazio = layout.canals.stazi.find((st) => st.id === 'stazio-bacino-orseolo')!;
+    const [bx0, by0] = project(45.43426, 12.33689);
+    expect(Math.hypot(bacinoStazio.x - bx0, bacinoStazio.y - by0), 'Bacino Orseolo stazio inside real OSM basin').toBeLessThan(35);
+    const bacinoGondolas = sim.marine.vessels.filter((v) => v.kind === 'gondola' && v.homeId === 'stazio-bacino-orseolo');
+    expect(bacinoGondolas.length).toBeGreaterThanOrEqual(3);
+    const bacinoSpawnPos = bacinoGondolas.map((g) => ({ id: g.id, x: g.x, y: g.y, maxD: 0 }));
+    for (const g of bacinoGondolas) {
+      expect(Math.hypot(g.x - bx0, g.y - by0), `${g.callsign} spawned in Bacino Orseolo`).toBeLessThan(48);
+    }
     for (const v of sim.marine.vessels) {
       const sp = specFor(v.kind);
       const inc = layout.canals.edges.filter((e) => e.a === v.nodeId || e.b === v.nodeId);
       expect(inc.some((e) => e.clearance - 0.35 >= sp.airDraftM + 0.25), `${v.callsign} trapped at node ${v.nodeId}`).toBe(true);
     }
-    const prevPersonState = new Map<number, string>();
+    const vById = new Map(sim.marine.vessels.map((v) => [v.id, v]));
+    const people = sim.people.people;
+    const wasWaitingIds = new Set<number>();
     for (let s = 0; s < 24 * 3600; s += 1) {
-      if (s < 3600) {
-        for (const p of sim.people.people) prevPersonState.set(p.id, p.state);
+      wasWaitingIds.clear();
+      for (let pi = 0; pi < people.length; pi += 1) {
+        if (people[pi].state === 'waiting-vaporetto') wasWaitingIds.add(people[pi].id);
       }
       sim.step();
-      if (s < 3600) {
-        for (const p of sim.people.people) {
-          if (prevPersonState.get(p.id) === 'waiting-vaporetto' && p.state === 'riding-vaporetto') {
-            const boat = sim.marine.vessels.find((x) => x.id === p.ridingVesselId);
-            if (boat && boat.idleGlideTarget !== null) midGlideBoardings += 1;
+      for (let pi = 0; pi < people.length; pi += 1) {
+        if (wasWaitingIds.has(people[pi].id) && people[pi].state === 'riding-vaporetto') {
+          const boat = vById.get(people[pi].ridingVesselId ?? -1);
+          if (boat) {
+            if (boat.idleGlideTarget !== null) midGlideBoardings += 1;
+            const pt = pontoonByNode.get(boat.nodeId);
+            if (pt) {
+              const sp = specFor(boat.kind);
+              const gap = obbEdgeDistance(boat.x, boat.y, boat.heading, sp.lengthM, sp.beamM, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
+              if (gap > 8.5) offshoreBoardings += 1;
+            }
           }
+        }
+      }
+      if (s % 15 === 0) {
+        for (const bg of bacinoSpawnPos) {
+          const v = vById.get(bg.id)!;
+          const d = Math.hypot(v.x - bg.x, v.y - bg.y);
+          if (d > bg.maxD) bg.maxD = d;
         }
       }
       for (let i = 0; i < sim.marine.vessels.length; i += 1) {
@@ -59,9 +102,9 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         if (s % 240 === 0 && (v.state === 'docked' || v.state === 'idle')) {
           if (!sim.marine.isHullInOpenWater(v.x, v.y, v.heading, spec.lengthM, spec.beamM, 0.05)) dryDocked += 1;
           if (v.kind === 'vaporetto' && v.state === 'docked') {
-            const pier = layout.canals.piers.find((p) => p.canalNode === v.nodeId);
-            if (pier) {
-              const pd = Math.hypot(v.x - pier.x, v.y - pier.y);
+            const pt = pontoonByNode.get(v.nodeId);
+            if (pt) {
+              const pd = obbEdgeDistance(v.x, v.y, v.heading, spec.lengthM, spec.beamM, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
               if (pd > maxPierDist) maxPierDist = pd;
             }
           }
@@ -76,9 +119,13 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(maxSpeedMismatch).toBeLessThan(1e-6);
     expect(stationaryNonZeroSpeed).toBe(0);
     expect(midGlideBoardings).toBe(0);
+    expect(offshoreBoardings).toBe(0);
     expect(zeroSpdMoves).toBe(0);
     expect(dryDocked).toBe(0);
-    expect(maxPierDist).toBeLessThan(48);
+    expect(maxPierDist).toBeLessThanOrEqual(8.5);
+    for (const bg of bacinoSpawnPos) {
+      expect(bg.maxD, `Bacino Orseolo gondola ${bg.id} sailed out of basin`).toBeGreaterThan(150);
+    }
     expect(sim.marine.totalCollisions).toBe(0);
     expect(sim.marine.maxWaitSeconds).toBeLessThan(180);
     expect(sim.marine.maxYieldSeconds).toBeLessThan(180);
@@ -447,6 +494,38 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(gSim.checksum()).not.toBe(hMerge1);
     tVessel.mergeWaypoints = [];
 
+    // Round 9 Note A (F39): Equal-length pendingDockPierId strings MUST produce distinct checksums!
+    const vapChk = gSim.marine.vessels.find((v) => v.kind === 'vaporetto')!;
+    const origPending = vapChk.pendingDockPierId;
+    vapChk.pendingDockPierId = 'san-zaccaria';
+    const hPendA = gSim.checksum();
+    vapChk.pendingDockPierId = 'san-marcuola';
+    const hPendB = gSim.checksum();
+    expect(hPendA).not.toBe(hPendB);
+    vapChk.pendingDockPierId = origPending;
+
+    // Round 9 Finding 1 (controlled obstruction): if a vaporetto's berth glide stays blocked past the 35 s timeout,
+    // pendingDockPierId MUST cancel cleanly without EVER boarding passengers mid-water!
+    const obSim = new Sim(layout, { seed: 7, startTime: 8 * 3600 });
+    const obBoat = obSim.marine.vessels.find((v) => v.kind === 'vaporetto' && v.state === 'docked')!;
+    const obPier = layout.canals.piers.find((p) => p.canalNode === obBoat.nodeId)!;
+    obBoat.pendingDockPierId = obPier.id;
+    obBoat.idleGlideTarget = { x: obBoat.x + 12, y: obBoat.y + 12, heading: obBoat.heading };
+    obBoat.waitSeconds = 35;
+    obBoat.dwellRemainingS = 10;
+    const origStepGlide = (obSim.marine as unknown as { stepIdleGlide: (...a: unknown[]) => void }).stepIdleGlide.bind(obSim.marine);
+    (obSim.marine as unknown as { stepIdleGlide: (...a: unknown[]) => void }).stepIdleGlide = () => {};
+    let obBoarded = false;
+    const origFinish = (obSim.marine as unknown as { finishVaporettoBoarding: (...a: unknown[]) => void }).finishVaporettoBoarding.bind(obSim.marine);
+    (obSim.marine as unknown as { finishVaporettoBoarding: (...a: unknown[]) => void }).finishVaporettoBoarding = (...a: unknown[]) => {
+      obBoarded = true;
+      origFinish(...a);
+    };
+    obSim.step();
+    expect(obBoarded).toBe(false);
+    expect(obBoat.pendingDockPierId).toBeNull();
+    (obSim.marine as unknown as { stepIdleGlide: (...a: unknown[]) => void }).stepIdleGlide = origStepGlide;
+
     // F13: Displaced gondolas do NOT count toward their home-stazio reserve and launch immediately home
     const st = layout.canals.stazi.find((s) => s.id === 'stazio-san-toma')!;
     const stGondolas = gSim.marine.vessels.filter((v) => v.kind === 'gondola' && v.homeId === st.id);
@@ -477,5 +556,17 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       }
     }
     expect(disagreements).toBe(0);
+  });
+
+  it('releases overnight freight/waste berths on seed 53 so cargo never stalls for hours (Round 9 Finding 4)', () => {
+    const sim53 = new Sim(layout, { seed: 53, startTime: 5 * 3600, weather: 'clear', moseMode: 'auto' });
+    sim53.run(24 * 3600);
+    expect(sim53.marine.totalCollisions).toBe(0);
+    expect(sim53.marine.maxWaitSeconds).toBeLessThan(180);
+    expect(sim53.marine.maxYieldSeconds).toBeLessThan(180);
+    expect(sim53.marine.maxStallSeconds).toBeLessThan(180);
+    expect(sim53.marine.berthCapacityViolations).toBe(0);
+    expect(sim53.marine.unberthedCargoLoads).toBe(0);
+    expect(sim53.marine.actvScheduleCompletionRate()).toBeGreaterThanOrEqual(0.95);
   });
 });

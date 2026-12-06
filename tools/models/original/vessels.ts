@@ -43,6 +43,13 @@ class ModelBuilder {
     return id;
   }
 
+  tri(a: [number, number, number], b: [number, number, number], c: [number, number, number], slot: number): void {
+    const i0 = this.addVert(a[0], a[1], a[2], slot);
+    const i1 = this.addVert(b[0], b[1], b[2], slot);
+    const i2 = this.addVert(c[0], c[1], c[2], slot);
+    this.idx.push(i0, i1, i2);
+  }
+
   quad(
     a: [number, number, number],
     b: [number, number, number],
@@ -361,26 +368,77 @@ function makeHandcart(): AuthoredModel {
   return b.finish('venice-handcart', 'Venetian Porter Handcart', 'prop');
 }
 
-/** Outdoor Venetian Café Table with Striped Parasol. */
+/** Outdoor Venetian Café Table with Peaked Ivory Parasol & Bistro Chairs (Caffè Florian / Quadri style). */
 function makeCafeSet(): AuthoredModel {
   const b = new ModelBuilder();
-  const cloth = b.addColor(0xf4efe4);
-  const stripe = b.addColor(0xb8463a);
-  const iron = b.addColor(0x2f383d);
+  const linen = b.addColor(0xf3ece0);
+  const canopy = b.addColor(0xefe6d4);
+  const trim = b.addColor(0x8e332c);
+  const bronze = b.addColor(0x363a3e);
+  const rattan = b.addColor(0xa68258);
+  const brass = b.addColor(0xc9a24c);
 
-  b.box(0, 0.38, 0, 0.12, 0.76, 0.12, iron);
-  b.box(0, 0.78, 0, 1.1, 0.08, 1.1, cloth);
-  b.box(0, 1.55, 0, 0.08, 1.5, 0.08, iron);
-  b.box(0, 2.36, 0, 2.2, 0.18, 2.2, cloth);
-  b.box(0, 2.44, 0, 2.22, 0.1, 0.65, stripe);
-  for (const [cx, cz] of [
-    [-0.82, 0],
-    [0.82, 0],
-    [0, -0.82],
-    [0, 0.82],
-  ]) {
-    b.box(cx, 0.44, cz, 0.42, 0.08, 0.42, iron);
-    b.box(cx, 0.22, cz, 0.36, 0.42, 0.36, iron);
+  // Slender wrought-iron table base, pedestal & umbrella pole
+  b.box(0, 0.03, 0, 0.56, 0.06, 0.08, bronze);
+  b.box(0, 0.03, 0, 0.08, 0.06, 0.56, bronze);
+  b.box(0, 0.39, 0, 0.07, 0.72, 0.07, bronze);
+  b.box(0, 1.56, 0, 0.055, 1.62, 0.055, bronze);
+  // Draped octagonal-feel café tablecloth + tabletop & tiny espresso cups
+  b.box(0, 0.75, 0, 0.96, 0.07, 0.96, linen);
+  b.box(0, 0.70, 0, 0.92, 0.12, 0.92, linen);
+  b.box(-0.22, 0.82, 0.14, 0.10, 0.07, 0.10, canopy);
+  b.box(0.20, 0.82, -0.18, 0.10, 0.07, 0.10, canopy);
+
+  // Peaked 4-sided pyramidal Venetian canvas umbrella canopy + subtle burgundy valance skirt + brass finial
+  const eave = 1.04;
+  const eaveY = 2.08;
+  const peakY = 2.48;
+  const apex: [number, number, number] = [0, peakY, 0];
+  const c0: [number, number, number] = [-eave, eaveY, eave];
+  const c1: [number, number, number] = [eave, eaveY, eave];
+  const c2: [number, number, number] = [eave, eaveY, -eave];
+  const c3: [number, number, number] = [-eave, eaveY, -eave];
+  // Outer sloped canopy faces (CCW outward) + underside so it never disappears from low camera angles
+  b.tri(c0, c1, apex, canopy);
+  b.tri(c1, c2, apex, canopy);
+  b.tri(c2, c3, apex, canopy);
+  b.tri(c3, c0, apex, canopy);
+  b.tri(c1, c0, apex, linen);
+  b.tri(c2, c1, apex, linen);
+  b.tri(c3, c2, apex, linen);
+  b.tri(c0, c3, apex, linen);
+  // Thin burgundy perimeter valance skirt around eave
+  const valY = 1.98;
+  b.box(0, (eaveY + valY) * 0.5, eave, eave * 2, eaveY - valY, 0.03, trim);
+  b.box(0, (eaveY + valY) * 0.5, -eave, eave * 2, eaveY - valY, 0.03, trim);
+  b.box(eave, (eaveY + valY) * 0.5, 0, 0.03, eaveY - valY, eave * 2, trim);
+  b.box(-eave, (eaveY + valY) * 0.5, 0, 0.03, eaveY - valY, eave * 2, trim);
+  b.box(0, peakY + 0.05, 0, 0.07, 0.10, 0.07, brass);
+
+  // Four slender Venetian bistro chairs with thin corner legs, rattan seats & upright backrests
+  const chairs: [number, number, number, number][] = [
+    [-0.78, 0, -1, 0],
+    [0.78, 0, 1, 0],
+    [0, -0.78, 0, -1],
+    [0, 0.78, 0, 1],
+  ];
+  for (const [cx, cz, bx, bz] of chairs) {
+    // 4 slender chair legs
+    for (const lx of [-0.15, 0.15]) {
+      for (const lz of [-0.15, 0.15]) {
+        b.box(cx + lx, 0.22, cz + lz, 0.04, 0.44, 0.04, bronze);
+      }
+    }
+    // Seat cushion
+    b.box(cx, 0.45, cz, 0.36, 0.05, 0.36, rattan);
+    // Upright outer backrest (aligned perpendicular to outward radial direction)
+    if (bx !== 0) {
+      b.box(cx + bx * 0.16, 0.68, cz, 0.045, 0.42, 0.34, bronze);
+      b.box(cx + bx * 0.15, 0.72, cz, 0.05, 0.18, 0.28, rattan);
+    } else {
+      b.box(cx, 0.68, cz + bz * 0.16, 0.34, 0.42, 0.045, bronze);
+      b.box(cx, 0.72, cz + bz * 0.15, 0.28, 0.18, 0.05, rattan);
+    }
   }
 
   return b.finish('venice-cafe-set', 'Venetian Campo Café Table & Parasol', 'prop');

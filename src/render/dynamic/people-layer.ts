@@ -38,12 +38,42 @@ interface CachedPose {
   ry: number;
   rz: number;
   shZ: number;
+  shNx: number;
+  shNy: number;
+  shNz: number;
+  shScale: number;
   cx: number;
   cy: number;
   cz: number;
   ch: number;
   cPitch: number;
+  hasPrev: boolean;
+  prevRx: number;
+  prevRy: number;
+  prevRz: number;
+  prevShZ: number;
+  prevH: number;
+  prevHasCart: boolean;
+  prevCx: number;
+  prevCy: number;
+  prevCz: number;
+  prevCh: number;
+  prevCPitch: number;
+  onElevated: boolean;
+  prevOnElevated: boolean;
+  interpLinear: boolean;
+  interpMidOk: boolean;
+  lastX: number;
+  lastY: number;
+  lastZ: number;
   seenTick: number;
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
 }
 
 const GRID_CELL = 80;
@@ -148,18 +178,21 @@ function contactShadowTexture(): THREE.DataTexture {
   return tex;
 }
 
+const OUTFIT_COLORS: readonly THREE.Color[] = OUTFIT_HEX.map((h) => new THREE.Color(h));
+
 const mat4 = new THREE.Matrix4();
 const pos = new THREE.Vector3();
 const quat = new THREE.Quaternion();
 const pitchQuat = new THREE.Quaternion();
 const yAxis = new THREE.Vector3(0, 1, 0);
 const xAxis = new THREE.Vector3(1, 0, 0);
+const shNormal = new THREE.Vector3(0, 1, 0);
 const scale = new THREE.Vector3(1, 1, 1);
-const col = new THREE.Color();
 
 export class PeopleLayer {
   readonly group = new THREE.Group();
   private readonly peopleMesh: THREE.InstancedMesh | null = null;
+  private readonly strideAttr: THREE.InstancedBufferAttribute | null = null;
   private readonly shadowMesh: THREE.InstancedMesh | null = null;
   private readonly cartMesh: THREE.InstancedMesh | null = null;
   private readonly maxPeople = 2800;
@@ -290,7 +323,12 @@ export class PeopleLayer {
           if (vy <= minSoleY + 0.04) this.soleVerts.push(vx, vy, vz);
         }
       }
-      const mesh = new THREE.InstancedMesh(personModel.geometry, paintedSlotMaterial(2), this.maxPeople);
+      const personGeom = personModel.geometry.clone();
+      const strideAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.maxPeople * 2), 2);
+      strideAttr.setUsage(THREE.DynamicDrawUsage);
+      personGeom.setAttribute('aStride', strideAttr);
+      this.strideAttr = strideAttr;
+      const mesh = new THREE.InstancedMesh(personGeom, paintedSlotMaterial(2, true), this.maxPeople);
       mesh.name = 'venice-crowd';
       mesh.count = 0;
       mesh.frustumCulled = false;
@@ -300,13 +338,13 @@ export class PeopleLayer {
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.userData.personIds = [] as number[];
       // Initialize instanceColor buffer
-      for (let i = 0; i < this.maxPeople; i += 1) mesh.setColorAt(i, col.setHex(OUTFIT_HEX[i % OUTFIT_HEX.length]));
+      for (let i = 0; i < this.maxPeople; i += 1) mesh.setColorAt(i, OUTFIT_COLORS[i % OUTFIT_COLORS.length]);
       if (mesh.instanceColor) mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
       this.peopleMesh = mesh;
       this.group.add(mesh);
 
-      // Soft ground contact-shadow discs beneath every pedestrian so crowds visually anchor onto stone paving
-      const shGeom = new THREE.PlaneGeometry(1.15, 1.15);
+      // Soft ground contact-shadow discs beneath every pedestrian so crowds visually anchor onto stone & sloped bridges
+      const shGeom = new THREE.PlaneGeometry(0.60, 0.60);
       shGeom.rotateX(-Math.PI / 2);
       const shMat = new THREE.MeshBasicMaterial({
         map: contactShadowTexture(),
@@ -364,6 +402,38 @@ export class PeopleLayer {
 
   renderedCount(): { people: number; carts: number } {
     return { people: this.peopleMesh?.count ?? 0, carts: this.cartMesh?.count ?? 0 };
+  }
+
+  /** Snapshot current resolved world poses right before a sim step so 60 FPS sub-tick interpolation glides smoothly. */
+  capturePrev(): void {
+    for (const entry of this.poseCache.values()) {
+      entry.hasPrev = true;
+      entry.prevRx = entry.rx;
+      entry.prevRy = entry.ry;
+      entry.prevRz = entry.rz;
+      entry.prevShZ = entry.shZ;
+      entry.prevH = entry.ph;
+      entry.prevHasCart = entry.hasCart;
+      entry.prevCx = entry.cx;
+      entry.prevCy = entry.cy;
+      entry.prevCz = entry.cz;
+      entry.prevCh = entry.ch;
+      entry.prevCPitch = entry.cPitch;
+      entry.prevOnElevated = entry.onElevated;
+    }
+  }
+
+  /** Clear interpolation history after a clock jump or fast-forward so pedestrians never smear across Venice. */
+  resetInterpolation(): void {
+    for (const entry of this.poseCache.values()) {
+      entry.hasPrev = false;
+    }
+  }
+
+  /** Return the latest smoothly interpolated world position of `personId` for 60 FPS camera follow. */
+  renderedPositionOf(personId: number): { x: number; y: number; h: number } | null {
+    const entry = this.poseCache.get(personId);
+    return entry ? { x: entry.lastX, y: entry.lastY, h: entry.lastZ + 1.2 } : null;
   }
 
   /** Return true iff `(x, y)` sits strictly inside solid stone pavement or a rendered bridge deck (2 cm Float32 margin, F32). */
@@ -458,6 +528,10 @@ export class PeopleLayer {
       const vy = ry + lx0 * sT - lz * cT;
       if (!this.isSupportedPoint(vx, vy)) return false;
     }
+    // Fast path for flat paving far from bridges and passerelle (stone gradient < 0.005 m across a 0.35 m shoe, R22!)
+    if (!passerelleDeployed && !this.bridgeGrid.has(cellKey(Math.floor(rx / GRID_CELL), Math.floor(ry / GRID_CELL)))) {
+      return true;
+    }
     // 2. Verify vertical coherence strictly across bottom-most sole/wheel contact vertices (never mixing shins/handles!)
     const check = contactVerts.length > 0 ? contactVerts : verts;
     let minReq = Infinity;
@@ -475,16 +549,30 @@ export class PeopleLayer {
       if (req < minReq) minReq = req;
       if (req > maxReq) maxReq = req;
     }
-    return maxReq - minReq <= maxSpread;
+    if (maxReq - minReq > maxSpread) return false;
+    // 3. Also ensure NO higher low-body vertex (e.g. shin/ankle/chassis) penetrates a higher bridge/passerella step
+    //    above the grounded sole/wheel plane (prevents a shin clipping a bridge abutment and levitating soles, F32!).
+    for (let i = 0; i < verts.length; i += 3) {
+      const lx0 = verts[i] * s;
+      const ly0 = verts[i + 1] * s;
+      const lz0 = verts[i + 2] * s;
+      const ly = ly0 * cP - lz0 * sP;
+      const lz = ly0 * sP + lz0 * cP;
+      const vx = rx + lx0 * cT + lz * sT;
+      const vy = ry + lx0 * sT - lz * cT;
+      const surf = this.surfaceAt(vx, vy, passerelleDeployed);
+      if (maxReq + ly < surf - 0.008) return false;
+    }
+    return true;
   }
 
-  /** Exact piecewise-linear rendered bridge deck top elevation at `(x, y)` matching bridges.ts triangles (F32). */
-  private deckZAt(x: number, y: number): number {
-    if (!this.hasSupportIndex) return -Infinity;
+  /** Exact piecewise-linear rendered bridge deck top elevation & Three.js unit upward normal at `(x, y)` (F32). */
+  private deckInfoAt(x: number, y: number): { z: number; nx: number; ny: number; nz: number } | null {
+    if (!this.hasSupportIndex) return null;
     const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
     const bList = this.bridgeGrid.get(key);
-    if (!bList) return -Infinity;
-    let best = -Infinity;
+    if (!bList) return null;
+    let best: { z: number; nx: number; ny: number; nz: number } | null = null;
     for (let i = 0; i < bList.length; i += 1) {
       const br = bList[i];
       if (x < br.minX || x > br.maxX || y < br.minY || y > br.maxY) continue;
@@ -499,10 +587,31 @@ export class PeopleLayer {
         const z0 = br.baseZ + 0.25 + bridgeArchOffset(i0 / br.segs, br.arch);
         const z1 = br.baseZ + 0.25 + bridgeArchOffset((i0 + 1) / br.segs, br.arch);
         const z = z0 + (z1 - z0) * frac;
-        if (z > best) best = z;
+        if (!best || z > best.z) {
+          const segLen = br.len / br.segs;
+          const slope = segLen > 1e-4 ? (z1 - z0) / segLen : 0;
+          const ux = br.dx / br.len;
+          const uy = br.dy / br.len;
+          // In Three.js (X, Y_up, Z = -mapY), along-bridge tangent is (ux, slope, -uy) -> exact upward normal is (-slope*ux, 1, +slope*uy)
+          const inv = 1 / Math.hypot(-slope * ux, 1, slope * uy);
+          best = { z, nx: -slope * ux * inv, ny: inv, nz: slope * uy * inv };
+        }
       }
     }
     return best;
+  }
+
+  /** Exact piecewise-linear rendered bridge deck top elevation at `(x, y)` matching bridges.ts triangles (F32). */
+  private deckZAt(x: number, y: number): number {
+    const info = this.deckInfoAt(x, y);
+    return info ? info.z : -Infinity;
+  }
+
+  /** Exact local upward unit normal in Three.js `(X, Y_up, Z = -mapY)` space so contact shadows hug sloped bridges (F32). */
+  private surfaceNormalAt(x: number, y: number, _passerelleDeployed: boolean): [number, number, number] {
+    const info = this.deckInfoAt(x, y);
+    if (info) return [info.nx, info.ny, info.nz];
+    return [0, 1, 0];
   }
 
   private isOnPasserella(x: number, y: number): boolean {
@@ -510,12 +619,13 @@ export class PeopleLayer {
       const [ax, ay, bx, by] = this.passerellaSegs[i];
       const dx = bx - ax;
       const dy = by - ay;
-      const l2 = dx * dx + dy * dy;
-      const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
-      const px = ax + dx * t - x;
-      const py = ay + dy * t - y;
-      // Rendered passerelle ribbon is 1.85 m wide (half-width 0.925 m)
-      if (px * px + py * py <= 1.05 * 1.05) return true;
+      const len = Math.hypot(dx, dy);
+      if (len < 0.05) continue;
+      const proj = ((x - ax) * dx + (y - ay) * dy) / len;
+      if (proj < 0 || proj > len) continue;
+      const perp = Math.abs(-(x - ax) * dy + (y - ay) * dx) / len;
+      // Rendered passerelle ribbon is strictly rectangular 1.85 m wide (half-width 0.925 m) per segment (ground.ts:330)
+      if (perp <= 0.925 - 0.005) return true;
     }
     return false;
   }
@@ -565,12 +675,13 @@ export class PeopleLayer {
     return Math.max(-0.58, Math.min(0.58, -Math.atan2(dz, 1.1)));
   }
 
-  update(people: readonly Person[], animSeconds: number, passerelleDeployed = false): void {
+  update(people: readonly Person[], animSeconds: number, passerelleDeployed = false, alpha = 1): void {
     if (!this.peopleMesh) return;
     if (passerelleDeployed !== this.lastPasserelleDeployed) {
       this.poseCache.clear();
       this.lastPasserelleDeployed = passerelleDeployed;
     }
+    const clampedAlpha = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     this.frameTick += 1;
     const tick = this.frameTick;
     let pCount = 0;
@@ -594,39 +705,50 @@ export class PeopleLayer {
       let ry = p.y;
       let rz = p.z;
       let shZ = p.z;
+      let shNx = 0;
+      let shNy = 1;
+      let shNz = 0;
+      let shScale = s;
       let cx = 0;
       let cy = 0;
       let cz = p.z;
       let ch = p.heading;
       let cPitch = 0;
 
-      const cached = this.poseCache.get(p.id);
+      let entry = this.poseCache.get(p.id);
       if (
-        cached &&
-        cached.px === p.x &&
-        cached.py === p.y &&
-        cached.pz === p.z &&
-        cached.ph === p.heading &&
-        cached.s === s &&
-        cached.moving === moving &&
-        cached.hasCart === wantsCart
+        entry &&
+        entry.px === p.x &&
+        entry.py === p.y &&
+        entry.pz === p.z &&
+        entry.ph === p.heading &&
+        entry.s === s &&
+        entry.moving === moving &&
+        entry.hasCart === wantsCart
       ) {
-        rx = cached.rx;
-        ry = cached.ry;
-        rz = cached.rz;
-        shZ = cached.shZ;
-        cx = cached.cx;
-        cy = cached.cy;
-        cz = cached.cz;
-        ch = cached.ch;
-        cPitch = cached.cPitch;
-        cached.seenTick = tick;
+        rx = entry.rx;
+        ry = entry.ry;
+        rz = entry.rz;
+        shZ = entry.shZ;
+        shNx = entry.shNx;
+        shNy = entry.shNy;
+        shNz = entry.shNz;
+        shScale = entry.shScale;
+        cx = entry.cx;
+        cy = entry.cy;
+        cz = entry.cz;
+        ch = entry.ch;
+        cPitch = entry.cPitch;
+        entry.seenTick = tick;
       } else {
-        // Subtle lateral jitter so walking crowds spread across calle width, strictly clamped onto solid stone / bridges
-        // so neither the rendered center nor ANY decoded shoe-sole vertex EVER hangs over water or straddles a step cliff (F32)!
+        // Continuity anchor from previous resolved pose so nudging near bridge rims never snaps side-to-side
+        const anchorX = entry ? entry.rx : p.x;
+        const anchorY = entry ? entry.ry : p.y;
+        const hasAnchor = entry !== undefined;
+        // Subtle lateral lane offset so walking crowds spread across calle width without hanging over water (F32)
         let supported = !this.hasSupportIndex;
         if (moving) {
-          const laneOff = ((p.id % 5) - 2) * 0.42;
+          const laneOff = ((p.id % 5) - 2) * 0.34;
           const candX = p.x + Math.sin(p.heading) * laneOff;
           const candY = p.y - Math.cos(p.heading) * laneOff;
           if (this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10)) {
@@ -636,24 +758,78 @@ export class PeopleLayer {
           }
         }
         if (!supported && !this.isModelSupported(rx, ry, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10)) {
-          // Nudge bridge-end/rim-edge walkers smoothly onto level stone or coherent deck until ALL soles sit flush (<= 0.10 m spread)
+          // Nudge bridge-end/rim-edge walkers onto the closest coherent deck/stone point to their previous pose
           outer: for (const spread of [0.10, 0.16]) {
             for (const r of [0.18, 0.35, 0.55, 0.8, 1.1, 1.45, 1.85, 2.35, 2.9, 3.6]) {
+              let bestNx = rx;
+              let bestNy = ry;
+              let bestScore = Infinity;
               for (let a = 0; a < 16; a += 1) {
                 const ang = (a / 16) * Math.PI * 2;
                 const nx = p.x + Math.cos(ang) * r;
                 const ny = p.y + Math.sin(ang) * r;
                 if (this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, spread)) {
-                  rx = nx;
-                  ry = ny;
-                  break outer;
+                  const sc = hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : a;
+                  if (sc < bestScore) {
+                    bestScore = sc;
+                    bestNx = nx;
+                    bestNy = ny;
+                  }
                 }
+              }
+              if (bestScore < Infinity) {
+                rx = bestNx;
+                ry = bestNy;
+                break outer;
               }
             }
           }
         }
-        rz = this.surfaceZForModel(rx, ry, p.heading, s, this.shoeVerts, p.z, passerelleDeployed);
+        // Ground height STRICTLY from bottom-most sole vertices (never shin vertices!) so soles sit 0.000 m on rendered surface (F32)
+        rz = this.surfaceZForModel(rx, ry, p.heading, s, this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts, p.z, passerelleDeployed);
         shZ = this.surfaceAt(rx, ry, passerelleDeployed);
+        const norm = this.surfaceNormalAt(rx, ry, passerelleDeployed);
+        shNx = norm[0];
+        shNy = norm[1];
+        shNz = norm[2];
+        // Clamp shadow quad scale if near a bridge parapet, segment crease, or passerella plank edge so ZERO
+        // shadow corners ever overhang a drop-off or clip below an adjacent ramp (F32)!
+        shScale = s;
+        if (this.hasSupportIndex) {
+          shNormal.set(shNx, shNy, shNz);
+          quat.setFromUnitVectors(yAxis, shNormal);
+          let fittedSh = false;
+          for (const mult of [1.0, 0.72, 0.50, 0.34, 0.22]) {
+            const trySc = s * mult;
+            const half = 0.30 * trySc;
+            let ok = true;
+            for (const sx of [-half, half]) {
+              for (const sz of [-half, half]) {
+                pos.set(sx, 0, sz).applyQuaternion(quat);
+                const wx = rx + pos.x;
+                const wy = ry - pos.z;
+                const wz = shZ + 0.028 + pos.y;
+                const surf = this.surfaceAt(wx, wy, passerelleDeployed);
+                if (wz - surf < 0.002 || wz - surf > 0.068) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (!ok) break;
+            }
+            if (ok) {
+              shScale = trySc;
+              fittedSh = true;
+              break;
+            }
+          }
+          if (!fittedSh) {
+            shScale = s * 0.16;
+            shNx = 0;
+            shNy = 1;
+            shNz = 0;
+          }
+        }
         cz = rz;
         if (wantsCart) {
           const cs = 1.2;
@@ -716,28 +892,40 @@ export class PeopleLayer {
               if (placed) break;
             }
           }
-          cz = this.surfaceZForModel(cx, cy, ch, cs, this.cartVerts, rz, passerelleDeployed, cPitch);
+          cz = this.surfaceZForModel(cx, cy, ch, cs, this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts, rz, passerelleDeployed, cPitch);
         }
-        if (cached) {
-          cached.px = p.x;
-          cached.py = p.y;
-          cached.pz = p.z;
-          cached.ph = p.heading;
-          cached.s = s;
-          cached.moving = moving;
-          cached.hasCart = wantsCart;
-          cached.rx = rx;
-          cached.ry = ry;
-          cached.rz = rz;
-          cached.shZ = shZ;
-          cached.cx = cx;
-          cached.cy = cy;
-          cached.cz = cz;
-          cached.ch = ch;
-          cached.cPitch = cPitch;
-          cached.seenTick = tick;
+        const onElevated =
+          passerelleDeployed || (this.hasSupportIndex && this.deckInfoAt(rx, ry) !== null);
+        if (entry) {
+          entry.px = p.x;
+          entry.py = p.y;
+          entry.pz = p.z;
+          entry.ph = p.heading;
+          entry.s = s;
+          entry.moving = moving;
+          entry.hasCart = wantsCart;
+          entry.rx = rx;
+          entry.ry = ry;
+          entry.rz = rz;
+          entry.shZ = shZ;
+          entry.shNx = shNx;
+          entry.shNy = shNy;
+          entry.shNz = shNz;
+          entry.shScale = shScale;
+          entry.cx = cx;
+          entry.cy = cy;
+          entry.cz = cz;
+          entry.ch = ch;
+          entry.cPitch = cPitch;
+          entry.onElevated = onElevated;
+          entry.interpLinear = !onElevated && !entry.prevOnElevated;
+          entry.interpMidOk =
+            !this.hasSupportIndex ||
+            !entry.hasPrev ||
+            (entry.interpLinear && this.isSupportedPoint((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5));
+          entry.seenTick = tick;
         } else {
-          this.poseCache.set(p.id, {
+          entry = {
             px: p.x,
             py: p.y,
             pz: p.z,
@@ -749,30 +937,188 @@ export class PeopleLayer {
             ry,
             rz,
             shZ,
+            shNx,
+            shNy,
+            shNz,
+            shScale,
             cx,
             cy,
             cz,
             ch,
             cPitch,
+            hasPrev: false,
+            prevRx: rx,
+            prevRy: ry,
+            prevRz: rz,
+            prevShZ: shZ,
+            prevH: p.heading,
+            prevHasCart: wantsCart,
+            prevCx: cx,
+            prevCy: cy,
+            prevCz: cz,
+            prevCh: ch,
+            prevCPitch: cPitch,
+            onElevated,
+            prevOnElevated: onElevated,
+            interpLinear: !onElevated,
+            interpMidOk: true,
+            lastX: rx,
+            lastY: ry,
+            lastZ: rz,
             seenTick: tick,
-          });
+          };
+          this.poseCache.set(p.id, entry);
         }
       }
-      const strideBob = moving ? Math.abs(Math.sin(animSeconds * 7.2 + p.id)) * 0.08 : 0;
 
-      scale.set(s, s, s);
-      quat.setFromAxisAngle(yAxis, p.heading + Math.PI / 2);
-      pos.set(rx, rz + strideBob, -ry);
-      mat4.compose(pos, quat, scale);
-      this.peopleMesh.setMatrixAt(pCount, mat4);
-      this.peopleMesh.setColorAt(pCount, col.setHex(OUTFIT_HEX[p.outfit % OUTFIT_HEX.length]));
+      // Smooth 60 FPS sub-tick interpolation between 1 Hz simulation ticks so pedestrians walk naturally
+      // rather than freezing and teleporting once per second, while keeping soles flush with bridges/stone!
+      let drawX = rx;
+      let drawY = ry;
+      let drawZ = rz;
+      let drawH = p.heading;
+      let drawShZ = shZ;
+      let drawCx = cx;
+      let drawCy = cy;
+      let drawCz = cz;
+      let drawCh = ch;
+      let drawCPitch = cPitch;
+
+      const stepDist = entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
+      const canInterp = entry.hasPrev && clampedAlpha < 0.9999 && stepDist > 0.005 && stepDist <= 4.5;
+      if (canInterp) {
+        const ix = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
+        const iy = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
+        const ih = lerpAngle(entry.prevH, p.heading, clampedAlpha);
+        if (entry.interpLinear) {
+          // Fast path for ~95% of pedestrians walking on flat stone paving (zero per-frame polygon/bridge queries, R22!)
+          if (entry.interpMidOk) {
+            drawX = ix;
+            drawY = iy;
+            drawH = ih;
+            drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
+            drawShZ = entry.prevShZ + (shZ - entry.prevShZ) * clampedAlpha;
+          } else if (clampedAlpha < 0.5) {
+            drawX = entry.prevRx;
+            drawY = entry.prevRy;
+            drawZ = entry.prevRz;
+            drawH = entry.prevH;
+            drawShZ = entry.prevShZ;
+          }
+          if (wantsCart && entry.prevHasCart) {
+            const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
+            if (cartDist <= 4.5) {
+              drawCx = entry.prevCx + (cx - entry.prevCx) * clampedAlpha;
+              drawCy = entry.prevCy + (cy - entry.prevCy) * clampedAlpha;
+              drawCh = lerpAngle(entry.prevCh, ch, clampedAlpha);
+              drawCPitch = entry.prevCPitch + (cPitch - entry.prevCPitch) * clampedAlpha;
+              drawCz = entry.prevCz + (cz - entry.prevCz) * clampedAlpha;
+            }
+          }
+        } else {
+          if (!this.hasSupportIndex || this.isSupportedPoint(ix, iy)) {
+            drawX = ix;
+            drawY = iy;
+            drawH = ih;
+            const soleList = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
+            drawZ = this.surfaceZForModel(drawX, drawY, drawH, s, soleList, entry.prevRz + (rz - entry.prevRz) * clampedAlpha, passerelleDeployed);
+            drawShZ = this.surfaceAt(drawX, drawY, passerelleDeployed);
+          } else if (clampedAlpha < 0.5) {
+            drawX = entry.prevRx;
+            drawY = entry.prevRy;
+            drawZ = entry.prevRz;
+            drawH = entry.prevH;
+            drawShZ = entry.prevShZ;
+          }
+          if (wantsCart && entry.prevHasCart) {
+            const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
+            if (cartDist <= 4.5) {
+              const icx = entry.prevCx + (cx - entry.prevCx) * clampedAlpha;
+              const icy = entry.prevCy + (cy - entry.prevCy) * clampedAlpha;
+              if (!this.hasSupportIndex || this.isSupportedPoint(icx, icy)) {
+                drawCx = icx;
+                drawCy = icy;
+                drawCh = lerpAngle(entry.prevCh, ch, clampedAlpha);
+                drawCPitch = entry.prevCPitch + (cPitch - entry.prevCPitch) * clampedAlpha;
+                drawCz = this.surfaceZForModel(
+                  drawCx,
+                  drawCy,
+                  drawCh,
+                  1.2,
+                  this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts,
+                  drawZ,
+                  passerelleDeployed,
+                  drawCPitch,
+                );
+              }
+            }
+          }
+        }
+      }
+
+      entry.lastX = drawX;
+      entry.lastY = drawY;
+      entry.lastZ = drawZ;
+
+      // Drive GPU leg-and-arm walking gait only while genuinely walking (0 when standing still)
+      if (this.strideAttr) {
+        const gaitAmp = moving && (!entry.hasPrev || stepDist > 0.02) ? Math.min(1, p.speedMs / 1.25) : 0;
+        const gaitPhase = gaitAmp > 0 ? animSeconds * (3.8 + p.speedMs * 2.4) + p.id * 1.37 : 0;
+        this.strideAttr.setXY(pCount, gaitPhase, gaitAmp);
+      }
+
+      // Direct column-major Y-rotation + uniform scale matrix write (zero Quaternion/Matrix4 overhead at 60 FPS, R22)
+      const th = drawH + Math.PI * 0.5;
+      const csY = Math.cos(th) * s;
+      const snY = Math.sin(th) * s;
+      const pArr = this.peopleMesh.instanceMatrix.array as Float32Array;
+      const pOff = pCount * 16;
+      pArr[pOff] = csY;
+      pArr[pOff + 1] = 0;
+      pArr[pOff + 2] = -snY;
+      pArr[pOff + 3] = 0;
+      pArr[pOff + 4] = 0;
+      pArr[pOff + 5] = s;
+      pArr[pOff + 6] = 0;
+      pArr[pOff + 7] = 0;
+      pArr[pOff + 8] = snY;
+      pArr[pOff + 9] = 0;
+      pArr[pOff + 10] = csY;
+      pArr[pOff + 11] = 0;
+      pArr[pOff + 12] = drawX;
+      pArr[pOff + 13] = drawZ;
+      pArr[pOff + 14] = -drawY;
+      pArr[pOff + 15] = 1;
+      this.peopleMesh.setColorAt(pCount, OUTFIT_COLORS[p.outfit % OUTFIT_COLORS.length]);
       (this.peopleMesh.userData.personIds as number[])[pCount] = p.id;
       if (this.shadowMesh) {
-        scale.set(s, 1, s);
-        quat.identity();
-        pos.set(rx, shZ + 0.028, -ry);
-        mat4.compose(pos, quat, scale);
-        this.shadowMesh.setMatrixAt(pCount, mat4);
+        if (shNy > 0.999) {
+          const sArr = this.shadowMesh.instanceMatrix.array as Float32Array;
+          const sOff = pCount * 16;
+          sArr[sOff] = shScale;
+          sArr[sOff + 1] = 0;
+          sArr[sOff + 2] = 0;
+          sArr[sOff + 3] = 0;
+          sArr[sOff + 4] = 0;
+          sArr[sOff + 5] = 1;
+          sArr[sOff + 6] = 0;
+          sArr[sOff + 7] = 0;
+          sArr[sOff + 8] = 0;
+          sArr[sOff + 9] = 0;
+          sArr[sOff + 10] = shScale;
+          sArr[sOff + 11] = 0;
+          sArr[sOff + 12] = drawX;
+          sArr[sOff + 13] = drawShZ + 0.028;
+          sArr[sOff + 14] = -drawY;
+          sArr[sOff + 15] = 1;
+        } else {
+          scale.set(shScale, 1, shScale);
+          shNormal.set(shNx, shNy, shNz);
+          quat.setFromUnitVectors(yAxis, shNormal);
+          pos.set(drawX, drawShZ + 0.028, -drawY);
+          mat4.compose(pos, quat, scale);
+          this.shadowMesh.setMatrixAt(pCount, mat4);
+        }
       }
       pCount += 1;
 
@@ -781,12 +1127,12 @@ export class PeopleLayer {
       if (wantsCart && this.cartMesh && cCount < this.maxCarts) {
         const cs = 1.2;
         scale.set(cs, cs, cs);
-        quat.setFromAxisAngle(yAxis, ch + Math.PI / 2);
-        if (Math.abs(cPitch) > 0.001) {
-          pitchQuat.setFromAxisAngle(xAxis, cPitch);
+        quat.setFromAxisAngle(yAxis, drawCh + Math.PI / 2);
+        if (Math.abs(drawCPitch) > 0.001) {
+          pitchQuat.setFromAxisAngle(xAxis, drawCPitch);
           quat.multiply(pitchQuat);
         }
-        pos.set(cx, cz, -cy);
+        pos.set(drawCx, drawCz, -drawCy);
         mat4.compose(pos, quat, scale);
         this.cartMesh.setMatrixAt(cCount, mat4);
         (this.cartMesh.userData.personIds as number[])[cCount] = p.id;
@@ -805,6 +1151,7 @@ export class PeopleLayer {
     (this.peopleMesh.userData.personIds as number[]).length = pCount;
     this.peopleMesh.instanceMatrix.needsUpdate = true;
     if (this.peopleMesh.instanceColor) this.peopleMesh.instanceColor.needsUpdate = true;
+    if (this.strideAttr) this.strideAttr.needsUpdate = true;
     if (this.shadowMesh) {
       this.shadowMesh.count = pCount;
       this.shadowMesh.instanceMatrix.needsUpdate = true;

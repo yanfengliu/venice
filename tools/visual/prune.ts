@@ -1,4 +1,5 @@
-// Keep at most the newest 100 visual capture PNGs under artifacts/ (while keeping the latest run whole).
+// Rolling 100-image retention under artifacts/visual/: only prune the oldest 100 PNGs once
+// the next 100 have accumulated (total >= 200), while always keeping the newest run whole.
 
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -21,22 +22,19 @@ function collectPngs(dir: string, out: { path: string; mtime: number }[]): void 
   }
 }
 
-export function prune(base = ARTIFACTS, keep = 100): { kept: number; removed: number } {
+export function prune(base = ARTIFACTS, batch = 100): { kept: number; removed: number } {
   const visualDir = join(base, 'visual');
   const pngs: { path: string; mtime: number }[] = [];
   collectPngs(visualDir, pngs);
-  if (pngs.length <= keep) return { kept: pngs.length, removed: 0 };
-  pngs.sort((a, b) => b.mtime - a.mtime);
-  const newestDir = dirname(pngs[0].path);
+  if (pngs.length < batch * 2) return { kept: pngs.length, removed: 0 };
+  pngs.sort((a, b) => a.mtime - b.mtime); // oldest first
+  const newestDir = dirname(pngs[pngs.length - 1].path);
   let removed = 0;
-  let kept = 0;
   for (const item of pngs) {
-    if (kept < keep || dirname(item.path) === newestDir) {
-      kept += 1;
-    } else {
-      rmSync(item.path, { force: true });
-      removed += 1;
-    }
+    if (removed >= batch) break;
+    if (dirname(item.path) === newestDir) continue;
+    rmSync(item.path, { force: true });
+    removed += 1;
   }
-  return { kept, removed };
+  return { kept: pngs.length - removed, removed };
 }

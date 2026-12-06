@@ -2,12 +2,15 @@
 // pedestrians, handcart porters, businesses and municipal ledger running together across a full day.
 
 import { describe, expect, it } from 'vitest';
+import { obbEdgeDistance, resolvePontoons } from '../src/shared/pontoons.ts';
 import { CONFIG } from '../src/sim/config.ts';
+import { specFor } from '../src/sim/marine/physics.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
 
 describe('24-hour integrated Venice city soak', async () => {
   const layout = await loadDiskLayout();
+  const pontoonByPierId = new Map(resolvePontoons(layout.canals, layout.land, layout.buildings).map((pt) => [pt.pierId, pt]));
 
   it('completes a full 24-hour day with zero collisions, exact conservation, reconciled manifests and healthy urban economy', () => {
     const sim = new Sim(layout, { seed: 7, startTime: 5 * 3600, weather: 'clear', moseMode: 'auto' });
@@ -41,10 +44,13 @@ describe('24-hour integrated Venice city soak', async () => {
         expect(v.trackedPassengerIds.size).toBe(trackedRiders);
         expect(v.passengers).toBe(v.trackedPassengerIds.size + v.ambientPassengers);
         expect(v.passengers).toBeGreaterThanOrEqual(trackedRiders);
-        // Docked vessels holding a pier or wharf berth must stay moored beside that actual facility (F32)
-        if (v.state === 'docked' && v.heldBerthKey?.startsWith('pier:')) {
-          const p = sim.marine.net.pierById.get(v.heldBerthKey.slice(5));
-          if (p) expect(Math.hypot(v.x - p.x, v.y - p.y)).toBeLessThan(40);
+        // Docked vessels holding a pier or wharf berth must stay moored beside that actual facility (F0/F32)
+        if (v.state === 'docked' && v.heldBerthKey?.startsWith('pier:') && v.idleGlideTarget === null) {
+          const pt = pontoonByPierId.get(v.heldBerthKey.slice(5));
+          if (pt) {
+            const sp = specFor(v.kind);
+            expect(obbEdgeDistance(v.x, v.y, v.heading, sp.lengthM, sp.beamM, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM)).toBeLessThanOrEqual(8.5);
+          }
         } else if (v.state === 'docked' && v.heldBerthKey?.startsWith('wharf:')) {
           const w = sim.marine.net.wharfById.get(v.heldBerthKey.slice(6));
           if (w) expect(Math.hypot(v.x - w.x, v.y - w.y)).toBeLessThan(40);

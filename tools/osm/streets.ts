@@ -33,9 +33,10 @@ function classifyBridge(name: string | undefined, len: number): { style: BridgeS
   if (lower.includes('costituzione') || lower.includes('calatrava')) return { style: 'costituzione', arch: 4.6, width: 9.0 };
   if (lower.includes('guglie') || lower.includes('tre archi')) return { style: 'stone', arch: 4.5, width: 5.4 };
   if (lower.includes('sospiri')) return { style: 'stone', arch: 6.2, width: 2.8 };
+  if (lower.includes('manin')) return { style: 'stone', arch: 0.35, width: 2.6 };
   if (len > 30) return { style: 'stone', arch: 5.2, width: 5.6 };
   if (lower.includes('ferro') || lower.includes('acciaio')) return { style: 'iron', arch: 2.1, width: 3.0 };
-  return { style: 'stone', arch: Math.min(2.6, Math.max(1.4, len * 0.14)), width: Math.min(4.2, Math.max(2.4, len * 0.22)) };
+  return { style: 'stone', arch: Math.min(2.6, Math.max(1.85, len * 0.15)), width: Math.min(4.2, Math.max(2.4, len * 0.22)) };
 }
 
 function streetKind(way: OsmWay): StreetKind {
@@ -206,18 +207,41 @@ export function buildStreets(
       continue;
     }
     bridgeCenters.push([cx, cy]);
-    // Seat every OSM footbridge 1.2 m onto both stone abutments so walking edges entering/leaving
-    // the bridge deck never cross a hairline water gap between bank and square bridge end (F41).
+    // Seat every OSM footbridge onto BOTH solid stone banks (extending any short OSM bridge stub that
+    // ended mid-canal, e.g. Ponte Tron / Ponte dei Fuseri / Ponte de Piscina, so no bridge drops a low
+    // abutment into the middle of a navigable rio or leaves a hairline water gap, F0/F41).
     const ux = (b[0] - a[0]) / len;
     const uy = (b[1] - a[1]) / len;
-    const seat = Math.min(1.4, len * 0.2);
+    const baseSeat = Math.min(1.4, len * 0.2);
+    let ext0 = baseSeat;
+    if (!onSolidGround(a[0] - ux * ext0, a[1] - uy * ext0)) {
+      for (let d = baseSeat + 0.5; d <= 12; d += 0.5) {
+        if (onSolidGround(a[0] - ux * d, a[1] - uy * d)) {
+          ext0 = d + 1.0;
+          break;
+        }
+      }
+    }
+    let ext1 = baseSeat;
+    if (!onSolidGround(b[0] + ux * ext1, b[1] + uy * ext1)) {
+      for (let d = baseSeat + 0.5; d <= 12; d += 0.5) {
+        if (onSolidGround(b[0] + ux * d, b[1] + uy * d)) {
+          ext1 = d + 1.0;
+          break;
+        }
+      }
+    }
+    const x0 = round1(a[0] - ux * ext0);
+    const y0 = round1(a[1] - uy * ext0);
+    const x1 = round1(b[0] + ux * ext1);
+    const y1 = round1(b[1] + uy * ext1);
     rawBridges.push({
       id: bridgeId++,
       ...(w.tags.name ? { name: w.tags.name } : {}),
-      x0: round1(a[0] - ux * seat),
-      y0: round1(a[1] - uy * seat),
-      x1: round1(b[0] + ux * seat),
-      y1: round1(b[1] + uy * seat),
+      x0,
+      y0,
+      x1,
+      y1,
       width: round1(Math.max(2.6, spec.width)),
       arch: round1(spec.arch),
       style: spec.style,

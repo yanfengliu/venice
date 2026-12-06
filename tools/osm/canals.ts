@@ -4,6 +4,7 @@
 
 import { alongFlatPolyline, bridgeArchOffset, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
 import type { BuildingData, CanalEdge, CanalKind, CanalNode, Canals, Land, Pier, Stazio, Streets, Wharf } from '../../src/shared/layout.ts';
+import { resolvePontoons } from '../../src/shared/pontoons.ts';
 import { elevationAt, railElevationAt, sestiereAt, subdividePolyline } from '../../src/shared/sestieri.ts';
 import { CONFIG } from '../../src/sim/config.ts';
 import type { OsmData } from './lib/osm.ts';
@@ -539,11 +540,31 @@ export function buildCanals(
   }
   const waterways: RawWaterway[] = [];
 
-  for (const w of osm.taggedWays('waterway', 'canal')) {
-    const pts = simplify(osm.wayPoints(w), 1.8);
-    if (pts.length < 2 || polylineLength(pts) < 12) continue;
-    if (!pts.some((pt) => inBounds(pt, bounds, 60))) continue;
-    waterways.push({ pts, name: w.tags?.name, isFerry: false });
+  // Count OSM node reuse across all waterway=canal ways so true Venetian canal T-junctions
+  // (e.g. Rio San Luca x Rio dei Fuseri x Rio Orseolo x Bacino Orseolo) NEVER get skipped or merged away!
+  const canalWays = [...osm.taggedWays('waterway', 'canal')];
+  const canalNodeUse = new Map<number, number>();
+  for (const w of canalWays) {
+    for (const nid of w.nodes) {
+      canalNodeUse.set(nid, (canalNodeUse.get(nid) ?? 0) + 1);
+    }
+  }
+  for (const w of canalWays) {
+    // Split every canal way at shared OSM junction nodes before 0.5 m simplification so every real
+    // rio intersection becomes an exact shared graph node without chord-cutting palazzo corners (F0).
+    const rawIds = w.nodes.filter((nid) => osm.hasNode(nid));
+    if (rawIds.length < 2) continue;
+    let segStart = 0;
+    for (let i = 1; i < rawIds.length; i += 1) {
+      const isJunction = i === rawIds.length - 1 || (canalNodeUse.get(rawIds[i]) ?? 0) >= 2;
+      if (!isJunction) continue;
+      const slicePts = rawIds.slice(segStart, i + 1).map((nid) => osm.xy(nid));
+      segStart = i;
+      const pts = simplify(slicePts, 0.5);
+      if (pts.length < 2 || polylineLength(pts) < 4) continue;
+      if (!pts.some((pt) => inBounds(pt, bounds, 60))) continue;
+      waterways.push({ pts, name: w.tags?.name, isFerry: false });
+    }
   }
 
   // Add ACTV ferry route geometries (Lines 1, 2, 4.1, 4.2, 5.1) for clean Grand Canal, Giudecca & Lagoon spine
@@ -645,11 +666,13 @@ export function buildCanals(
   // ---- Snap points into a connected canal graph -------------------------------------------
   const nodes: CanalNode[] = [];
   const SNAP_M = 16;
+  let spineNodeCount = Infinity;
 
-  const getOrCreateNode = (pt: Vec2, kind: CanalNode['kind'] = 'junction', name?: string): number => {
+  const getOrCreateNode = (pt: Vec2, kind: CanalNode['kind'] = 'junction', name?: string, snapM = SNAP_M): number => {
     const safePt = isOpenWater(pt[0], pt[1], 1.2) ? pt : snapToSafeWater(pt, 1.5, 36);
     for (let i = 0; i < nodes.length; i += 1) {
-      if (Math.hypot(nodes[i].x - safePt[0], nodes[i].y - safePt[1]) <= SNAP_M) {
+      const lim = i < spineNodeCount ? SNAP_M : snapM;
+      if (Math.hypot(nodes[i].x - safePt[0], nodes[i].y - safePt[1]) <= lim) {
         if (kind !== 'junction' && nodes[i].kind === 'junction') {
           nodes[i].kind = kind;
           if (name) nodes[i].name = name;
@@ -842,13 +865,30 @@ export function buildCanals(
     const rawOriented = a === lo ? pts : [...pts].reverse();
     const refined = refineWaterPolyline(rawOriented, isSpine);
     const flatPts = flat(refined);
-    const len = Math.max(2, polylineLength(refined));
+    let flatLen = 0;
+    for (let k = 2; k < flatPts.length; k += 2) {
+      flatLen += Math.hypot(flatPts[k] - flatPts[k - 2], flatPts[k + 1] - flatPts[k - 1]);
+    }
+    const len = Math.max(2, round1(flatLen));
 
-    // Verify EVERY 1 m sample of centerline & both travel lanes against BOTH dry land and building footprints!
+    // Verify EVERY 0.5 m sample (including exact rounded endpoints!) against BOTH dry land and building footprints!
     let minClearHalf = spec.width * 0.5;
     let effectiveWidth = spec.width;
     const hullPad = spec.kind === 'rio' ? 1.05 : 2.2;
-    const samples = Math.max(8, Math.ceil(len));
+    if (!isSpine) {
+      const endX = flatPts[flatPts.length - 2];
+      const endY = flatPts[flatPts.length - 1];
+      if (!isOpenWater(flatPts[0], flatPts[1], hullPad) || !isOpenWater(endX, endY, hullPad)) return false;
+    }
+    // Also test exact final-validator 1 m step coordinates so no rounding/grid-phase mismatch can slip through!
+    if (!isSpine) {
+      const vSteps = Math.max(8, Math.ceil(len));
+      for (let s = 0; s <= vSteps; s += 1) {
+        const sm = alongFlatPolyline(flatPts, (s / vSteps) * len);
+        if (!isOpenWater(sm.x, sm.y, hullPad)) return false;
+      }
+    }
+    const samples = Math.max(16, Math.ceil(len * 2));
     for (let s = 0; s <= samples; s += 1) {
       const distS = (s / samples) * len;
       const sample = alongFlatPolyline(flatPts, distS);
@@ -861,7 +901,11 @@ export function buildCanals(
         const h = Math.hypot(pF.x - pB.x, pF.y - pB.y) > 0.01 ? Math.atan2(pF.y - pB.y, pF.x - pB.x) : sample.heading;
         const c = Math.cos(h);
         const si = Math.sin(h);
-        for (const fl of [-5.4, -2.7, 0, 2.7, 5.4]) {
+        // Clamp longitudinal probe within edge span near T-junctions (matching wide-canal line 925;
+        // dead-end degree-1 tips are still trimmed with full +-5.6 m clearance below so sterns clear end walls!).
+        const backLim = Math.min(5.4, distS + 1.2);
+        const fwdLim = Math.min(5.4, len - distS + 1.2);
+        for (const fl of [-backLim, -backLim * 0.5, 0, fwdLim * 0.5, fwdLim]) {
           for (const fb of [-0.72, 0.72]) {
             if (hitsBuilding(sample.x + c * fl - si * fb, sample.y + si * fl + c * fb, 0.15)) return false;
           }
@@ -880,10 +924,13 @@ export function buildCanals(
       // Clamp effective width so FULL starboard/port vessel hulls (23.8 m × 4.2 m) NEVER enter dry banks or buildings (F0)!
       const maxOffset = Math.max(0, minClearHalf - 2.3);
       const maxWidthForLanes = maxOffset / (0.5 * CONFIG.marine.laneOffsetFraction);
-      // Inside narrow 23 m Canale di Cannaregio (around Guglie), keep 18.6 m two-way lanes so docked vaporetti fit 100% wet beside traffic!
+      // Inside straight Guglie stretch of Canale di Cannaregio, keep 18.6 m (2.65 m offset) so docked vaporetti
+      // fit 100% wet beside traffic; keep the curved Palazzo Labia mouth (e66/e67) at 19.0 m (~3.99 m offset) so
+      // turning vaporetti clear oncoming barges without bloating the Grand Canal n13 junction box!
       const midPt = alongFlatPolyline(flatPts, len * 0.5);
-      const inNarrowCannaregio = name === 'Canale di Cannaregio' && midPt.x > -840 && midPt.x < -460 && midPt.y < 850;
-      const capW = inNarrowCannaregio ? 18.6 : spec.width;
+      const inGuglieCannaregio = name === 'Canale di Cannaregio' && midPt.x > -840 && midPt.x < -580 && midPt.y < 850;
+      const inMouthCannaregio = name === 'Canale di Cannaregio' && midPt.x >= -580 && midPt.x < -460 && midPt.y < 850;
+      const capW = inGuglieCannaregio ? 18.6 : inMouthCannaregio ? 19.0 : spec.width;
       effectiveWidth = Math.max(7.0, Math.min(capW, maxWidthForLanes));
       // Verify BOTH travel lanes across FULL 23.8 m × 4.2 m vaporetto hull every 1 m at exact runtime smooth-chord heading
       const checkLanesClean = (w: number): boolean => {
@@ -976,7 +1023,7 @@ export function buildCanals(
   addPolylineSegments(westLagoonSpine, { kind: 'main', width: 26, depth: 4.0, speedLimit: 2.4 }, 'Canale della Scomenzera');
 
   // Add real OSM internal rii & minor canals (skipping duplicate ways for the spine channels already built cleanly above)
-  const spineNodeCount = nodes.length;
+  spineNodeCount = nodes.length;
   for (const ww of waterways) {
     if (ww.isFerry) continue;
     const lowerName = (ww.name ?? '').toLowerCase();
@@ -992,8 +1039,10 @@ export function buildCanals(
       continue;
     }
     const spec = classifyCanal(ww.name, false, ww.pts);
-    // Walk through vertices and create nodes at endpoints & sharp bends (~60 m intervals)
-    let startIdx = getOrCreateNode(ww.pts[0]);
+    // Use tight 6 m snap radius on internal rii so true OSM canal junctions merge cleanly without
+    // bending a rio segment into an adjacent building corner!
+    const rioSnap = 6;
+    let startIdx = getOrCreateNode(ww.pts[0], 'junction', undefined, rioSnap);
     let segPts: Vec2[] = [[nodes[startIdx].x, nodes[startIdx].y]];
     let accum = 0;
     for (let i = 1; i < ww.pts.length; i += 1) {
@@ -1002,7 +1051,8 @@ export function buildCanals(
       // Check if close to any existing node
       let hitNode = -1;
       for (let n = 0; n < nodes.length; n += 1) {
-        if (n !== startIdx && Math.hypot(nodes[n].x - pt[0], nodes[n].y - pt[1]) <= SNAP_M) {
+        const lim = n < spineNodeCount ? SNAP_M : rioSnap;
+        if (n !== startIdx && Math.hypot(nodes[n].x - pt[0], nodes[n].y - pt[1]) <= lim) {
           hitNode = n;
           break;
         }
@@ -1030,7 +1080,7 @@ export function buildCanals(
         }
       }
       if (hitNode !== -1 || i === ww.pts.length - 1 || accum >= 75) {
-        const endIdx = hitNode !== -1 ? hitNode : getOrCreateNode(pt);
+        const endIdx = hitNode !== -1 ? hitNode : getOrCreateNode(pt, 'junction', undefined, rioSnap);
         segPts.push([nodes[endIdx].x, nodes[endIdx].y]);
         pushCanalEdge(startIdx, endIdx, segPts, spec, ww.name);
         startIdx = endIdx;
@@ -1042,7 +1092,8 @@ export function buildCanals(
     }
   }
 
-  // Connect any nearby dangling canal endpoints (within 32 m) to ensure inner rii join the main canal network
+  // Connect nearby dangling canal endpoints (within 36 m direct, or up to 105 m via open-water grid routing
+  // onto a wide Grand Canal / Giudecca spine node, e.g. Rio di San Moisè & Rio San Luca -> Bacino Orseolo!)
   const degree = new Int32Array(nodes.length);
   for (const e of edges) {
     degree[e.a] += 1;
@@ -1051,7 +1102,7 @@ export function buildCanals(
   for (let i = 0; i < nodes.length; i += 1) {
     if (degree[i] > 1) continue;
     let best = -1;
-    let bestD = 32;
+    let bestD = 36;
     for (let j = 0; j < nodes.length; j += 1) {
       if (i === j) continue;
       const d = Math.hypot(nodes[i].x - nodes[j].x, nodes[i].y - nodes[j].y);
@@ -1073,6 +1124,65 @@ export function buildCanals(
       if (added) {
         degree[i] += 1;
         degree[best] += 1;
+        continue;
+      }
+    }
+    // Try open-water grid routing onto the nearest main spine node (<= 105 m) so canal mouths like Rio di San Moisè join the Grand Canal!
+    let bestSpine = -1;
+    let bestSpineD = 105;
+    for (let j = 0; j < spineNodeCount; j += 1) {
+      if (i === j || edgeKeys.has(`${Math.min(i, j)}:${Math.max(i, j)}`)) continue;
+      const d = Math.hypot(nodes[i].x - nodes[j].x, nodes[i].y - nodes[j].y);
+      if (d < bestSpineD) {
+        bestSpineD = d;
+        bestSpine = j;
+      }
+    }
+    if (bestSpine !== -1) {
+      const routed = routeWaterGrid([nodes[i].x, nodes[i].y], [nodes[bestSpine].x, nodes[bestSpine].y]);
+      if (routed && routed.length >= 2 && polylineLength(routed) <= bestSpineD * 1.45 + 15) {
+        routed[0] = [nodes[i].x, nodes[i].y];
+        routed[routed.length - 1] = [nodes[bestSpine].x, nodes[bestSpine].y];
+        // Never add a synthetic connector that runs collinearly on top of an existing spine edge
+        // (would create duplicate parallel arms at a wide junction like n69 and bloat stop-lines to 88 m!).
+        const rFlat = flat(routed);
+        const rLen = polylineLength(routed);
+        let overlapsSpine = false;
+        if (rLen > 24) {
+          for (const frac of [0.25, 0.45, 0.65]) {
+            const p = alongFlatPolyline(rFlat, rLen * frac);
+            for (const se of edges) {
+              if (se.kind === 'rio' || se.a >= spineNodeCount || se.b >= spineNodeCount) continue;
+              const na = nodes[se.a];
+              const nb = nodes[se.b];
+              const pad = 16;
+              if (
+                p.x < Math.min(na.x, nb.x) - pad ||
+                p.x > Math.max(na.x, nb.x) + pad ||
+                p.y < Math.min(na.y, nb.y) - pad ||
+                p.y > Math.max(na.y, nb.y) + pad
+              ) {
+                continue;
+              }
+              for (let s = 0; s <= se.length; s += 6) {
+                const q = alongFlatPolyline(se.pts, Math.min(se.length, s));
+                if (Math.hypot(p.x - q.x, p.y - q.y) < 10) {
+                  overlapsSpine = true;
+                  break;
+                }
+              }
+              if (overlapsSpine) break;
+            }
+            if (overlapsSpine) break;
+          }
+        }
+        if (!overlapsSpine) {
+          const added = pushCanalEdge(i, bestSpine, routed, { kind: 'rio', width: 8.5, depth: 2.2, speedLimit: 1.4 });
+          if (added) {
+            degree[i] += 1;
+            degree[bestSpine] += 1;
+          }
+        }
       }
     }
   }
@@ -1139,19 +1249,132 @@ export function buildCanals(
       const startS = side === 0 ? trimDist : 0;
       const endS = side === 0 ? e.length : e.length - trimDist;
       const newLen = Math.max(4, endS - startS);
-      const segs = Math.max(2, Math.ceil(newLen / 8));
+      const segs = Math.max(2, Math.ceil(newLen / 2.5));
       const newPts: Vec2[] = [];
       for (let k = 0; k <= segs; k += 1) {
         const sm = alongFlatPolyline(e.pts, startS + (k / segs) * newLen);
         newPts.push([round1(sm.x), round1(sm.y)]);
       }
+      const newFlat = flat(newPts);
+      const newPolyLen = round1(polylineLength(newPts));
+      const padCheck = e.kind === 'rio' ? 1.05 : 1.75;
+      let trimOk = true;
+      for (let k = 0; k <= Math.max(8, Math.ceil(newPolyLen)); k += 1) {
+        const sm = alongFlatPolyline(newFlat, (k / Math.max(8, Math.ceil(newPolyLen))) * newPolyLen);
+        if (!isOpenWater(sm.x, sm.y, padCheck)) {
+          trimOk = false;
+          break;
+        }
+      }
+      if (!trimOk) continue;
       const tipPt = side === 0 ? newPts[0] : newPts[newPts.length - 1];
       keptNodes[tipNode].x = tipPt[0];
       keptNodes[tipNode].y = tipPt[1];
-      e.pts = flat(newPts);
-      e.length = round1(polylineLength(newPts));
+      e.pts = newFlat;
+      e.length = newPolyLen;
       e.clearance = computeEdgeBridgeClearance(e.pts, e.length, e.width);
     }
+  }
+
+  // Collapse orphan degree-2 plain junction nodes splitting a single-direction narrow rio (e.g. Rio dei
+  // Scoacamini / Rio Orseolo after OSM junction splitting & water pruning) so two boats can NEVER lock
+  // opposing halves of one narrow 8.5 m corridor and meet nose-to-nose mid-rio (F1/F31)!
+  {
+    const aliveNodes = new Uint8Array(keptNodes.length).fill(1);
+    const activeEdges: (CanalEdge | null)[] = keptEdges.map((e) => e);
+    const orientPts = (pts: readonly number[], reverse: boolean): Vec2[] => {
+      const out: Vec2[] = [];
+      if (!reverse) {
+        for (let i = 0; i < pts.length; i += 2) out.push([pts[i], pts[i + 1]]);
+      } else {
+        for (let i = pts.length - 2; i >= 0; i -= 2) out.push([pts[i], pts[i + 1]]);
+      }
+      return out;
+    };
+    let mergedAny = true;
+    while (mergedAny) {
+      mergedAny = false;
+      const inc: number[][] = Array.from({ length: keptNodes.length }, () => []);
+      for (let ei = 0; ei < activeEdges.length; ei += 1) {
+        const e = activeEdges[ei];
+        if (!e) continue;
+        inc[e.a].push(ei);
+        inc[e.b].push(ei);
+      }
+      for (let u = 0; u < keptNodes.length; u += 1) {
+        if (!aliveNodes[u] || keptNodes[u].kind !== 'junction') continue;
+        if (inc[u].length !== 2) continue;
+        const ei1 = inc[u][0];
+        const ei2 = inc[u][1];
+        const e1 = activeEdges[ei1];
+        const e2 = activeEdges[ei2];
+        if (!e1 || !e2 || ei1 === ei2) continue;
+        if (e1.kind !== 'rio' || e2.kind !== 'rio' || e1.width >= 18.5 || e2.width >= 18.5) continue;
+        const a = e1.a === u ? e1.b : e1.a;
+        const b = e2.a === u ? e2.b : e2.a;
+        if (a === b) continue;
+        // Avoid creating a duplicate parallel edge between a and b
+        let hasParallel = false;
+        for (const oei of inc[a]) {
+          const oe = activeEdges[oei];
+          if (!oe || oei === ei1 || oei === ei2) continue;
+          if ((oe.a === a && oe.b === b) || (oe.a === b && oe.b === a)) {
+            hasParallel = true;
+            break;
+          }
+        }
+        if (hasParallel) continue;
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        // Assemble polyline from lo -> u -> hi
+        const firstE = lo === a ? e1 : e2;
+        const secondE = lo === a ? e2 : e1;
+        const p1 = orientPts(firstE.pts, firstE.a !== lo);
+        const p2 = orientPts(secondE.pts, secondE.a !== u);
+        const combined: Vec2[] = [...p1, ...p2.slice(1)];
+        const cFlat = flat(combined);
+        const cLen = Math.max(2, round1(polylineLength(combined)));
+        const cWidth = Math.min(e1.width, e2.width);
+        activeEdges[ei1] = {
+          id: ei1,
+          a: lo,
+          b: hi,
+          pts: cFlat,
+          length: cLen,
+          width: cWidth,
+          depth: Math.min(e1.depth, e2.depth),
+          clearance: Math.min(e1.clearance, e2.clearance),
+          speedLimit: Math.min(e1.speedLimit, e2.speedLimit),
+          kind: 'rio',
+          ...(firstE.name || secondE.name ? { name: firstE.name ?? secondE.name } : {}),
+        };
+        activeEdges[ei2] = null;
+        aliveNodes[u] = 0;
+        mergedAny = true;
+        break;
+      }
+    }
+    const compactMap = new Int32Array(keptNodes.length).fill(-1);
+    const compactedNodes: CanalNode[] = [];
+    for (let i = 0; i < keptNodes.length; i += 1) {
+      if (!aliveNodes[i]) continue;
+      compactMap[i] = compactedNodes.length;
+      compactedNodes.push({ ...keptNodes[i], id: compactedNodes.length });
+    }
+    const compactedEdges: CanalEdge[] = [];
+    for (const e of activeEdges) {
+      if (!e) continue;
+      compactedEdges.push({
+        ...e,
+        id: compactedEdges.length,
+        a: compactMap[e.a],
+        b: compactMap[e.b],
+      });
+    }
+    keptNodes.length = 0;
+    keptNodes.push(...compactedNodes);
+    keptEdges.length = 0;
+    keptEdges.push(...compactedEdges);
   }
 
   const nearestCanalNode = (pt: Vec2, preferWide = false, minExitClearance = 0): number => {
@@ -1207,7 +1430,7 @@ export function buildCanals(
     { id: 'zattere', name: 'Zattere', pt: p(45.4296, 12.3254), lines: ['2', '4.1', '4.2'], berths: 2 },
     { id: 'san-basilio', name: 'San Basilio', pt: p(45.4312, 12.3183), lines: ['2'], berths: 2 },
     { id: 'guglie', name: 'Guglie', pt: p(45.4448, 12.3230), lines: ['4.1', '4.2'], berths: 2 },
-    { id: 'fondamente-nove', name: 'Fondamente Nove', pt: p(45.4437, 12.3414), lines: ['4.1', '4.2'], berths: 3 },
+    { id: 'fondamente-nove', name: 'Fondamente Nove', pt: p(45.44305, 12.34075), lines: ['4.1', '4.2'], berths: 3 },
   ];
 
   const createdSpurNodes = new Set<number>();
@@ -1488,11 +1711,22 @@ export function buildCanals(
       berths: s.berths,
     };
   });
+  // Align every pier's passenger boarding streetNode directly behind its resolved quay-flush floating pontoon
+  // so waiting riders stand immediately beside the pontoon gangway rather than 30-50 m away (F0)!
+  const resolvedPontoons = resolvePontoons(
+    { nodes: keptNodes, edges: keptEdges, piers, stazi: [], wharves: [], bricole: [], mooringPoles: [] },
+    land,
+    buildings,
+  );
+  for (const pt of resolvedPontoons) {
+    const pier = piers.find((item) => item.id === pt.pierId);
+    if (pier) pier.streetNode = resolveQuayStreetNode(pt.x, pt.y);
+  }
 
   // ---- Gondola Stazi & Traghetti Crossings ------------------------------------------------
   const staziSpecs: { id: string; name: string; pt: Vec2; kind: 'gondola' | 'traghetto'; pairPt?: Vec2; capacity: number }[] = [
     { id: 'stazio-molo', name: 'Stazio San Marco Molo', pt: p(45.4326, 12.3395), kind: 'gondola', capacity: 8 },
-    { id: 'stazio-bacino-orseolo', name: 'Stazio Bacino Orseolo', pt: p(45.4352, 12.3372), kind: 'gondola', capacity: 6 },
+    { id: 'stazio-bacino-orseolo', name: 'Stazio Bacino Orseolo', pt: p(45.43426, 12.33689), kind: 'gondola', capacity: 6 },
     { id: 'stazio-rialto', name: 'Stazio Riva del Carbon (Rialto)', pt: p(45.4372, 12.3358), kind: 'gondola', capacity: 6 },
     { id: 'stazio-san-toma', name: 'Stazio San Tomà', pt: p(45.4356, 12.3278), kind: 'gondola', capacity: 5 },
     { id: 'stazio-santa-sofia', name: 'Stazio Santa Sofia', pt: p(45.4402, 12.3340), kind: 'gondola', capacity: 5 },
@@ -1505,9 +1739,11 @@ export function buildCanals(
   ];
 
   const stazi: Stazio[] = staziSpecs.map((s) => {
-    // Require wide navigable basin + >= 2.35 m exit bridge clearance for gondola stazi so all moored gondolas
-    // have verified open-basin single-row berth slots and unobstructed exits at all normal tides (F0)
-    const canalNode = nearestCanalNode(s.pt, s.kind === 'gondola', s.kind === 'gondola' ? 2.35 : 0);
+    // Require >= 2.35 m exit bridge clearance for all gondola stazi so moored gondolas have legal exits at
+    // normal tides; keep Grand Canal / Bacino di San Marco stazi on wide canals while placing Stazio Bacino Orseolo
+    // directly inside its real enclosed Bacino Orseolo gondola basin behind Piazza San Marco (F0)!
+    const wantWide = s.id !== 'stazio-bacino-orseolo';
+    const canalNode = nearestCanalNode(s.pt, wantWide, s.kind === 'gondola' ? 2.35 : 0);
     const pairCanalNode = s.pairPt ? nearestCanalNode(s.pairPt, true) : undefined;
     const cn = keptNodes[canalNode];
     // Place every stazio marker strictly in open water beside its canalNode (<= 14 m, clear of buildings, F0/F32)
@@ -1534,11 +1770,11 @@ export function buildCanals(
     { id: 'wharf-san-marco', name: 'Riva San Marco / San Zaccaria', pt: p(45.4333, 12.3422), kind: 'wharf', berths: 3 },
     { id: 'wharf-dorsoduro', name: 'Zattere / San Basilio Wharf', pt: p(45.4296, 12.3248), kind: 'wharf', berths: 3 },
     { id: 'wharf-cannaregio', name: 'Riva Tre Archi & Cannaregio Wharf', pt: p(45.4455, 12.3210), kind: 'wharf', berths: 3 },
-    { id: 'wharf-fondamente-nove', name: 'Fondamente Nove Supply Wharf', pt: p(45.4437, 12.3414), kind: 'wharf', berths: 3 },
+    { id: 'wharf-fondamente-nove', name: 'Fondamente Nove Supply Wharf', pt: p(45.4417, 12.3425), kind: 'wharf', berths: 3 },
     { id: 'wharf-castello', name: 'Arsenale / Via Garibaldi Wharf', pt: p(45.4326, 12.3492), kind: 'wharf', berths: 2 },
     { id: 'wharf-giudecca', name: 'Giudecca Palanca Wharf', pt: p(45.4266, 12.3266), kind: 'wharf', berths: 2 },
     { id: 'wharf-veritas-san-polo', name: 'Veritas Refuse Wharf (San Polo)', pt: p(45.4368, 12.3347), kind: 'waste', berths: 2 },
-    { id: 'wharf-veritas-castello', name: 'Veritas Refuse Wharf (Castello)', pt: p(45.4336, 12.3468), kind: 'waste', berths: 2 },
+    { id: 'wharf-veritas-castello', name: 'Veritas Refuse Wharf (Castello)', pt: p(45.4339, 12.3444), kind: 'waste', berths: 2 },
   ];
 
   const wharves: Wharf[] = wharfSpecs.map((w) => {
@@ -1564,6 +1800,7 @@ export function buildCanals(
   const isPoleClear = (px: number, py: number, poleRadius: number): boolean => {
     if (!isOpenWater(px, py, poleRadius + 0.6)) return false;
     for (const p of piers) if (Math.hypot(px - p.x, py - p.y) < 34) return false;
+    for (const pt of resolvedPontoons) if (Math.hypot(px - pt.x, py - pt.y) < 42) return false;
     for (const w of wharves) if (Math.hypot(px - w.x, py - w.y) < 36) return false;
     for (const st of stazi) if (Math.hypot(px - st.x, py - st.y) < 26) return false;
     for (const br of streets.bridges) {

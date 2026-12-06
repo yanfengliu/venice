@@ -280,32 +280,57 @@ export function buildBuildings(
     else east.push(entry);
   };
 
-  // Collect all way IDs that already participate as outer/inner members of a tagged building multipolygon
-  // relation so we NEVER emit a duplicate solid building polygon on top of a relation's open courtyard (F21)!
-  const relMemberWayIds = new Set<number>();
+  // Collect ONLY outer member way IDs of tagged building multipolygon relations so we NEVER emit a duplicate
+  // solid outer building on top of a relation's open courtyard, while PRESERVING independently tagged inner-courtyard
+  // buildings (e.g. Questura tower, Campo Santa Margherita huts) and inheriting outer-way names/metadata (F21)!
+  const relOuterWayIds = new Set<number>();
   for (const r of osm.taggedRelations('building')) {
     if (!r.tags || r.tags.building === 'no') continue;
     for (const m of r.members) {
-      if (m.type === 'way') relMemberWayIds.add(m.ref);
+      if (m.type === 'way' && m.role !== 'inner') relOuterWayIds.add(m.ref);
     }
   }
 
+  // Skip floating OSM ferry/vaporetto pontoon shelters (rendered dynamically as tide-following ACTV pontoons in props.ts)
+  // so raw static OSM pontoon roofs never sit as terracotta houses in the water blocking ACTV berths (F0).
+  const isFloatingFerryShelter = (tags: Tags): boolean =>
+    tags.man_made === 'pier' ||
+    tags.ferry === 'yes' ||
+    (tags.public_transport === 'platform' && tags.building !== 'train_station' && tags.train !== 'yes');
+
   for (const r of osm.taggedRelations('building')) {
-    if (!r.tags || r.tags.building === 'no') continue;
+    if (!r.tags || r.tags.building === 'no' || isFloatingFerryShelter(r.tags)) continue;
+    // Inherit missing metadata (name, specific building type, height, levels, amenity, tourism) from outer member ways
+    const mergedTags: Tags = {};
+    for (const m of r.members) {
+      if (m.type !== 'way' || m.role === 'inner') continue;
+      const w = osm.ways.get(m.ref);
+      if (!w?.tags) continue;
+      for (const [k, v] of Object.entries(w.tags)) {
+        if (!mergedTags[k] || (k === 'building' && mergedTags[k] === 'yes' && v !== 'yes')) {
+          mergedTags[k] = v;
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(r.tags)) {
+      if (k === 'building' && v === 'yes' && mergedTags.building && mergedTags.building !== 'yes') continue;
+      mergedTags[k] = v;
+    }
+    if (isFloatingFerryShelter(mergedTags)) continue;
     for (const poly of osm.relationPolygons(r)) {
-      pushPoly(poly.outer, r.tags, poly.holes);
+      pushPoly(poly.outer, mergedTags, poly.holes);
     }
   }
 
   for (const w of osm.taggedWays('building')) {
-    if (!w.tags || w.tags.building === 'no' || w.tags.building === 'roof') continue;
-    if (relMemberWayIds.has(w.id)) continue;
+    if (!w.tags || w.tags.building === 'no' || w.tags.building === 'roof' || isFloatingFerryShelter(w.tags)) continue;
+    if (relOuterWayIds.has(w.id)) continue;
     const ring = osm.wayRing(w);
     if (ring) pushPoly(ring, w.tags);
   }
 
-  // Deduplicate any remaining standalone solid (hole-less) building polygon that completely covers
-  // another building's preserved courtyard hole (e.g. separately-mapped outer way duplicating a relation, F21)
+  // Deduplicate any remaining standalone solid (hole-less) building polygon that duplicates a multipolygon's
+  // outer footprint over its preserved courtyard hole, NEVER erasing smaller/exact inner-courtyard buildings (F21).
   const dropDuplicateOverCourtyard = (list: BuildingData[], allOwners: BuildingData[]): BuildingData[] => {
     const holeOwners = allOwners.filter((o) => o.holes && o.holes.length > 0);
     return list.filter((b) => {
@@ -330,9 +355,9 @@ export function buildBuildings(
           hArea = Math.abs(hArea) * 0.5;
           hx /= h.length / 2;
           hy /= h.length / 2;
-          // If a solid building contains the courtyard's centroid AND is larger than the courtyard itself
-          // (so it is NOT a small inner courtyard annex/pavilion), it is a duplicate outer footprint covering the courtyard!
-          if (bArea > hArea * 0.95 && pointInFlatRing(hx, hy, b.poly)) {
+          // Only drop when solid building is strictly larger than the courtyard hole (> 1.35x) AND covers >= 60% of
+          // its vertices — i.e., a duplicate solid outer silhouette covering both building and courtyard, never an inner annex/tower/hut!
+          if (bArea > hArea * 1.35 && pointInFlatRing(hx, hy, b.poly)) {
             let coveredVerts = 0;
             const hn = h.length / 2;
             for (let k = 0; k < h.length; k += 2) {

@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { alongFlatPolyline, bridgeArchOffset, closestOnSegment, dist, pointInFlatRing } from '../src/shared/geo.ts';
+import { resolvePontoons, starboardOffsetForCanal } from '../src/shared/pontoons.ts';
 import { elevationAt, railElevationAt, subdividePolyline } from '../src/shared/sestieri.ts';
 import { WalkNet } from '../src/sim/city/walk-net.ts';
 import { CONFIG } from '../src/sim/config.ts';
@@ -188,7 +189,7 @@ describe('Venice OSM layout', async () => {
       if ((e.kind === 'grand' || e.kind === 'giudecca' || (e.kind === 'main' && !/Approach$/.test(e.name ?? ''))) && e.width < 18.5) {
         narrowSpines += 1;
       }
-      const off = e.kind === 'rio' || e.width < 18.5 ? 0 : Math.min(8.5, e.width * 0.5 * CONFIG.marine.laneOffsetFraction);
+      const off = starboardOffsetForCanal(e.kind, e.width, CONFIG.marine.laneOffsetFraction);
       const halfBeam = e.kind === 'rio' ? 0.7 : 1.7;
       const steps = Math.max(4, Math.ceil(e.length / 1.0));
       for (let s = 0; s <= steps; s += 1) {
@@ -218,13 +219,15 @@ describe('Venice OSM layout', async () => {
     expect(narrowSpines).toBe(0);
 
     // F32: every ACTV pier pontoon's ALL 4 corners sit strictly in open water within 18 m of its canalNode,
-    // and every pier/wharf/stazio streetNode sits strictly on solid ground (never over water!)
+    // and every pier/wharf/stazio streetNode sits strictly on solid ground immediately behind its resolved quay-flush pontoon!
+    const pontoonsByPierId = new Map(resolvePontoons(layout.canals, layout.land, layout.buildings).map((pt) => [pt.pierId, pt]));
     for (const pier of layout.canals.piers) {
       const cn = layout.canals.nodes[pier.canalNode];
+      const pt = pontoonsByPierId.get(pier.id)!;
       const psx = layout.streets.nodes[pier.streetNode * 3];
       const psy = layout.streets.nodes[pier.streetNode * 3 + 1];
       expect(dist([pier.x, pier.y], [cn.x, cn.y]), `pier ${pier.id} canalNode distance`).toBeLessThanOrEqual(18);
-      expect(dist([pier.x, pier.y], [psx, psy]), `pier ${pier.id} streetNode handoff distance`).toBeLessThanOrEqual(38);
+      expect(dist([pt.x, pt.y], [psx, psy]), `pier ${pier.id} pontoon-to-streetNode handoff distance`).toBeLessThanOrEqual(32);
       expect(isOpenWater(pier.x, pier.y), `pier ${pier.id} open water`).toBe(true);
       for (const dx of [-5.75, 5.75]) {
         for (const dy of [-2.2, 2.2]) {

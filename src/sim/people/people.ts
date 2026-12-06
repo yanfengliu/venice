@@ -138,10 +138,16 @@ export class PeopleSim {
   private readonly centroComp: number;
   private readonly mainPiers: readonly Pier[];
   private readonly gondolaStazi: readonly Stazio[];
+  private readonly edgeGeoLengths: Float64Array;
 
   constructor(layout: Layout, rng: Rng, economy: EconomySim, marine: MarineSim, startSecondsOfDay: number) {
     this.layout = layout;
     this.walkNet = new WalkNet(layout.streets);
+    this.edgeGeoLengths = new Float64Array(layout.streets.edges.length);
+    for (let i = 0; i < layout.streets.edges.length; i += 1) {
+      const e = layout.streets.edges[i];
+      this.edgeGeoLengths[i] = Math.max(0.5, Math.hypot(this.walkNet.x(e.b) - this.walkNet.x(e.a), this.walkNet.y(e.b) - this.walkNet.y(e.a)));
+    }
     this.rng = rng;
     this.economy = economy;
     this.marine = marine;
@@ -1047,9 +1053,10 @@ export class PeopleSim {
     p.speedMs = baseSpeed * mult;
     p.edgeProgressM += p.speedMs * dt;
 
-    while (p.pathIdx < p.path.length && p.edgeProgressM >= this.walkNet.streets.edges[p.path[p.pathIdx]].length) {
-      const doneEdge = this.walkNet.streets.edges[p.path[p.pathIdx]];
-      p.edgeProgressM -= doneEdge.length;
+    while (p.pathIdx < p.path.length && p.edgeProgressM >= this.edgeGeoLengths[p.path[p.pathIdx]]) {
+      const doneIdx = p.path[p.pathIdx];
+      const doneEdge = this.walkNet.streets.edges[doneIdx];
+      p.edgeProgressM -= this.edgeGeoLengths[doneIdx];
       p.nodeId = doneEdge.a === p.nodeId ? doneEdge.b : doneEdge.a;
       p.pathIdx += 1;
     }
@@ -1059,11 +1066,11 @@ export class PeopleSim {
       const curEdge = this.walkNet.streets.edges[curIdx];
       const from = p.nodeId;
       const to = curEdge.a === from ? curEdge.b : curEdge.a;
-      const t = clamp(p.edgeProgressM / Math.max(0.5, curEdge.length), 0, 1);
       const ax = this.walkNet.x(from);
       const ay = this.walkNet.y(from);
       const bx = this.walkNet.x(to);
       const by = this.walkNet.y(to);
+      const t = clamp(p.edgeProgressM / this.edgeGeoLengths[curIdx], 0, 1);
       p.x = ax + (bx - ax) * t;
       p.y = ay + (by - ay) * t;
       p.z = this.walkNet.elevationOnEdge(curIdx, curEdge.a === from ? t : 1 - t, tide.passerelleDeployed);

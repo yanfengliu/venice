@@ -28,10 +28,28 @@ const projScreen = new THREE.Matrix4();
 const wakeSphere = new THREE.Sphere();
 const wakeCenter = new THREE.Vector3();
 
+interface PrevVesselPose {
+  x: number;
+  y: number;
+  heading: number;
+  heaveM: number;
+  pitchRad: number;
+  rollRad: number;
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+
 export class VesselLayer {
   readonly group = new THREE.Group();
   private readonly meshes = new Map<VesselClass, THREE.InstancedMesh>();
   private readonly glowMats: { kind: VesselClass; mat: THREE.MeshStandardMaterial }[] = [];
+  private readonly prevById = new Map<number, PrevVesselPose>();
+  private readonly renderedById = new Map<number, { x: number; y: number; h: number }>();
   readonly wakes: WakeEmitter[] = [];
 
   constructor(models: Models) {
@@ -70,6 +88,39 @@ export class VesselLayer {
     return total;
   }
 
+  /** Capture vessel poses immediately before a 1 Hz sim step so 60 FPS rendering interpolates smoothly. */
+  capturePrev(vessels: readonly Vessel[]): void {
+    for (let i = 0; i < vessels.length; i += 1) {
+      const v = vessels[i];
+      const existing = this.prevById.get(v.id);
+      if (existing) {
+        existing.x = v.x;
+        existing.y = v.y;
+        existing.heading = v.heading;
+        existing.heaveM = v.heaveM;
+        existing.pitchRad = v.pitchRad;
+        existing.rollRad = v.rollRad;
+      } else {
+        this.prevById.set(v.id, {
+          x: v.x,
+          y: v.y,
+          heading: v.heading,
+          heaveM: v.heaveM,
+          pitchRad: v.pitchRad,
+          rollRad: v.rollRad,
+        });
+      }
+    }
+  }
+
+  resetInterpolation(): void {
+    this.prevById.clear();
+  }
+
+  renderedPositionOf(id: number): { x: number; y: number; h: number } | null {
+    return this.renderedById.get(id) ?? null;
+  }
+
   update(
     vessels: readonly Vessel[],
     lagoonLevelM: number,
@@ -78,7 +129,9 @@ export class VesselLayer {
     camX = 0,
     camY = 0,
     camera?: THREE.Camera,
+    alpha = 1,
   ): readonly WakeEmitter[] {
+    const t = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     const counts = new Map<VesselClass, number>();
     for (const k of this.meshes.keys()) counts.set(k, 0);
 
@@ -107,30 +160,50 @@ export class VesselLayer {
       const idx = counts.get(v.kind) ?? 0;
       if (idx >= mesh.instanceMatrix.count) continue;
 
+      // Smooth 60 FPS sub-tick interpolation between 1 Hz simulation ticks
+      let vx = v.x;
+      let vy = v.y;
+      let vh = v.heading;
+      let vHeave = v.heaveM;
+      let vPitch = v.pitchRad;
+      let vRoll = v.rollRad;
+      if (t < 0.9999) {
+        const prev = this.prevById.get(v.id);
+        if (prev && Math.hypot(v.x - prev.x, v.y - prev.y) <= 18) {
+          vx = prev.x + (v.x - prev.x) * t;
+          vy = prev.y + (v.y - prev.y) * t;
+          vh = lerpAngle(prev.heading, v.heading, t);
+          vHeave = prev.heaveM + (v.heaveM - prev.heaveM) * t;
+          vPitch = prev.pitchRad + (v.pitchRad - prev.pitchRad) * t;
+          vRoll = prev.rollRad + (v.rollRad - prev.rollRad) * t;
+        }
+      }
+      this.renderedById.set(v.id, { x: vx, y: vy, h: lagoonLevelM + 1.5 });
+
       // Map (x east, y north) heading h (0 = east, CCW) -> Three (+x east, -z north, model +z forward)
       // When h=0 (+x east), rotate Y by +PI/2 so +z points to +x.
       // When h=PI/2 (+y north = -z), rotate Y by +PI so +z points to -z.
-      euler.set(-v.pitchRad, v.heading + Math.PI / 2, v.rollRad);
+      euler.set(-vPitch, vh + Math.PI / 2, vRoll);
       quat.setFromEuler(euler);
-      pos.set(v.x, lagoonLevelM + v.heaveM, -v.y);
+      pos.set(vx, lagoonLevelM + vHeave, -vy);
       mat4.compose(pos, quat, scale);
       mesh.setMatrixAt(idx, mat4);
       (mesh.userData.vesselIds as number[])[idx] = v.id;
       counts.set(v.kind, idx + 1);
 
-      // Collect directional Kelvin V-wake candidates with exact 3-tier frustum priority (F24):
-      // Tier 0: wake origin strictly inside camera frustum (100% of visible wake origins always beat off-screen wakes!)
-      // Tier 1: tight actual shader wake trail intersects frustum (center at 0.5*trailLen astern, radius <= 0.55*trailLen)
-      // Tier 2: completely outside frustum
-      if (v.groundSpeedMs > 0.8) {
-        const dx = Math.cos(v.heading);
-        const dy = Math.sin(v.heading);
+      // Collect directional Kelvin V-wake candidates with exact 3-tier frustum priority (F24, F45):
+      // Trigger on water-relative speed / hydrodynamic wakeIntensity (not just groundSpeedMs, so craft
+      // steaming against tidal current with full wakeIntensity = 1.0 always receive their visible wake!).
+      if (v.wakeIntensity > 0.02 || v.waterSpeedMs > 0.8 || v.groundSpeedMs > 0.8) {
+        const dx = Math.cos(vh);
+        const dy = Math.sin(vh);
         const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
         const radius = v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9;
-        const intensity = Math.min(1, v.wakeIntensity * 0.9 + (v.groundSpeedMs / 5.5) * 0.45);
-        const camDist = Math.hypot(v.x - camX, v.y - camY);
-        const wx = v.x - dx * back;
-        const wy = v.y - dy * back;
+        const effSpeed = Math.max(v.waterSpeedMs, v.groundSpeedMs);
+        const intensity = Math.min(1, v.wakeIntensity * 0.9 + (effSpeed / 5.5) * 0.45);
+        const camDist = Math.hypot(vx - camX, vy - camY);
+        const wx = vx - dx * back;
+        const wy = vy - dy * back;
         let tier = 0;
         if (hasFrustum) {
           const originVisible = frustum.containsPoint(wakeCenter.set(wx, lagoonLevelM, -wy));

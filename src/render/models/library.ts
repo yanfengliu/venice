@@ -191,15 +191,19 @@ export function glowingModelMaterial(
   return material;
 }
 
-/** Fast Lambert material where slot 2 (garment) takes per-instance color for 1,600+ crowd walkers at 60 FPS. */
-export function paintedSlotMaterial(paintedSlot: number): THREE.MeshLambertMaterial {
+/** Fast Lambert material where slot 2 (garment) takes per-instance color and optional GPU leg/arm walking gait. */
+export function paintedSlotMaterial(paintedSlot: number, animatedGait = false): THREE.MeshLambertMaterial {
   const material = new THREE.MeshLambertMaterial({
     vertexColors: true,
     flatShading: true,
   });
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float slot;')
+      .replace(
+        '#include <common>',
+        `#include <common>
+attribute float slot;${animatedGait ? '\nattribute vec2 aStride;' : ''}`,
+      )
       .replace(
         '#include <color_vertex>',
         `vColor = vec4(color.rgb, 1.0);
@@ -207,7 +211,40 @@ export function paintedSlotMaterial(paintedSlot: number): THREE.MeshLambertMater
         if (abs(slot - ${paintedSlot.toFixed(1)}) < 0.5) vColor.rgb = instanceColor.rgb;
 #endif`,
       );
+    if (animatedGait) {
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        if (aStride.y > 0.01) {
+          float gAmp = aStride.y;
+          float gSin = sin(aStride.x);
+          float gSwing = gSin * 0.44 * gAmp;
+          // Left & right legs pivot cleanly from hip (y = 0.80) without dipping soles below ground (y >= 0)
+          if (transformed.y < 0.80 && abs(transformed.x) > 0.02) {
+            float cL = cos(gSwing);
+            float sL = transformed.x < 0.0 ? sin(gSwing) : -sin(gSwing);
+            float dy = transformed.y - 0.80;
+            float dz = transformed.z;
+            transformed.y = max(0.0, 0.80 + dy * cL - dz * sL);
+            transformed.z = dy * sL + dz * cL;
+          } else if (transformed.y >= 0.74 && transformed.y <= 1.32 && abs(transformed.x) > 0.20) {
+            // Arms swing opposite to same-side legs around shoulder (y = 1.30)
+            float armA = gSwing * 0.72;
+            float cA = cos(armA);
+            float sA = transformed.x < 0.0 ? -sin(armA) : sin(armA);
+            float dy = transformed.y - 1.30;
+            float dz = transformed.z;
+            transformed.y = 1.30 + dy * cA - dz * sA;
+            transformed.z = dy * sA + dz * cA;
+          }
+          // Gentle upper-body vertical cadence lift synchronized to double-stride phase
+          if (transformed.y >= 0.78) {
+            transformed.y += abs(gSin) * 0.032 * gAmp;
+          }
+        }`,
+      );
+    }
   };
-  material.customProgramCacheKey = () => `venice-painted-lambert-${paintedSlot}`;
+  material.customProgramCacheKey = () => `venice-painted-lambert-${paintedSlot}-${animatedGait ? 'gait' : 'static'}`;
   return material;
 }
