@@ -277,13 +277,28 @@ export function buildPlaces(
   const isSolidLand = (x: number, y: number, pad = 0.5): boolean =>
     isOnLand(x, y) && isOnLand(x + pad, y) && isOnLand(x - pad, y) && isOnLand(x, y + pad) && isOnLand(x, y - pad);
 
+  const onAnyBridgeFootprint = (x: number, y: number, pad = 0.4): boolean => {
+    for (let bi = 0; bi < streets.bridges.length; bi += 1) {
+      const br = streets.bridges[bi];
+      const dx = br.x1 - br.x0;
+      const dy = br.y1 - br.y0;
+      const len = Math.hypot(dx, dy);
+      if (len < 1) continue;
+      const hw = (br.style === 'accademia' ? br.width * 0.5 + 0.04 : br.width * 0.5) + pad;
+      const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
+      if (proj < -pad || proj > len + pad) continue;
+      const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
+      if (perp <= hw) return true;
+    }
+    return false;
+  };
   const landStreetMask = new Uint8Array(streets.nodes.length / 3);
   const anyLandStreetMask = new Uint8Array(streets.nodes.length / 3);
   for (let i = 0; i < landStreetMask.length; i += 1) {
     const nx = streets.nodes[i * 3];
     const ny = streets.nodes[i * 3 + 1];
-    // Street door nodes must sit strictly on solid stone ground AND outside every building footprint/courtyard (F7)
-    if (bldgOuterAt(nx, ny) === -1 && isOnLand(nx, ny)) {
+    // Street door nodes must sit strictly on solid stone ground AND outside every building footprint/courtyard and bridge (F7, R17)
+    if (bldgOuterAt(nx, ny) === -1 && isOnLand(nx, ny) && !onAnyBridgeFootprint(nx, ny, 0.4)) {
       anyLandStreetMask[i] = 1;
       if (isSolidLand(nx, ny, 0.5)) landStreetMask[i] = 1;
     }

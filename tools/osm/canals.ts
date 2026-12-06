@@ -1617,6 +1617,21 @@ export function buildCanals(
   const resolveQuayStreetNode = (px: number, py: number): number => {
     // First search the nearest STRICTLY land-backed existing street node!
     let bestLandSn = -1;
+    const onBridgeSolid = (x: number, y: number, pad = 0.45): boolean => {
+      for (let bi = 0; bi < streets.bridges.length; bi += 1) {
+        const br = streets.bridges[bi];
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len = Math.hypot(dx, dy);
+        if (len < 1) continue;
+        const hw = (br.style === 'accademia' ? br.width * 0.5 + 0.04 : br.width * 0.5) + pad;
+        const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
+        if (proj < -pad || proj > len + pad) continue;
+        const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
+        if (perp <= hw) return true;
+      }
+      return false;
+    };
     let bestLandD = Infinity;
     for (const inset of [0.5, 0.1, 0]) {
       for (let i = 0; i < streets.nodes.length; i += 3) {
@@ -1624,7 +1639,7 @@ export function buildCanals(
         const sy = streets.nodes[i + 1];
         const d = Math.hypot(sx - px, sy - py);
         if (d >= bestLandD) continue;
-        if (!isSolidLandInset(sx, sy, inset)) continue;
+        if (!isSolidLandInset(sx, sy, inset) || onBridgeSolid(sx, sy, 0.4)) continue;
         bestLandD = d;
         bestLandSn = i / 3;
       }
@@ -1642,7 +1657,9 @@ export function buildCanals(
       const st = Math.max(16, Math.ceil(segL * 6));
       for (let k = 0; k <= st; k += 1) {
         const t = k / st;
-        if (isOpenWater(ax + (bx - ax) * t, ay + (by - ay) * t, 0)) return false;
+        const qx = ax + (bx - ax) * t;
+        const qy = ay + (by - ay) * t;
+        if (isOpenWater(qx, qy, 0) || onBridgeSolid(qx, qy, 0.35)) return false;
       }
       return true;
     };
@@ -1650,7 +1667,7 @@ export function buildCanals(
     for (let step = 5; step <= Math.min(34, Math.max(6, d - 1)); step += 1.5) {
       const tx = px + ux * step;
       const ty = py + uy * step;
-      if (isSolidLandInset(tx, ty, 0.6) && !hitsBuilding(tx, ty, 0.4) && segmentStaysOnLand(tx, ty, sx, sy)) {
+      if (isSolidLandInset(tx, ty, 0.6) && !hitsBuilding(tx, ty, 0.4) && !onBridgeSolid(tx, ty, 0.45) && segmentStaysOnLand(tx, ty, sx, sy)) {
         landPt = [round1(tx), round1(ty)];
         break;
       }
@@ -1664,7 +1681,7 @@ export function buildCanals(
             const ang = (a / 24) * Math.PI * 2;
             const tx = px + Math.cos(ang) * r;
             const ty = py + Math.sin(ang) * r;
-            if (!isSolidLandInset(tx, ty, reqInset) || hitsBuilding(tx, ty, 0.35)) continue;
+            if (!isSolidLandInset(tx, ty, reqInset) || hitsBuilding(tx, ty, 0.35) || onBridgeSolid(tx, ty, 0.45)) continue;
             if (!segmentStaysOnLand(tx, ty, sx, sy)) continue;
             const sc = r + Math.hypot(tx - sx, ty - sy) * 0.35;
             if (sc < bestScore) {

@@ -1,7 +1,7 @@
 // Streets & bridges section builder: real OSM Venetian calli, fondamenta, campi paths,
 // arched footbridges, Santa Lucia railway approaches and arrival portals.
 
-import { closestOnSegment, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
+import { bridgeArchOffset, closestOnSegment, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
 import type { BridgeData, BridgeStyle, BuildingData, Land, Portal, StreetEdge, StreetKind, Streets } from '../../src/shared/layout.ts';
 import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
 import type { OsmData, OsmWay } from './lib/osm.ts';
@@ -994,6 +994,526 @@ export function buildStreets(
   };
   stitchComponents();
 
+  // ---- Post-pass: clear ground walking nodes & edges from all 3D low bridge solids (R17) ----
+  // Preserves the exact set of rendered `rawBridges` (zero extra stitched bridges, canals untouched!)
+  // while guaranteeing every bridge entry/exit goes straight outward along the bridge axis to a
+  // collinear landing node and zero ground nodes or ground edges pierce bridge parapets or decks.
+  const bldgBoxesEarly = buildings.map((b) => makePolyBox(b.poly, b.holes ?? []));
+  const inAnyBldgEarly = (x: number, y: number): boolean => {
+    for (let i = 0; i < bldgBoxesEarly.length; i += 1) {
+      if (inPolyBox(x, y, bldgBoxesEarly[i])) return true;
+    }
+    return false;
+  };
+  const bGeoms = rawBridges.map((br) => {
+    const dx = br.x1 - br.x0;
+    const dy = br.y1 - br.y0;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    const nx = -uy;
+    const ny = ux;
+    const outerHW = br.style === 'accademia' ? br.width * 0.5 + 0.04 : br.width * 0.5;
+    const deckThick = br.style === 'rialto' ? 1.05 : 0.44;
+    const baseZ = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
+    const segs =
+      br.style === 'rialto'
+        ? 16
+        : br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione'
+          ? 12
+          : 6;
+    const padMax = outerHW + 0.6;
+    return {
+      br,
+      dx,
+      dy,
+      len,
+      ux,
+      uy,
+      nx,
+      ny,
+      outerHW,
+      deckThick,
+      baseZ,
+      segs,
+      minX: Math.min(br.x0, br.x1) - padMax,
+      maxX: Math.max(br.x0, br.x1) + padMax,
+      minY: Math.min(br.y0, br.y1) - padMax,
+      maxY: Math.max(br.y0, br.y1) + padMax,
+    };
+  });
+  const bDeckZ = (bg: (typeof bGeoms)[number], proj: number): number => {
+    const u = Math.max(0, Math.min(1, proj / bg.len));
+    const f = u * bg.segs;
+    const i0 = Math.min(bg.segs - 1, Math.floor(f));
+    const frac = f - i0;
+    const z0 = bg.baseZ + 0.25 + bridgeArchOffset(i0 / bg.segs, bg.br.arch);
+    const z1 = bg.baseZ + 0.25 + bridgeArchOffset((i0 + 1) / bg.segs, bg.br.arch);
+    return z0 + (z1 - z0) * frac;
+  };
+  const hitLowBridgeAt = (x: number, y: number, padPerp = 0.34, padProj = 0.06, skipIdx = -1): number => {
+    const gz = elevationAt(x, y);
+    for (let bi = 0; bi < bGeoms.length; bi += 1) {
+      if (bi === skipIdx) continue;
+      const bg = bGeoms[bi];
+      if (bg.len < 1.0) continue;
+      if (x < bg.minX || x > bg.maxX || y < bg.minY || y > bg.maxY) continue;
+      const proj = ((x - bg.br.x0) * bg.dx + (y - bg.br.y0) * bg.dy) / bg.len;
+      if (proj < -padProj || proj > bg.len + padProj) continue;
+      const perp = Math.abs(-(x - bg.br.x0) * bg.dy + (y - bg.br.y0) * bg.dx) / bg.len;
+      if (perp > bg.outerHW + padPerp) continue;
+      if (bDeckZ(bg, proj) - bg.deckThick < gz + 2.15) return bi;
+    }
+    return -1;
+  };
+  const hitLowBridgeSeg = (pa: Vec2, pb: Vec2, padPerp = 0.30, padProj = 0.05, skipIdx = -1): number => {
+    const len = dist(pa, pb);
+    const steps = Math.max(4, Math.ceil(len / 0.25));
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps;
+      const hit = hitLowBridgeAt(pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t, padPerp, padProj, skipIdx);
+      if (hit !== -1) return hit;
+    }
+    return -1;
+  };
+
+  // 1. Give every rendered bridge dedicated exact abutment end nodes + collinear outward landing nodes
+  const bridgeEndNodeSet = new Set<number>();
+  const protectedPostNodes = new Set<number>();
+  const edgeKeyOf = (u: number, v: number): string => (u < v ? `${u}:${v}` : `${v}:${u}`);
+  const bEnd0 = new Int32Array(bGeoms.length).fill(-1);
+  const bEnd1 = new Int32Array(bGeoms.length).fill(-1);
+  const bLand0 = new Int32Array(bGeoms.length).fill(-1);
+  const bLand1 = new Int32Array(bGeoms.length).fill(-1);
+
+  const pushRawNode = (pt: Vec2, reuseClearR = 0, fromPt?: Vec2, skipBi = -1): number => {
+    const qx = round1(pt[0]);
+    const qy = round1(pt[1]);
+    if (reuseClearR > 0) {
+      for (let i = coords.length - 1; i >= 0; i -= 1) {
+        if (bridgeEndNodeSet.has(i)) continue;
+        if (Math.hypot(coords[i][0] - qx, coords[i][1] - qy) <= reuseClearR) {
+          if (hitLowBridgeAt(coords[i][0], coords[i][1], 0.34, 0.34) !== -1) continue;
+          if (
+            fromPt &&
+            (segmentCrossesUnsupportedWater(fromPt, coords[i], -0.05) ||
+              hitLowBridgeSeg(fromPt, coords[i], 0.30, 0.05, skipBi) !== -1)
+          ) {
+            continue;
+          }
+          return i;
+        }
+      }
+    }
+    const idx = coords.length;
+    coords.push([qx, qy]);
+    return idx;
+  };
+  const pickOutwardLanding = (bi: number, ex: number, ey: number, ox: number, oy: number): Vec2 | null => {
+    const nx = -oy;
+    const ny = ox;
+    for (const dOut of [0.75, 1.0, 1.35, 1.75, 2.25, 0.55]) {
+      const cx = round1(ex + ox * dOut);
+      const cy = round1(ey + oy * dOut);
+      if (
+        onSolidGround(cx, cy) &&
+        !inAnyBldgEarly(cx, cy) &&
+        hitLowBridgeAt(cx, cy, 0.34, 0.34) === -1 &&
+        !segmentCrossesUnsupportedWater([ex, ey], [cx, cy], -0.05) &&
+        hitLowBridgeSeg([ex, ey], [cx, cy], 0.30, 0.05, bi) === -1
+      ) {
+        return [cx, cy];
+      }
+    }
+    for (const dOut of [0.75, 1.05, 1.45, 1.9, 2.4, 0.55]) {
+      for (const lat of [0, 0.3, -0.3, 0.65, -0.65, 1.0, -1.0]) {
+        const cx = round1(ex + ox * dOut + nx * lat);
+        const cy = round1(ey + oy * dOut + ny * lat);
+        if (
+          onSolidGround(cx, cy) &&
+          hitLowBridgeAt(cx, cy, 0.34, 0.34) === -1 &&
+          !segmentCrossesUnsupportedWater([ex, ey], [cx, cy], -0.05) &&
+          hitLowBridgeSeg([ex, ey], [cx, cy], 0.30, 0.05, bi) === -1
+        ) {
+          return [cx, cy];
+        }
+      }
+    }
+    return null;
+  };
+
+  for (let bi = 0; bi < bGeoms.length; bi += 1) {
+    const bg = bGeoms[bi];
+    const e0 = pushRawNode([bg.br.x0, bg.br.y0]);
+    const e1 = pushRawNode([bg.br.x1, bg.br.y1]);
+    bEnd0[bi] = e0;
+    bEnd1[bi] = e1;
+    bridgeEndNodeSet.add(e0);
+    bridgeEndNodeSet.add(e1);
+    const l0Pt = pickOutwardLanding(bi, bg.br.x0, bg.br.y0, -bg.ux, -bg.uy);
+    const l1Pt = pickOutwardLanding(bi, bg.br.x1, bg.br.y1, bg.ux, bg.uy);
+    bLand0[bi] = l0Pt ? pushRawNode(l0Pt, 1.1, [bg.br.x0, bg.br.y0], bi) : e0;
+    bLand1[bi] = l1Pt ? pushRawNode(l1Pt, 1.1, [bg.br.x1, bg.br.y1], bi) : e1;
+    protectedPostNodes.add(bLand0[bi]);
+    protectedPostNodes.add(bLand1[bi]);
+  }
+
+  // Map every old bridge-kind edge to its owning `bGeoms[bi]`, rewiring its former endpoint nodes onto `bLand0`/`bLand1`
+  const matchBridgeForEdge = (pa: Vec2, pb: Vec2): number => {
+    const mx = (pa[0] + pb[0]) * 0.5;
+    const my = (pa[1] + pb[1]) * 0.5;
+    let best = -1;
+    let bestScore = Infinity;
+    for (let bi = 0; bi < bGeoms.length; bi += 1) {
+      const bg = bGeoms[bi];
+      const u = ((mx - bg.br.x0) * bg.ux + (my - bg.br.y0) * bg.uy) / bg.len;
+      if (u < -0.15 || u > 1.15) continue;
+      const perp = Math.abs(-(mx - bg.br.x0) * bg.uy + (my - bg.br.y0) * bg.ux);
+      if (perp > bg.outerHW + 2.5) continue;
+      const sc = perp + Math.abs(u - 0.5) * 2.0;
+      if (sc < bestScore) {
+        bestScore = sc;
+        best = bi;
+      }
+    }
+    return best;
+  };
+
+  const oldEndToLanding = new Map<number, number>();
+  const postEdges: RawEdge[] = [];
+  const postEdgeSet = new Set<string>();
+  const pushPostEdge = (a: number, b: number, width: number, kind: StreetKind): void => {
+    if (a === b) return;
+    const d = dist(coords[a], coords[b]);
+    if (d < 0.1) return;
+    const key = edgeKeyOf(a, b);
+    if (postEdgeSet.has(key)) return;
+    postEdgeSet.add(key);
+    postEdges.push({ a: Math.min(a, b), b: Math.max(a, b), length: Math.max(0.8, d), width, kind });
+  };
+
+  // Emit all canonical bridge spans & straight outward approaches
+  for (let bi = 0; bi < bGeoms.length; bi += 1) {
+    const bg = bGeoms[bi];
+    pushPostEdge(bEnd0[bi], bEnd1[bi], bg.br.width, 'bridge');
+    if (bLand0[bi] !== bEnd0[bi]) pushPostEdge(bEnd0[bi], bLand0[bi], Math.min(3.6, bg.br.width), 'calle');
+    if (bLand1[bi] !== bEnd1[bi]) pushPostEdge(bEnd1[bi], bLand1[bi], Math.min(3.6, bg.br.width), 'calle');
+  }
+
+  // Record old bridge-edge endpoints that sat right on bridge abutments so their non-bridge neighbors rewire cleanly onto `bLand`
+  const bridgeReplacedEdges: RawEdge[] = [];
+  for (const e of finalEdges) {
+    if (e.kind === 'bridge') {
+      const bi = matchBridgeForEdge(coords[e.a], coords[e.b]);
+      if (bi !== -1) {
+        const bg = bGeoms[bi];
+        const da0 = dist(coords[e.a], [bg.br.x0, bg.br.y0]);
+        const da1 = dist(coords[e.a], [bg.br.x1, bg.br.y1]);
+        const db0 = dist(coords[e.b], [bg.br.x0, bg.br.y0]);
+        const db1 = dist(coords[e.b], [bg.br.x1, bg.br.y1]);
+        const aTo0 = da0 + db1 <= da1 + db0;
+        const landA = aTo0 ? bLand0[bi] : bLand1[bi];
+        const landB = aTo0 ? bLand1[bi] : bLand0[bi];
+        if (da0 < 0.6 || da1 < 0.6) oldEndToLanding.set(e.a, landA);
+        else bridgeReplacedEdges.push({ a: e.a, b: landA, length: dist(coords[e.a], coords[landA]), width: 3.6, kind: 'calle' });
+        if (db0 < 0.6 || db1 < 0.6) oldEndToLanding.set(e.b, landB);
+        else bridgeReplacedEdges.push({ a: e.b, b: landB, length: dist(coords[e.b], coords[landB]), width: 3.6, kind: 'calle' });
+        continue;
+      }
+      postEdges.push(e);
+      postEdgeSet.add(edgeKeyOf(e.a, e.b));
+    }
+  }
+
+  // 2. Evict every non-bridge ground node sitting inside any low bridge solid onto the closest clear dry point
+  const groundCandidates: RawEdge[] = [];
+  for (const e of finalEdges) {
+    if (e.kind === 'bridge') continue;
+    const na = oldEndToLanding.get(e.a) ?? e.a;
+    const nb = oldEndToLanding.get(e.b) ?? e.b;
+    if (na === nb) continue;
+    groundCandidates.push({ a: na, b: nb, length: dist(coords[na], coords[nb]), width: e.width, kind: e.kind });
+  }
+  for (const e of bridgeReplacedEdges) {
+    const na = oldEndToLanding.get(e.a) ?? e.a;
+    const nb = oldEndToLanding.get(e.b) ?? e.b;
+    if (na !== nb) groundCandidates.push({ a: na, b: nb, length: dist(coords[na], coords[nb]), width: e.width, kind: e.kind });
+  }
+
+  const evictedTo = new Map<number, number>();
+  for (let i = 0; i < coords.length; i += 1) {
+    if (bridgeEndNodeSet.has(i) || oldEndToLanding.has(i)) continue;
+    const hitBi = hitLowBridgeAt(coords[i][0], coords[i][1], 0.34, 0.08);
+    if (hitBi === -1) continue;
+    const [ox, oy] = coords[i];
+    let bestPt: Vec2 | null = null;
+    searchEvict: for (const preferNoBldg of [true, false]) {
+      for (const r of [0.45, 0.85, 1.3, 1.85, 2.5, 3.3, 4.3, 5.5]) {
+        for (let a = 0; a < 16; a += 1) {
+          const ang = (a / 16) * Math.PI * 2;
+          const nx = round1(ox + Math.cos(ang) * r);
+          const ny = round1(oy + Math.sin(ang) * r);
+          if (!onSolidGround(nx, ny)) continue;
+          if (preferNoBldg && inAnyBldgEarly(nx, ny)) continue;
+          if (hitLowBridgeAt(nx, ny, 0.38, 0.14) !== -1) continue;
+          bestPt = [nx, ny];
+          break searchEvict;
+        }
+      }
+    }
+    if (bestPt) {
+      coords[i] = bestPt;
+    } else {
+      // Snap onto the closer clear landing node of the colliding bridge
+      const d0 = dist(coords[i], coords[bLand0[hitBi]]);
+      const d1 = dist(coords[i], coords[bLand1[hitBi]]);
+      evictedTo.set(i, d0 <= d1 ? bLand0[hitBi] : bLand1[hitBi]);
+    }
+  }
+
+  // 3. Separate clear ground edges from bridge-piercing ground edges, then reroute cut edges cleanly around abutments!
+  const blockedGround: RawEdge[] = [];
+  for (const e of groundCandidates) {
+    const a = evictedTo.get(e.a) ?? e.a;
+    const b = evictedTo.get(e.b) ?? e.b;
+    if (a === b) continue;
+    if (segmentCrossesUnsupportedWater(coords[a], coords[b], -0.05)) {
+      blockedGround.push({ ...e, a, b });
+      continue;
+    }
+    if (hitLowBridgeSeg(coords[a], coords[b], 0.30, 0.05) !== -1) {
+      blockedGround.push({ ...e, a, b });
+      continue;
+    }
+    pushPostEdge(a, b, e.width, e.kind);
+  }
+
+  // Helper to route a single clear 1-hop or 2-hop bypass around bridge `bi`
+  const tryElbowLink = (u: number, v: number, bi: number, width: number, kind: StreetKind): boolean => {
+    if (u === v) return true;
+    if (!segmentCrossesUnsupportedWater(coords[u], coords[v], -0.05) && hitLowBridgeSeg(coords[u], coords[v], 0.30, 0.05) === -1) {
+      pushPostEdge(u, v, width, kind);
+      return true;
+    }
+    const bg = bGeoms[bi];
+    const cands: Vec2[] = [];
+    for (const endSign of [-1, 1]) {
+      const ex = endSign === -1 ? bg.br.x0 : bg.br.x1;
+      const ey = endSign === -1 ? bg.br.y0 : bg.br.y1;
+      const ox = endSign === -1 ? -bg.ux : bg.ux;
+      const oy = endSign === -1 ? -bg.uy : bg.uy;
+      for (const dOut of [0.85, 1.5, 2.3, 3.2]) {
+        cands.push([round1(ex + ox * dOut), round1(ey + oy * dOut)]);
+        for (const latSign of [1, -1]) {
+          cands.push([
+            round1(ex + ox * dOut + bg.nx * latSign * (bg.outerHW + 0.75)),
+            round1(ey + oy * dOut + bg.ny * latSign * (bg.outerHW + 0.75)),
+          ]);
+        }
+      }
+    }
+    let bestPt: Vec2 | null = null;
+    let bestLen = Infinity;
+    for (const pt of cands) {
+      if (!onSolidGround(pt[0], pt[1]) || hitLowBridgeAt(pt[0], pt[1], 0.34, 0.12) !== -1) continue;
+      const total = dist(coords[u], pt) + dist(pt, coords[v]);
+      if (total >= bestLen || total > dist(coords[u], coords[v]) + 24) continue;
+      if (segmentCrossesUnsupportedWater(coords[u], pt, -0.05) || segmentCrossesUnsupportedWater(pt, coords[v], -0.05)) continue;
+      if (hitLowBridgeSeg(coords[u], pt, 0.30, 0.05) !== -1 || hitLowBridgeSeg(pt, coords[v], 0.30, 0.05) !== -1) continue;
+      bestLen = total;
+      bestPt = pt;
+    }
+    if (bestPt) {
+      const mid = pushRawNode(bestPt, 0.65);
+      protectedPostNodes.add(mid);
+      pushPostEdge(u, mid, width, kind);
+      pushPostEdge(mid, v, width, kind);
+      return true;
+    }
+    return false;
+  };
+
+  // Track connectivity with Union-Find over clear edges so redundant chords are simply dropped and cut edges reroute cleanly
+  const ufParent: number[] = Array.from({ length: coords.length + blockedGround.length * 3 + 64 }, (_, i) => i);
+  const ufFind = (x: number): number => {
+    while (ufParent.length <= x) ufParent.push(ufParent.length);
+    while (ufParent[x] !== x) {
+      ufParent[x] = ufParent[ufParent[x]];
+      x = ufParent[x];
+    }
+    return x;
+  };
+  const ufUnite = (a: number, b: number): void => {
+    const ra = ufFind(a);
+    const rb = ufFind(b);
+    if (ra !== rb) ufParent[ra] = rb;
+  };
+  for (const e of postEdges) ufUnite(e.a, e.b);
+
+  let reroutedBridgeEdges = 0;
+  let droppedBridgeEdges = 0;
+  for (const e of blockedGround) {
+    if (ufFind(e.a) === ufFind(e.b)) {
+      droppedBridgeEdges += 1;
+      continue;
+    }
+    const bi = hitLowBridgeSeg(coords[e.a], coords[e.b], 0.30, 0.05);
+    if (bi !== -1) {
+      const bg = bGeoms[bi];
+      const pA = ((coords[e.a][0] - bg.br.x0) * bg.dx + (coords[e.a][1] - bg.br.y0) * bg.dy) / bg.len;
+      const pB = ((coords[e.b][0] - bg.br.x0) * bg.dx + (coords[e.b][1] - bg.br.y0) * bg.dy) / bg.len;
+      const oppSides = (pA < bg.len * 0.5) !== (pB < bg.len * 0.5);
+      if (oppSides) {
+        const lA = pA < bg.len * 0.5 ? bLand0[bi] : bLand1[bi];
+        const lB = pA < bg.len * 0.5 ? bLand1[bi] : bLand0[bi];
+        const okA = tryElbowLink(e.a, lA, bi, e.width, e.kind);
+        const okB = tryElbowLink(e.b, lB, bi, e.width, e.kind);
+        if (okA) ufUnite(e.a, lA);
+        if (okB) ufUnite(e.b, lB);
+        if (okA || okB) {
+          reroutedBridgeEdges += 1;
+          continue;
+        }
+      } else {
+        if (tryElbowLink(e.a, e.b, bi, e.width, e.kind)) {
+          ufUnite(e.a, e.b);
+          reroutedBridgeEdges += 1;
+          continue;
+        }
+        // Fallback: route both endpoints to the closer bridge landing node
+        const land = (pA + pB) * 0.5 < bg.len * 0.5 ? bLand0[bi] : bLand1[bi];
+        const okA = tryElbowLink(e.a, land, bi, e.width, e.kind);
+        const okB = tryElbowLink(e.b, land, bi, e.width, e.kind);
+        if (okA) ufUnite(e.a, land);
+        if (okB) ufUnite(e.b, land);
+        if (okA || okB) {
+          reroutedBridgeEdges += 1;
+          continue;
+        }
+      }
+    }
+    droppedBridgeEdges += 1;
+  }
+
+  // Ensure every bridge landing node connects to its nearest clear street node on that bank if still isolated
+  const dryGrid = new Map<string, number[]>();
+  for (let i = 0; i < coords.length; i += 1) {
+    if (bridgeEndNodeSet.has(i) || oldEndToLanding.has(i)) continue;
+    if (!onSolidGround(coords[i][0], coords[i][1])) continue;
+    if (hitLowBridgeAt(coords[i][0], coords[i][1], 0.34, 0.08) !== -1) continue;
+    const key = `${Math.floor(coords[i][0] / 18)},${Math.floor(coords[i][1] / 18)}`;
+    let list = dryGrid.get(key);
+    if (!list) {
+      list = [];
+      dryGrid.set(key, list);
+    }
+    list.push(i);
+  }
+  const landDeg = new Int32Array(coords.length);
+  for (const e of postEdges) {
+    landDeg[e.a] += 1;
+    landDeg[e.b] += 1;
+  }
+  for (let bi = 0; bi < bGeoms.length; bi += 1) {
+    for (const ln of [bLand0[bi], bLand1[bi]]) {
+      if (landDeg[ln] >= 2) continue;
+      const gx = Math.floor(coords[ln][0] / 18);
+      const gy = Math.floor(coords[ln][1] / 18);
+      let best = -1;
+      let bestD = 22;
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dy = -1; dy <= 1; dy += 1) {
+          const list = dryGrid.get(`${gx + dx},${gy + dy}`);
+          if (!list) continue;
+          for (const cand of list) {
+            if (cand === ln || cand === bEnd0[bi] || cand === bEnd1[bi]) continue;
+            const d = dist(coords[ln], coords[cand]);
+            if (d >= bestD) continue;
+            if (segmentCrossesUnsupportedWater(coords[ln], coords[cand], -0.05)) continue;
+            if (hitLowBridgeSeg(coords[ln], coords[cand], 0.30, 0.05) !== -1) continue;
+            bestD = d;
+            best = cand;
+          }
+        }
+      }
+      if (best !== -1) {
+        pushPostEdge(ln, best, 3.6, 'calle');
+        ufUnite(ln, best);
+      }
+    }
+  }
+
+  // Compact near-collinear degree-2 ground chains after rerouting so streets.json stays comfortably < 960 KiB
+  // while keeping EVERY bridge end, outward landing node, and flank elbow intact (never recreating a bridge chord!).
+  const cAdj: number[][] = Array.from({ length: coords.length }, () => []);
+  postEdges.forEach((e, idx) => {
+    cAdj[e.a].push(idx);
+    cAdj[e.b].push(idx);
+  });
+  const cRemoved = new Uint8Array(postEdges.length);
+  const isPostAnchor = (n: number): boolean => {
+    if (bridgeEndNodeSet.has(n) || protectedPostNodes.has(n)) return true;
+    const inc = cAdj[n];
+    if (inc.length !== 2) return true;
+    const e0 = postEdges[inc[0]];
+    const e1 = postEdges[inc[1]];
+    if (e0.kind === 'bridge' || e1.kind === 'bridge') return true;
+    const o0 = e0.a === n ? e0.b : e0.a;
+    const o1 = e1.a === n ? e1.b : e1.a;
+    const v0x = coords[n][0] - coords[o0][0];
+    const v0y = coords[n][1] - coords[o0][1];
+    const v1x = coords[o1][0] - coords[n][0];
+    const v1y = coords[o1][1] - coords[n][1];
+    const l0 = Math.hypot(v0x, v0y) || 1;
+    const l1 = Math.hypot(v1x, v1y) || 1;
+    return (v0x * v1x + v0y * v1y) / (l0 * l1) < 0.62;
+  };
+  const postAnchor = new Uint8Array(coords.length);
+  for (let i = 0; i < coords.length; i += 1) if (isPostAnchor(i)) postAnchor[i] = 1;
+  const compactPostEdges: RawEdge[] = [];
+  for (let i = 0; i < postEdges.length; i += 1) {
+    if (cRemoved[i]) continue;
+    const e = postEdges[i];
+    if (postAnchor[e.a] && postAnchor[e.b]) {
+      compactPostEdges.push(e);
+      cRemoved[i] = 1;
+      continue;
+    }
+    if (!postAnchor[e.a] && !postAnchor[e.b]) continue;
+    let start = postAnchor[e.a] ? e.a : e.b;
+    let cur = postAnchor[e.a] ? e.b : e.a;
+    let totalLen = e.length;
+    cRemoved[i] = 1;
+    let guard = 0;
+    while (!postAnchor[cur] && guard < 200) {
+      guard += 1;
+      const nextIdx = cAdj[cur].find((idx) => !cRemoved[idx]);
+      if (nextIdx === undefined) break;
+      const ne = postEdges[nextIdx];
+      cRemoved[nextIdx] = 1;
+      totalLen += ne.length;
+      const nextNode = ne.a === cur ? ne.b : ne.a;
+      if (
+        totalLen > 72 ||
+        segmentCrossesUnsupportedWater(coords[start], coords[nextNode], -0.05) ||
+        hitLowBridgeSeg(coords[start], coords[nextNode], 0.30, 0.05) !== -1
+      ) {
+        compactPostEdges.push({ a: start, b: cur, length: totalLen - ne.length, width: e.width, kind: e.kind });
+        start = cur;
+        totalLen = ne.length;
+      }
+      cur = nextNode;
+    }
+    if (start !== cur) compactPostEdges.push({ a: start, b: cur, length: totalLen, width: e.width, kind: e.kind });
+  }
+  for (let i = 0; i < postEdges.length; i += 1) {
+    if (!cRemoved[i]) compactPostEdges.push(postEdges[i]);
+  }
+
+  finalEdges.length = 0;
+  for (const e of compactPostEdges) finalEdges.push(e);
+  log(`streets bridge-solid post-pass: rerouted ${reroutedBridgeEdges} cut edges, dropped ${droppedBridgeEdges} bridge-piercing chords`);
+
   // Keep connected components of meaningful size (>= 25 nodes), plus San Giorgio Maggiore (>= 8 nodes)
   const compAdj: number[][] = Array.from({ length: coords.length }, () => []);
   for (const e of finalEdges) {
@@ -1235,6 +1755,7 @@ export function buildStreets(
     let bestD = Infinity;
     for (let i = 0; i < keptCoords.length; i += 1) {
       if (!onSolidGround(keptCoords[i][0], keptCoords[i][1])) continue;
+      if (hitLowBridgeAt(keptCoords[i][0], keptCoords[i][1], 0.34, 0.08) !== -1) continue;
       const d = dist(keptCoords[i], target);
       if (d < bestD) {
         bestD = d;

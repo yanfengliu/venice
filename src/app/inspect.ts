@@ -234,27 +234,28 @@ export function pickEntity(
         const hitWorld = new THREE.Vector3();
         const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
         const evalGaitVert = (vi: number, gAmp: number, gSin: number, gSwing: number, out: THREE.Vector3): void => {
-          let x = posAttr.getX(vi);
-          let y = posAttr.getY(vi);
+          const x = posAttr.getX(vi);
+          const origY = posAttr.getY(vi);
+          let y = origY;
           let z = posAttr.getZ(vi);
-          if (gAmp > 0.01) {
-            if (y < 0.80 && Math.abs(x) > 0.02) {
+          if (gAmp > 0.0001) {
+            if (origY < 0.80 && Math.abs(x) > 0.02) {
               const cL = Math.cos(gSwing);
               const sL = x < 0 ? Math.sin(gSwing) : -Math.sin(gSwing);
-              const dy = y - 0.80;
+              const dy = origY - 0.80;
               const dz = z;
               y = Math.max(0.0, 0.80 + dy * cL - dz * sL);
               z = dy * sL + dz * cL;
-            } else if (y >= 0.74 && y <= 1.32 && Math.abs(x) > 0.20) {
+            } else if (origY >= 0.74 && origY <= 1.32 && Math.abs(x) > 0.20) {
               const armA = gSwing * 0.72;
               const cA = Math.cos(armA);
               const sA = x < 0 ? -Math.sin(armA) : Math.sin(armA);
-              const dy = y - 1.30;
+              const dy = origY - 1.30;
               const dz = z;
               y = 1.30 + dy * cA - dz * sA;
               z = dy * sA + dz * cA;
             }
-            if (y >= 0.78) {
+            if (origY >= 0.80) {
               y += Math.abs(gSin) * 0.032 * gAmp;
             }
           }
@@ -283,7 +284,7 @@ export function pickEntity(
           localRay.copy(raycaster.ray).applyMatrix4(tmpInvM);
           const gPhase = strideAttr ? strideAttr.getX(i) : 0;
           const gAmp = strideAttr ? strideAttr.getY(i) : 0;
-          const gSin = gAmp > 0.01 ? Math.sin(gPhase) : 0;
+          const gSin = gAmp > 0.0001 ? Math.sin(gPhase) : 0;
           const gSwing = gSin * 0.44 * gAmp;
           for (let t = 0; t < triCount; t += 1) {
             const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;

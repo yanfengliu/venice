@@ -4241,8 +4241,10 @@ export class MarineSim {
     ) {
       const uAlreadyOnExit = uDe.edgeId === vExit.edgeId && uDe.reversed === vExit.reversed;
       const wideNonGondola = uDe.edge.width >= 30 && u.kind !== 'gondola' && v.kind !== 'gondola';
-      const effSpeedV = wideNonGondola ? Math.min(sv.maxSpeedMs, uDe.edge.speedLimit) : sv.maxSpeedMs;
-      const effSpeedU = wideNonGondola ? Math.min(su.maxSpeedMs, uDe.edge.speedLimit) : su.maxSpeedMs;
+      // Emergency launches exempt from canal speed limits run at full sv.maxSpeedMs, so never clamp them to speedLimit
+      // when deciding whether a faster craft can safely trail inside a multi-node junction zone!
+      const effSpeedV = wideNonGondola && v.kind !== 'emergency' ? Math.min(sv.maxSpeedMs, uDe.edge.speedLimit) : sv.maxSpeedMs;
+      const effSpeedU = wideNonGondola && u.kind !== 'emergency' ? Math.min(su.maxSpeedMs, uDe.edge.speedLimit) : su.maxSpeedMs;
       const speedSafe = uAlreadyOnExit || effSpeedV <= effSpeedU + 0.25;
       let matchIdx = -1;
       let vDistToUDe = 0;

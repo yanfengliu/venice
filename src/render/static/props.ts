@@ -170,14 +170,37 @@ export function buildProps(
       !onDryIslandPt(px + 0.65, py) ||
       !onDryIslandPt(px - 0.65, py) ||
       !onDryIslandPt(px, py + 0.65) ||
-      !onDryIslandPt(px, py - 0.65)
+      !onDryIslandPt(px, py - 0.65) ||
+      !onDryIslandPt(px + 0.45, py + 0.45) ||
+      !onDryIslandPt(px + 0.45, py - 0.45) ||
+      !onDryIslandPt(px - 0.45, py + 0.45) ||
+      !onDryIslandPt(px - 0.45, py - 0.45)
     ) {
       return false;
     }
-    if (inAnyBuilding(px, py) || inAnyBuilding(px + 0.35, py) || inAnyBuilding(px - 0.35, py) || inAnyBuilding(px, py + 0.35) || inAnyBuilding(px, py - 0.35)) {
+    // Check center, cardinal edges, AND diagonal corners of the 0.55x0.55 lantern bracket and 0.42x0.42 globe (R17/R18)
+    if (
+      inAnyBuilding(px, py) ||
+      inAnyBuilding(px + 0.40, py) ||
+      inAnyBuilding(px - 0.40, py) ||
+      inAnyBuilding(px, py + 0.40) ||
+      inAnyBuilding(px, py - 0.40) ||
+      inAnyBuilding(px + 0.35, py + 0.35) ||
+      inAnyBuilding(px + 0.35, py - 0.35) ||
+      inAnyBuilding(px - 0.35, py + 0.35) ||
+      inAnyBuilding(px - 0.35, py - 0.35)
+    ) {
       return false;
     }
-    if (onAnyBridge(px, py)) return false;
+    if (
+      onAnyBridge(px, py) ||
+      onAnyBridge(px + 0.32, py + 0.32) ||
+      onAnyBridge(px + 0.32, py - 0.32) ||
+      onAnyBridge(px - 0.32, py + 0.32) ||
+      onAnyBridge(px - 0.32, py - 0.32)
+    ) {
+      return false;
+    }
     return true;
   };
 

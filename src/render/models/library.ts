@@ -215,30 +215,31 @@ attribute float slot;${animatedGait ? '\nattribute vec2 aStride;' : ''}`,
       shader.vertexShader = shader.vertexShader.replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-        if (aStride.y > 0.01) {
+        if (aStride.y > 0.0001) {
           float gAmp = aStride.y;
           float gSin = sin(aStride.x);
           float gSwing = gSin * 0.44 * gAmp;
-          // Left & right legs pivot cleanly from hip (y = 0.80) without dipping soles below ground (y >= 0)
-          if (transformed.y < 0.80 && abs(transformed.x) > 0.02) {
+          float origY = transformed.y;
+          // Left & right legs pivot cleanly from hip (y = 0.80)
+          if (origY < 0.80 && abs(transformed.x) > 0.02) {
             float cL = cos(gSwing);
             float sL = transformed.x < 0.0 ? sin(gSwing) : -sin(gSwing);
-            float dy = transformed.y - 0.80;
+            float dy = origY - 0.80;
             float dz = transformed.z;
             transformed.y = max(0.0, 0.80 + dy * cL - dz * sL);
             transformed.z = dy * sL + dz * cL;
-          } else if (transformed.y >= 0.74 && transformed.y <= 1.32 && abs(transformed.x) > 0.20) {
+          } else if (origY >= 0.74 && origY <= 1.32 && abs(transformed.x) > 0.20) {
             // Arms swing opposite to same-side legs around shoulder (y = 1.30)
             float armA = gSwing * 0.72;
             float cA = cos(armA);
             float sA = transformed.x < 0.0 ? -sin(armA) : sin(armA);
-            float dy = transformed.y - 1.30;
+            float dy = origY - 1.30;
             float dz = transformed.z;
             transformed.y = 1.30 + dy * cA - dz * sA;
             transformed.z = dy * sA + dz * cA;
           }
-          // Gentle upper-body vertical cadence lift synchronized to double-stride phase
-          if (transformed.y >= 0.78) {
+          // Gentle upper-body vertical cadence lift keyed on rest origY >= 0.80 (zero hip-threshold jumps, R18!)
+          if (origY >= 0.80) {
             transformed.y += abs(gSin) * 0.032 * gAmp;
           }
         }`,

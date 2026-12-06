@@ -1982,16 +1982,58 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     appOpenSim.step();
     appOpenPl.update(appOpenSim.people.people, 0, appOpenSim.tide.passerelleDeployed, 1);
     const prevApp = new Map<number, { x: number; y: number; z: number; state: string }>();
+    const appStride = appOpenMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+    const appVertAttr = models.get('venice-person')!.geometry.getAttribute('position');
+    const appBodyVerts: [number, number, number][] = [];
+    for (let vi = 0; vi < appVertAttr.count; vi += 1) {
+      appBodyVerts.push([appVertAttr.getX(vi), appVertAttr.getY(vi), appVertAttr.getZ(vi)]);
+    }
+    const evalAppBody = (e: readonly number[], gPhase: number, gAmp: number): Float64Array => {
+      const out = new Float64Array(appBodyVerts.length * 3);
+      const gSin = gAmp > 0.0001 ? Math.sin(gPhase) : 0;
+      const gSwing = gSin * 0.44 * gAmp;
+      const cL = Math.cos(gSwing);
+      const sPos = Math.sin(gSwing);
+      const armA = gSwing * 0.72;
+      const cA = Math.cos(armA);
+      const sAPos = Math.sin(armA);
+      for (let vi = 0; vi < appBodyVerts.length; vi += 1) {
+        const vx = appBodyVerts[vi][0];
+        const origY = appBodyVerts[vi][1];
+        let ty = origY;
+        let tz = appBodyVerts[vi][2];
+        if (gAmp > 0.0001) {
+          if (origY < 0.80 && Math.abs(vx) > 0.02) {
+            const sL = vx < 0 ? sPos : -sPos;
+            const dy = origY - 0.80;
+            ty = Math.max(0, 0.80 + dy * cL - tz * sL);
+            tz = dy * sL + tz * cL;
+          } else if (origY >= 0.74 && origY <= 1.32 && Math.abs(vx) > 0.20) {
+            const sA = vx < 0 ? -sAPos : sAPos;
+            const dy = origY - 1.30;
+            ty = 1.30 + dy * cA - tz * sA;
+            tz = dy * sA + tz * cA;
+          }
+          if (origY >= 0.80) ty += Math.abs(gSin) * 0.032 * gAmp;
+        }
+        out[vi * 3] = e[0] * vx + e[4] * ty + e[8] * tz + e[12];
+        out[vi * 3 + 1] = -(e[2] * vx + e[6] * ty + e[10] * tz + e[14]);
+        out[vi * 3 + 2] = e[1] * vx + e[5] * ty + e[9] * tz + e[13];
+      }
+      return out;
+    };
     let appMaxH = 0;
     let appMaxZ = 0;
     let appJumps = 0;
     let maxMicroAll = 0;
     let maxEndpointMicro = 0;
+    let maxEndpointBodyVertMicro = 0;
+    let rigidGaitSlides = 0;
     for (let sec = 0; sec < 15; sec += 1) {
       appOpenPl.capturePrev();
       appOpenSim.step();
       const byId = new Map(appOpenSim.people.people.map((p) => [p.id, p]));
-      // Round 13/14/15/16: Verify 2-microsecond Lipschitz continuity across ALL pedestrians (catches 366, 199, 731, 389, AND alpha < 0.9999!)
+      // Round 13/14/15/16/18: Verify 2-microsecond Lipschitz continuity on BOTH center Z AND every decoded animated body vertex!
       const microPairs: [number, number, boolean][] =
         sec === 1
           ? [
@@ -2020,10 +2062,12 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       for (const [a0, a1, isEnd] of microPairs) {
         appOpenPl.update(appOpenSim.people.people, sec + a0, appOpenSim.tide.passerelleDeployed, a0);
         const z0 = new Map<number, number>();
+        const v0 = isEnd ? new Map<number, Float64Array>() : null;
         const ids0 = appOpenMesh.userData.personIds as number[];
         for (let i = 0; i < appOpenMesh.count; i += 1) {
           appOpenMesh.getMatrixAt(i, tmpM);
           z0.set(ids0[i], tmpM.elements[13]);
+          if (v0) v0.set(ids0[i], evalAppBody(tmpM.elements, appStride.getX(i), appStride.getY(i)));
         }
         appOpenPl.update(appOpenSim.people.people, sec + a1, appOpenSim.tide.passerelleDeployed, a1);
         const ids1 = appOpenMesh.userData.personIds as number[];
@@ -2035,18 +2079,33 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             if (mdz > maxMicroAll) maxMicroAll = mdz;
             if (isEnd && mdz > maxEndpointMicro) maxEndpointMicro = mdz;
           }
+          if (v0) {
+            const pv = v0.get(ids1[i]);
+            if (pv) {
+              const cv = evalAppBody(tmpM.elements, appStride.getX(i), appStride.getY(i));
+              for (let k = 0; k < cv.length; k += 3) {
+                const dv = Math.hypot(cv[k] - pv[k], cv[k + 1] - pv[k + 1], cv[k + 2] - pv[k + 2]);
+                if (dv > maxEndpointBodyVertMicro) maxEndpointBodyVertMicro = dv;
+              }
+            }
+          }
         }
       }
       let steepest = { id: -1, dz: 0, lo: 0, hi: 0 };
       const secPrevZ = new Map<number, number>();
+      const secStartXY = new Map<number, [number, number]>();
+      const secMaxAmp = new Map<number, number>();
       for (let sub = 0; sub <= 60; sub += 1) {
         const a = sub / 60;
         appOpenPl.update(appOpenSim.people.people, sec + a, appOpenSim.tide.passerelleDeployed, a);
         const ids = appOpenMesh.userData.personIds as number[];
         for (let i = 0; i < appOpenMesh.count; i += 1) {
           const id = ids[i];
+          const gA = appStride.getY(i);
+          if (gA > (secMaxAmp.get(id) ?? 0)) secMaxAmp.set(id, gA);
           appOpenMesh.getMatrixAt(i, tmpM);
           tmpP.setFromMatrixPosition(tmpM);
+          if (sub === 0) secStartXY.set(id, [tmpP.x, -tmpP.z]);
           const po = byId.get(id);
           if (!po) continue;
           const pzPrev = secPrevZ.get(id);
@@ -2055,6 +2114,12 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             if (subDz > steepest.dz) steepest = { id, dz: subDz, lo: (sub - 1) / 60, hi: a };
           }
           secPrevZ.set(id, tmpP.y);
+          if (sub === 60) {
+            const sxy = secStartXY.get(id);
+            if (sxy && isWalkState(po.state) && Math.hypot(tmpP.x - sxy[0], -tmpP.z - sxy[1]) > 0.8 && (secMaxAmp.get(id) ?? 0) < 0.05) {
+              rigidGaitSlides += 1;
+            }
+          }
           if (sub === 0) continue;
           const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y, state: po.state };
           const pr = prevApp.get(id);
@@ -2092,6 +2157,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       }
     }
     expect(maxEndpointMicro, 'alpha-end [0.999899, 0.999901] & [0.999998, 1.0] 2-microsecond step < 10 µm (Round 16)').toBeLessThan(0.00001);
+    expect(maxEndpointBodyVertMicro, 'decoded animated body vertex 2-microsecond endpoint step < 1 mm (catches gait resume snaps, R18)').toBeLessThan(0.001);
+    expect(rigidGaitSlides, 'zero walking pedestrians move > 0.8 m with frozen gait across all 60 frames (R18)').toBe(0);
     expect(maxMicroAll, 'ALL pedestrians 2-microsecond vertical step < 1 mm (zero cutoff discontinuities, Round 14)').toBeLessThan(0.001);
     expect(appMaxH, 'exact main.ts 720 s warm-up 60 Hz max horizontal step <= 0.15 m').toBeLessThanOrEqual(0.15);
     expect(appJumps, 'exact main.ts 720 s warm-up 60 Hz zero > 0.06 m vertical jumps (Round 13)').toBe(0);
@@ -2150,7 +2217,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
               cz >= 1.44;
             const gPhase = floodStride.getX(i);
             const gAmp = floodStride.getY(i);
-            const gSin = gAmp > 0.01 ? Math.sin(gPhase) : 0;
+            const gSin = gAmp > 0.0001 ? Math.sin(gPhase) : 0;
             const gSwing = gSin * 0.44 * gAmp;
             const cL = Math.cos(gSwing);
             const sPos = Math.sin(gSwing);
@@ -2160,7 +2227,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
               const vz = floodPlAny.soleVerts[k + 2];
               let ty = vy;
               let tz = vz;
-              if (gAmp > 0.01 && vy < 0.80 && Math.abs(vx) > 0.02) {
+              if (gAmp > 0.0001 && vy < 0.80 && Math.abs(vx) > 0.02) {
                 const sL = vx < 0 ? sPos : -sPos;
                 ty = Math.max(0, 0.80 + (vy - 0.80) * cL - vz * sL);
                 tz = (vy - 0.80) * sL + vz * cL;
@@ -2271,15 +2338,16 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const idxAttr = pMesh.geometry.getIndex();
     const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
     const evalV = (vi: number, gAmp: number, gSin: number, gSwing: number): THREE.Vector3 => {
-      let x = posAttr.getX(vi), y = posAttr.getY(vi), z = posAttr.getZ(vi);
-      if (gAmp > 0.01) {
-        if (y < 0.80 && Math.abs(x) > 0.02) {
+      const x = posAttr.getX(vi), origY = posAttr.getY(vi);
+      let y = origY, z = posAttr.getZ(vi);
+      if (gAmp > 0.0001) {
+        if (origY < 0.80 && Math.abs(x) > 0.02) {
           const cL = Math.cos(gSwing), sL = x < 0 ? Math.sin(gSwing) : -Math.sin(gSwing);
-          const dy = y - 0.80, dz = z;
+          const dy = origY - 0.80, dz = z;
           y = Math.max(0, 0.80 + dy * cL - dz * sL);
           z = dy * sL + dz * cL;
         }
-        if (y >= 0.78) y += Math.abs(gSin) * 0.032 * gAmp;
+        if (origY >= 0.80) y += Math.abs(gSin) * 0.032 * gAmp;
       }
       return new THREE.Vector3(x, y, z);
     };
@@ -2579,7 +2647,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           : br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione'
             ? 12
             : 6;
-      return { br, dx, dy, len, ux, uy, nx, ny, innerHW, segs, negTris: 0, posTris: 0, negSpan: 0, posSpan: 0 };
+      return { br, dx, dy, len, ux, uy, nx, ny, innerHW, segs, negTris: 0, posTris: 0, negMinVert: Infinity, posMinVert: Infinity };
     });
     for (let t = 0; t < brTriCount; t += 1) {
       const i0 = brIdxAttr ? brIdxAttr.getX(t * 3) : t * 3;
@@ -2597,13 +2665,17 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       if (fl < 1e-6) continue;
       // Vertical face only (|ny| < 0.1)
       if (Math.abs(fny / fl) > 0.1) continue;
+      // Measure true vertical edge height independent of bridge arch rise (catches 0.74 m parapet height faults, R18!)
+      let vertEdgeH = 0;
+      if (Math.hypot(x1 - x0, z1 - z0) < 0.01) vertEdgeH = Math.max(vertEdgeH, Math.abs(y1 - y0));
+      if (Math.hypot(x2 - x1, z2 - z1) < 0.01) vertEdgeH = Math.max(vertEdgeH, Math.abs(y2 - y1));
+      if (Math.hypot(x0 - x2, z0 - z2) < 0.01) vertEdgeH = Math.max(vertEdgeH, Math.abs(y0 - y2));
+      if (vertEdgeH < 0.45) continue;
       // Map-space centroid & outward normal (mapX = X, mapY = -Z)
       const cx = (x0 + x1 + x2) / 3;
       const cy = -(z0 + z1 + z2) / 3;
       const mnX = fnx / fl;
       const mnY = -fnz / fl;
-      const vSpan = Math.max(y0, y1, y2) - Math.min(y0, y1, y2);
-      if (vSpan < 0.70) continue;
       for (const st of brInnerStats) {
         const proj = ((cx - st.br.x0) * st.dx + (cy - st.br.y0) * st.dy) / st.len;
         if (proj < 0 || proj > st.len) continue;
@@ -2611,22 +2683,22 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const dotN = mnX * st.nx + mnY * st.ny;
         if (Math.abs(sPerp + st.innerHW) < 0.04 && dotN > 0.92) {
           st.negTris += 1;
-          if (vSpan > st.negSpan) st.negSpan = vSpan;
+          if (vertEdgeH < st.negMinVert) st.negMinVert = vertEdgeH;
         } else if (Math.abs(sPerp - st.innerHW) < 0.04 && dotN < -0.92) {
           st.posTris += 1;
-          if (vSpan > st.posSpan) st.posSpan = vSpan;
+          if (vertEdgeH < st.posMinVert) st.posMinVert = vertEdgeH;
         }
       }
     }
     for (const st of brInnerStats) {
       expect(st.negTris, `${st.br.name ?? st.br.id} emits solid inward-facing -n parapet wall triangles (R17)`).toBeGreaterThanOrEqual(st.segs * 2);
       expect(st.posTris, `${st.br.name ?? st.br.id} emits solid inward-facing +n parapet wall triangles (R17)`).toBeGreaterThanOrEqual(st.segs * 2);
-      expect(Math.min(st.negSpan, st.posSpan), `${st.br.name ?? st.br.id} inner parapet height >= 0.85 m (R17)`).toBeGreaterThanOrEqual(0.85);
+      expect(Math.min(st.negMinVert, st.posMinVert), `${st.br.name ?? st.br.id} true vertical inner parapet edge height >= 0.85 m (R17/R18)`).toBeGreaterThanOrEqual(0.85);
     }
 
-    // 4b. R17 whole-class pedestrian-vs-parapet clearance: across 45 s of production 11:30 seed-7 opening (including
-    // 60 FPS sub-frames at t=31..34 s covering pedestrian 633 on Ponte de le Balote), ZERO animated body vertices
-    // penetrate inside any bridge parapet masonry across all 499 bridges!
+    // 4b. R17/R18 unconditional whole-class pedestrian-vs-bridge-solid clearance: across 45 s of production 11:30 seed-7
+    // opening (60 Hz across critical intervals covering 190@Frati at 12.4 s & 633@Balote at 32.5 s, ZERO foot-height skip!),
+    // ZERO animated body vertices penetrate inside ANY bridge parapet masonry OR solid bridge deck slab across all 499 bridges!
     {
       const WARM_UP_S = 12 * 60;
       const pSim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - WARM_UP_S, weather: 'clear', moseMode: 'auto' });
@@ -2664,46 +2736,51 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         return b.baseZ + 0.25 + bridgeArchOffset(i0 / b.segs, b.br.arch) * (1 - a) + bridgeArchOffset((i0 + 1) / b.segs, b.br.arch) * a;
       };
       let parapetPenetrations = 0;
+      let deckPenetrations = 0;
       const pMeshPar = pPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
       const pStride = pMeshPar.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
       const m4Par = new THREE.Matrix4();
       for (let sec = 0; sec < 45; sec += 1) {
-        const alphas = sec >= 31 && sec <= 33 ? Array.from({ length: 15 }, (_, k) => k / 15) : [0.0, 0.25, 0.5, 0.75];
-        for (const alpha of alphas) {
+        const dense = sec <= 2 || (sec >= 11 && sec <= 14) || (sec >= 31 && sec <= 34);
+        const N = dense ? 60 : 8;
+        for (let sub = 0; sub < N; sub += 1) {
+          const alpha = sub / N;
           pPl.update(pSim.people.people, sec + alpha, pSim.tide.passerelleDeployed, alpha);
           for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
             pMeshPar.getMatrixAt(idxI, m4Par);
             const e = m4Par.elements;
-            const wx0 = e[12], wy0 = -e[14], wz0 = e[13];
+            const wx0 = e[12], wy0 = -e[14];
             const gPhase = pStride.getX(idxI), gAmp = pStride.getY(idxI);
-            const gSin = gAmp > 0.01 ? Math.sin(gPhase) : 0;
+            const gSin = gAmp > 0.0001 ? Math.sin(gPhase) : 0;
             const gSwing = gSin * 0.44 * gAmp;
             const cL = Math.cos(gSwing), sPos = Math.sin(gSwing);
             const armA = gSwing * 0.72, cA = Math.cos(armA), sAPos = Math.sin(armA);
             for (let bi = 0; bi < brInfo.length; bi += 1) {
               const b = brInfo[bi];
               const projC = ((wx0 - b.br.x0) * b.dx + (wy0 - b.br.y0) * b.dy) / b.len;
-              if (projC < -0.6 || projC > b.len + 0.6) continue;
+              if (projC < -0.7 || projC > b.len + 0.7) continue;
               const perpC = Math.abs(-(wx0 - b.br.x0) * b.dy + (wy0 - b.br.y0) * b.dx) / b.len;
-              if (perpC > b.outerHW + 0.6) continue;
-              if (wz0 < deckZ(b, projC) - 0.45) continue;
+              if (perpC > b.outerHW + 0.7) continue;
+              let hitP = false;
+              let hitD = false;
               for (let vi = 0; vi < bodyVerts.length; vi += 1) {
                 const vx = bodyVerts[vi][0];
-                let ty = bodyVerts[vi][1];
+                const origY = bodyVerts[vi][1];
+                let ty = origY;
                 let tz = bodyVerts[vi][2];
-                if (gAmp > 0.01) {
-                  if (ty < 0.80 && Math.abs(vx) > 0.02) {
+                if (gAmp > 0.0001) {
+                  if (origY < 0.80 && Math.abs(vx) > 0.02) {
                     const sL = vx < 0 ? sPos : -sPos;
-                    const dy = ty - 0.80;
+                    const dy = origY - 0.80;
                     ty = Math.max(0, 0.80 + dy * cL - tz * sL);
                     tz = dy * sL + tz * cL;
-                  } else if (ty >= 0.74 && ty <= 1.32 && Math.abs(vx) > 0.20) {
+                  } else if (origY >= 0.74 && origY <= 1.32 && Math.abs(vx) > 0.20) {
                     const sA = vx < 0 ? -sAPos : sAPos;
-                    const dy = ty - 1.30;
+                    const dy = origY - 1.30;
                     ty = 1.30 + dy * cA - tz * sA;
                     tz = dy * sA + tz * cA;
                   }
-                  if (ty >= 0.78) ty += Math.abs(gSin) * 0.032 * gAmp;
+                  if (origY >= 0.80) ty += Math.abs(gSin) * 0.032 * gAmp;
                 }
                 const wx = e[0] * vx + e[4] * ty + e[8] * tz + e[12];
                 const wy = -(e[2] * vx + e[6] * ty + e[10] * tz + e[14]);
@@ -2711,20 +2788,27 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
                 const proj = ((wx - b.br.x0) * b.dx + (wy - b.br.y0) * b.dy) / b.len;
                 if (proj <= 0.005 || proj >= b.len - 0.005) continue;
                 const perp = Math.abs(-(wx - b.br.x0) * b.dy + (wy - b.br.y0) * b.dx) / b.len;
-                if (perp <= b.innerHW + 0.001 || perp >= b.outerHW - 0.001) continue;
+                if (perp >= b.outerHW - 0.002) continue;
                 const dz = deckZ(b, proj);
-                if (wz >= dz - b.deckThick + 0.005 && wz <= dz + b.paraH - 0.005) {
-                  parapetPenetrations += 1;
-                  break;
+                if (perp > b.innerHW + 0.002) {
+                  if (wz >= dz - b.deckThick + 0.005 && wz <= dz + b.paraH - 0.005) {
+                    hitP = true;
+                    break;
+                  }
+                } else if (wz >= dz - b.deckThick + 0.005 && wz <= dz - 0.02) {
+                  hitD = true;
                 }
               }
+              if (hitP) parapetPenetrations += 1;
+              if (hitD) deckPenetrations += 1;
             }
           }
         }
         pPl.capturePrev();
         pSim.step();
       }
-      expect(parapetPenetrations, 'zero animated pedestrian vertices penetrate any solid bridge parapet across 45 s (R17)').toBe(0);
+      expect(parapetPenetrations, 'zero animated pedestrian vertices penetrate any solid bridge parapet across 45 s (no height skip, R17/R18)').toBe(0);
+      expect(deckPenetrations, 'zero animated pedestrian vertices penetrate any solid bridge deck slab across 45 s (R18)').toBe(0);
     }
 
     // 5. R17 whole-class marina timber pier integrity: piers are a dedicated 3D timber mesh with solid 24 cm
@@ -2739,12 +2823,18 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const pBB = piersMesh.geometry.boundingBox!;
     expect(pBB.min.y, 'timber pier oak pilings extend below lagoon waterline (<= -1.5 m, R17)').toBeLessThanOrEqual(-1.5);
     expect(pBB.max.y, 'timber pier bollards rise above deck (>= 1.25 m, R17)').toBeGreaterThanOrEqual(1.25);
-    // Direct deck-thickness check strictly in the deck band y in [0.80, 1.12] (pilings span -1.8..0.55 and 0.55..1.38!)
+    // Direct straight-span deck-thickness check strictly in y in [0.80, 1.12] AND > 1.26 m away from every pier
+    // polyline vertex so corner pads cannot mask flattened straight timber spans (R17/R18)!
+    const pierVertsXY: [number, number][] = [];
+    for (const line of layout.land.piers) {
+      for (let k = 0; k < line.length; k += 2) pierVertsXY.push([line[k], line[k + 1]]);
+    }
     const pierPos = piersMesh.geometry.getAttribute('position');
     const pierIdx = piersMesh.geometry.getIndex();
     const pierTris = pierIdx ? pierIdx.count / 3 : pierPos.count / 3;
     let pierDeckTopTris = 0;
     let pierDeckSkirtTris = 0;
+    let straightSpanSkirtTris = 0;
     for (let t = 0; t < pierTris; t += 1) {
       const i0 = pierIdx ? pierIdx.getX(t * 3) : t * 3;
       const i1 = pierIdx ? pierIdx.getX(t * 3 + 1) : t * 3 + 1;
@@ -2765,10 +2855,23 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       if (fl < 1e-6) continue;
       const ny = fny / fl;
       if (ny > 0.9 && minY >= 1.07) pierDeckTopTris += 1;
-      else if (Math.abs(ny) < 0.1 && minY <= 0.85 && maxY >= 1.07 && maxY - minY >= 0.20) pierDeckSkirtTris += 1;
+      else if (Math.abs(ny) < 0.1 && minY <= 0.85 && maxY >= 1.07 && maxY - minY >= 0.20) {
+        pierDeckSkirtTris += 1;
+        const mx = (x0 + x1 + x2) / 3;
+        const my = -(z0 + z1 + z2) / 3;
+        let nearVertex = false;
+        for (let vi = 0; vi < pierVertsXY.length; vi += 1) {
+          if (Math.hypot(mx - pierVertsXY[vi][0], my - pierVertsXY[vi][1]) <= 1.26) {
+            nearVertex = true;
+            break;
+          }
+        }
+        if (!nearVertex) straightSpanSkirtTris += 1;
+      }
     }
     expect(pierDeckTopTris, 'timber piers emit upward-facing planked deck top triangles (R17)').toBeGreaterThan(500);
-    expect(pierDeckSkirtTris, 'timber piers emit solid >=20 cm vertical deck side-skirt faces (fails on zero-thickness strips, R17)').toBeGreaterThan(500);
+    expect(pierDeckSkirtTris, 'timber piers emit solid >=20 cm vertical deck side-skirt faces (R17)').toBeGreaterThan(500);
+    expect(straightSpanSkirtTris, 'straight timber pier spans (outside corner pads) emit solid >=20 cm side-skirts (fails when straight decks are flattened, R18)').toBeGreaterThan(400);
     // Raycast 0.60 m out along the outside-corner bisector of EVERY angled shared-endpoint junction between separate OSM pier paths
     piersMesh.updateMatrixWorld(true);
     const pierEnds: { pi: number; x: number; y: number; dx: number; dy: number }[] = [];
@@ -2808,11 +2911,13 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(angledPierJunctions, 'all separate-path angled OSM pier junctions are audited (R17)').toBeGreaterThanOrEqual(27);
     expect(missedPierJunctions, 'zero outside-corner deck gaps at separate-path angled OSM pier junctions (R17)').toBe(0);
 
-    // 6. R17 whole-class street lamp placement: ZERO rendered lantern globes sit in open water, inside bridges,
-    // OR inside building footprints!
+    // 6. R17/R18 whole-class street lamp placement: ZERO rendered lantern globe OR bracket/post vertices sit
+    // in open water, inside bridge footprints, OR inside building footprints (catches partial corner intersections)!
     const propsCheck = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets);
     const globesMesh = propsCheck.group.getObjectByName('venice-lantern-globes') as THREE.Mesh;
+    const postsMesh = propsCheck.group.getObjectByName('venice-lantern-posts') as THREE.Mesh;
     const gPos = globesMesh.geometry.getAttribute('position');
+    const postPos = postsMesh.geometry.getAttribute('position');
     const bldgBBoxes = layout.buildings.map((b) => {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (let k = 0; k < b.poly.length; k += 2) {
@@ -2824,32 +2929,25 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       }
       return { x0, y0, x1, y1, poly: b.poly, holes: b.holes };
     });
-    let wetOrBridgeOrBuildingLamps = 0;
-    // Each lantern globe box is 5 quads = 30 vertices; sample center of each globe
-    for (let i = 0; i + 29 < gPos.count; i += 30) {
-      let sx = 0;
-      let sz = 0;
-      for (let k = 0; k < 30; k += 1) {
-        sx += gPos.getX(i + k);
-        sz += gPos.getZ(i + k);
-      }
-      const lx = sx / 30;
-      const ly = -(sz / 30);
+    const isInvalidLampPt = (lx: number, ly: number): boolean => {
       const onIsl = layout.land.islands.some(
         (isl) => pointInFlatRing(lx, ly, isl.poly.outer) && !(isl.poly.holes ?? []).some((h) => pointInFlatRing(lx, ly, h)),
       );
+      if (!onIsl) return true;
       const inCut = layout.land.canalCutouts.some(
         (c) => pointInFlatRing(lx, ly, c.outer) && !(c.holes ?? []).some((h) => pointInFlatRing(lx, ly, h)),
       );
+      if (inCut) return true;
       const onBr = layout.streets.bridges.some((br) => {
         const dx = br.x1 - br.x0;
         const dy = br.y1 - br.y0;
         const len = Math.hypot(dx, dy) || 1;
         const proj = ((lx - br.x0) * dx + (ly - br.y0) * dy) / len;
         const perp = Math.abs(-(lx - br.x0) * dy + (ly - br.y0) * dx) / len;
-        return proj >= -0.4 && proj <= len + 0.4 && perp <= br.width * 0.5 + 0.4;
+        return proj >= -0.05 && proj <= len + 0.05 && perp <= br.width * 0.5 + 0.05;
       });
-      const inBldg = bldgBBoxes.some(
+      if (onBr) return true;
+      return bldgBBoxes.some(
         (b) =>
           lx >= b.x0 &&
           lx <= b.x1 &&
@@ -2858,10 +2956,17 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           pointInFlatRing(lx, ly, b.poly) &&
           !(b.holes ?? []).some((h) => pointInFlatRing(lx, ly, h)),
       );
-      if (!onIsl || inCut || onBr || inBldg) wetOrBridgeOrBuildingLamps += 1;
+    };
+    let invalidLampVerts = 0;
+    for (let i = 0; i < gPos.count; i += 1) {
+      if (isInvalidLampPt(gPos.getX(i), -gPos.getZ(i))) invalidLampVerts += 1;
     }
-    expect(gPos.count, 'valid dry Venetian street lanterns remain rendered').toBeGreaterThan(250 * 30);
-    expect(wetOrBridgeOrBuildingLamps, 'zero street lamps stand in open water, inside bridge footprints, or inside buildings (R17)').toBe(0);
+    // Lamp poles & brackets extend above 3.0 m (wellheads top out at ~2.8 m)
+    for (let i = 0; i < postPos.count; i += 1) {
+      if (postPos.getY(i) > 3.0 && isInvalidLampPt(postPos.getX(i), -postPos.getZ(i))) invalidLampVerts += 1;
+    }
+    expect(gPos.count, 'valid dry Venetian street lanterns remain rendered').toBeGreaterThan(240 * 30);
+    expect(invalidLampVerts, 'zero rendered lamp globe or bracket vertices enter open water, bridges, or building facades (R17/R18)').toBe(0);
 
     // 7. R17 whole-class pause-freeze check: constant (animSeconds, interpAlpha) produces bit-for-bit identical
     // pedestrian walking strides, pedestrian matrices, vessel matrices, and bird matrices; paused atmosphere updates
