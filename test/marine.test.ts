@@ -1041,10 +1041,22 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       }
     }
     expect(waterSpeedMismatches, 'zero-current reported waterSpeedMs matches actual displacement on 100% of vessel-ticks (Round 14)').toBe(0);
-    // Also verify tidal-current enabled cruising, docking, and merging ticks reconcile waterSpeedMs against curAlong!
+    // Also verify tidal-current enabled cruising, docking, merging, AND stationary (< 0.05 m/s) ticks reconcile
+    // waterSpeedMs, wakeIntensity, totalWakeEnergy, and onWakeErosion against measured travel-direction current (Round 15)!
     const curSpdSim = new Sim(layout, { seed: 7, startTime: 9 * 3600 });
+    let tidalErosionBooked = 0;
+    const curMarineCb = (curSpdSim.marine as unknown as { cb: { onWakeErosion?: (c: number) => void } }).cb;
+    const prevTidalEro = curMarineCb.onWakeErosion;
+    curMarineCb.onWakeErosion = (c) => {
+      tidalErosionBooked += c;
+      prevTidalEro?.(c);
+    };
     let tidalDockMergeCount = 0;
+    let tidalStillCount = 0;
+    let tidalStillMismatches = 0;
     let tidalSpeedMismatches = 0;
+    let tidalEnergyExp = 0;
+    let tidalErosionExp = 0;
     for (let s = 0; s < 300; s += 1) {
       const prePos: [number, number][] = [];
       const preDockOrMerge: boolean[] = [];
@@ -1056,19 +1068,35 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       const [cx, cy] = curSpdSim.tide.currentVector();
       const curMag = Math.hypot(cx, cy);
       const tickShelter = (curSpdSim.marine as unknown as { tickShelter: Float64Array }).tickShelter;
+      const tickWidth = (curSpdSim.marine as unknown as { tickEdgeWidth: Float64Array }).tickEdgeWidth;
       for (let i = 0; i < curSpdSim.marine.vessels.length; i += 1) {
         const v = curSpdSim.marine.vessels[i];
-        const d = Math.hypot(v.x - prePos[i][0], v.y - prePos[i][1]);
-        if (d < 0.05) continue;
+        const dx = v.x - prePos[i][0];
+        const dy = v.y - prePos[i][1];
+        const d = Math.hypot(dx, dy);
+        if (d < 0.05) {
+          tidalStillCount += 1;
+          if (v.waterSpeedMs !== 0 || v.wakeIntensity !== 0) tidalStillMismatches += 1;
+          continue;
+        }
         const shelter = tickShelter[i];
-        const curAlong = curMag > 0.01 ? (cx * Math.cos(v.heading) + cy * Math.sin(v.heading)) * shelter : 0;
-        const expW = Math.min(specFor(v.kind).maxSpeedMs, Math.max(0, d - curAlong));
-        if (preDockOrMerge[i] && Math.abs(curAlong) > 0.01) tidalDockMergeCount += 1;
+        const curTrack = curMag > 0.01 ? ((cx * dx + cy * dy) / d) * shelter : 0;
+        const spec = specFor(v.kind);
+        const expW = Math.min(spec.maxSpeedMs, Math.max(0, d - curTrack));
+        if (preDockOrMerge[i] && Math.abs(curTrack) > 0.01) tidalDockMergeCount += 1;
         if (Math.abs(v.waterSpeedMs - expW) > 1e-6) tidalSpeedMismatches += 1;
+        const ex = Math.max(0, expW - 0.6);
+        const we = spec.wakeFactor * ex * ex * (1 / Math.sqrt(Math.max(6, tickWidth[i])));
+        tidalEnergyExp += we;
+        if (we > 0.25) tidalErosionExp += we * CONFIG.marine.wakeErosionCostEur * 0.01;
       }
     }
-    expect(tidalDockMergeCount, 'sampled moving docking/merging ticks under active tidal current (Round 14)').toBeGreaterThan(20);
-    expect(tidalSpeedMismatches, 'tidal-current reported waterSpeedMs matches actual displacement minus curAlong across all modes (Round 14)').toBe(0);
+    expect(tidalStillCount, 'sampled stationary ticks under active tidal current (Round 15)').toBeGreaterThan(100);
+    expect(tidalStillMismatches, 'stationary (< 0.05 m/s) ticks report 0 waterSpeedMs and 0 wakeIntensity (Round 15)').toBe(0);
+    expect(tidalDockMergeCount, 'sampled moving docking/merging ticks under active tidal current (Round 15)').toBeGreaterThan(20);
+    expect(tidalSpeedMismatches, 'tidal-current reported waterSpeedMs matches actual displacement minus travel-direction current across all modes (Round 15)').toBe(0);
+    expect(Math.abs(curSpdSim.marine.totalWakeEnergy - tidalEnergyExp), 'tidal-current wake energy matches measured track speeds (Round 15)').toBeLessThan(1e-6);
+    expect(Math.abs(tidalErosionBooked - tidalErosionExp), 'tidal-current erosion callbacks match measured track speeds (Round 15)').toBeLessThan(1e-6);
 
     // Round 11: Canceled vaporetto boarding (glide timeout / offshore obstruction) MUST NOT credit stopsCompleted!
     const cancelSim = new Sim(layout, { seed: 7, startTime: 8 * 3600 });

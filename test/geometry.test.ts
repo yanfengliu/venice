@@ -1987,8 +1987,18 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       appOpenPl.capturePrev();
       appOpenSim.step();
       const byId = new Map(appOpenSim.people.people.map((p) => [p.id, p]));
-      // Round 13/14: Verify 2-microsecond Lipschitz continuity across ALL pedestrians (catches 366, 199, AND 731 cutoffs!)
-      const microPairs = sec === 1 ? [[0.745463, 0.745465]] : sec === 12 ? [[0.856461, 0.856463]] : [[0.249999, 0.250001], [0.499999, 0.500001]];
+      // Round 13/14/15: Verify 2-microsecond Lipschitz continuity across ALL pedestrians (catches 366, 199, 731, AND 389 cm-step cutoffs!)
+      const microPairs =
+        sec === 1
+          ? [[0.745463, 0.745465]]
+          : sec === 8
+            ? [[0.5657048, 0.5657068]]
+            : sec === 12
+              ? [[0.856461, 0.856463]]
+              : [
+                  [0.249999, 0.250001],
+                  [0.499999, 0.500001],
+                ];
       for (const [a0, a1] of microPairs) {
         appOpenPl.update(appOpenSim.people.people, sec + a0, appOpenSim.tide.passerelleDeployed, a0);
         const z0 = new Map<number, number>();
@@ -2008,7 +2018,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           }
         }
       }
-      for (let sub = 1; sub <= 60; sub += 1) {
+      let steepest = { id: -1, dz: 0, lo: 0, hi: 0 };
+      const secPrevZ = new Map<number, number>();
+      for (let sub = 0; sub <= 60; sub += 1) {
         const a = sub / 60;
         appOpenPl.update(appOpenSim.people.people, sec + a, appOpenSim.tide.passerelleDeployed, a);
         const ids = appOpenMesh.userData.personIds as number[];
@@ -2018,6 +2030,13 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           tmpP.setFromMatrixPosition(tmpM);
           const po = byId.get(id);
           if (!po) continue;
+          const pzPrev = secPrevZ.get(id);
+          if (sub > 0 && pzPrev !== undefined) {
+            const subDz = Math.abs(tmpP.y - pzPrev);
+            if (subDz > steepest.dz) steepest = { id, dz: subDz, lo: (sub - 1) / 60, hi: a };
+          }
+          secPrevZ.set(id, tmpP.y);
+          if (sub === 0) continue;
           const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y, state: po.state };
           const pr = prevApp.get(id);
           if (pr && pr.state === cur.state && isWalkState(po.state)) {
@@ -2029,6 +2048,28 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           }
           prevApp.set(id, cur);
         }
+      }
+      // Bisect the steepest 60 Hz vertical transition of this second down to ~2 microseconds (catches ANY hidden step!)
+      if (steepest.id >= 0 && steepest.dz > 0.002) {
+        let lo = steepest.lo;
+        let hi = steepest.hi;
+        while ((hi - lo) * 1e6 > 2.5) {
+          const mid = (lo + hi) * 0.5;
+          appOpenPl.update(appOpenSim.people.people, sec + lo, appOpenSim.tide.passerelleDeployed, lo);
+          const zL = appOpenPl.renderedPositionOf(steepest.id)?.h ?? 0;
+          appOpenPl.update(appOpenSim.people.people, sec + mid, appOpenSim.tide.passerelleDeployed, mid);
+          const zM = appOpenPl.renderedPositionOf(steepest.id)?.h ?? 0;
+          appOpenPl.update(appOpenSim.people.people, sec + hi, appOpenSim.tide.passerelleDeployed, hi);
+          const zH = appOpenPl.renderedPositionOf(steepest.id)?.h ?? 0;
+          if (Math.abs(zM - zL) >= Math.abs(zH - zM)) hi = mid;
+          else lo = mid;
+        }
+        appOpenPl.update(appOpenSim.people.people, sec + lo, appOpenSim.tide.passerelleDeployed, lo);
+        const zLo = appOpenPl.renderedPositionOf(steepest.id)?.h ?? 0;
+        appOpenPl.update(appOpenSim.people.people, sec + hi, appOpenSim.tide.passerelleDeployed, hi);
+        const zHi = appOpenPl.renderedPositionOf(steepest.id)?.h ?? 0;
+        const bDz = Math.abs(zHi - zLo);
+        if (bDz > maxMicroAll) maxMicroAll = bDz;
       }
     }
     expect(maxMicroAll, 'ALL pedestrians 2-microsecond vertical step < 1 mm (zero cutoff discontinuities, Round 14)').toBeLessThan(0.001);

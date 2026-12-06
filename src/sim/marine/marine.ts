@@ -7008,24 +7008,29 @@ export class MarineSim {
     for (let i = 0; i < this.vessels.length; i += 1) {
       const v = this.vessels[i];
       const spec = specFor(v.kind);
-      const moved = Math.hypot(v.x - this.tickStartX[i], v.y - this.tickStartY[i]);
+      const dx = v.x - this.tickStartX[i];
+      const dy = v.y - this.tickStartY[i];
+      const moved = Math.hypot(dx, dy);
       v.groundSpeedMs = dt > 0 ? moved / dt : 0;
       const shelter = this.tickShelter[i];
-      const curAlong = curMag > 0.01 ? (currentVec[0] * Math.cos(v.heading) + currentVec[1] * Math.sin(v.heading)) * shelter : 0;
+      const curHead = curMag > 0.01 ? (currentVec[0] * Math.cos(v.heading) + currentVec[1] * Math.sin(v.heading)) * shelter : 0;
+      const curTrack =
+        moved > 1e-6 && curMag > 0.01 ? ((currentVec[0] * dx + currentVec[1] * dy) / moved) * shelter : curHead;
       if (v.groundSpeedMs < 0.05) {
-        const clampedStill = Math.min(v.waterSpeedMs, Math.abs(curAlong));
+        const clampedStill = Math.min(v.waterSpeedMs, Math.abs(curHead));
         this.internalWaterSpeed[i] = clampedStill;
-        v.waterSpeedMs = clampedStill;
-        this.reportedWaterSpeed[i] = clampedStill;
+        v.waterSpeedMs = 0;
+        this.reportedWaterSpeed[i] = 0;
         v.wakeIntensity = 0;
       } else {
         const planned = this.tickPlannedGroundSpd[i];
-        const dispWaterSpd = clamp(Math.max(0, v.groundSpeedMs - curAlong), 0, spec.maxSpeedMs);
+        const dispWaterSpd = clamp(Math.max(0, v.groundSpeedMs - curTrack), 0, spec.maxSpeedMs);
+        const internalDisp = clamp(Math.max(0, v.groundSpeedMs - curHead), 0, spec.maxSpeedMs);
         // Preserve internal hydrodynamic momentum across unconstrained cruises while unconditionally
         // reporting observable waterSpeedMs, wakeIntensity, totalWakeEnergy, erosion, and fines from actual displacement!
         let nextInternal = v.waterSpeedMs;
         if (planned >= 0 && Math.abs(v.groundSpeedMs - planned) > Math.max(0.25, planned * 0.15)) {
-          nextInternal = v.groundSpeedMs < planned ? Math.min(v.waterSpeedMs, dispWaterSpd) : dispWaterSpd;
+          nextInternal = v.groundSpeedMs < planned ? Math.min(v.waterSpeedMs, internalDisp) : internalDisp;
         }
         this.internalWaterSpeed[i] = nextInternal;
         v.waterSpeedMs = dispWaterSpd;

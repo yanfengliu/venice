@@ -1647,16 +1647,12 @@ export class PeopleLayer {
         const ih = lerpAngle(entry.prevH, p.heading, clampedAlpha);
         if (entry.interpMode === 'linear') {
           // Fast path for ~95% of pedestrians walking on flat stone paving (zero per-frame polygon/bridge queries, R22!)
+          // Always linearly interpolate drawZ/drawShZ (matching the linear island triangle slope and avoiding elevationAt cm rounding steps!).
           drawX = ix;
           drawY = iy;
           drawH = ih;
-          if (Math.abs(shZ - entry.prevShZ) > 0.005) {
-            drawShZ = elevationAt(drawX, drawY);
-            drawZ = drawShZ;
-          } else {
-            drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
-            drawShZ = entry.prevShZ + (shZ - entry.prevShZ) * clampedAlpha;
-          }
+          drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
+          drawShZ = entry.prevShZ + (shZ - entry.prevShZ) * clampedAlpha;
           drawShScale = Math.min(entry.shScale, entry.prevShScale);
           drawGaitScale = Math.min(entry.gaitScale, entry.prevGaitScale);
           if (wantsCart && entry.prevHasCart) {
