@@ -2054,7 +2054,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     };
     floodPl.update(floodSim.people.people, 0, true, 1);
     let passerellaOffTimber = 0;
-    let person676Sunk = 0;
+    let allPasserellaSunk = 0;
+    let allPasserellaAir = 0;
     let interpShadowBad = 0;
     let renderedPassShadowHits = 0;
     for (let sec = 0; sec < 10; sec += 1) {
@@ -2063,18 +2064,16 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       for (let sub = 1; sub <= 20; sub += 1) {
         const a = sub / 20;
         floodPl.update(floodSim.people.people, sec + a, true, a);
-        const fIds = floodMesh.userData.personIds as number[];
         for (let i = 0; i < floodMesh.count; i += 1) {
           floodMesh.getMatrixAt(i, tmpM);
           const cx = tmpM.elements[12];
           const cy = -tmpM.elements[14];
           const cz = tmpM.elements[13];
-          const is676 = fIds[i] === 676;
-          const onFlatPass =
-            (floodPlAny.isOnPasserella(cx, cy) || (Math.abs(cz - 1.48) < 0.04 && floodPlAny.isNearPasserella(cx, cy, 1.0))) &&
-            floodPlAny.deckInfoAt(cx, cy, cz) === null &&
-            cz >= 1.44;
-          if (onFlatPass || is676) {
+          const nearPassAny = floodPlAny.isNearPasserella(cx, cy, 1.0) && floodPlAny.deckInfoAt(cx, cy, cz) === null;
+          if (nearPassAny) {
+            const onFlatPass =
+              (floodPlAny.isOnPasserella(cx, cy) || (Math.abs(cz - 1.48) < 0.04 && floodPlAny.isNearPasserella(cx, cy, 1.0))) &&
+              cz >= 1.44;
             const gPhase = floodStride.getX(i);
             const gAmp = floodStride.getY(i);
             const gSin = gAmp > 0.01 ? Math.sin(gPhase) : 0;
@@ -2094,10 +2093,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
               }
               const wp = new THREE.Vector3(vx, ty, tz).applyMatrix4(tmpM);
               if (onFlatPass && !floodPlAny.isOnPasserella(wp.x, -wp.z)) passerellaOffTimber += 1;
-              if (is676) {
-                const pi = floodPlAny.passerellaInfoAt(wp.x, -wp.z);
-                if (pi && pi.z - wp.y > 0.04) person676Sunk += 1;
-              }
+              const pi = floodPlAny.passerellaInfoAt(wp.x, -wp.z);
+              if (pi && pi.z - wp.y > 0.02) allPasserellaSunk += 1;
+              if (!pi && cz - floodPlAny.surfaceAt(wp.x, -wp.z, true, cz) > 0.15) allPasserellaAir += 1;
             }
           }
         }
@@ -2133,7 +2131,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       }
     }
     expect(passerellaOffTimber, '20 Hz GPU-gait soles never overhang 1.85 m passerella timber (Round 13)').toBe(0);
-    expect(person676Sunk, 'person 676 walks up real wooden ramp with zero sunken soles across ALL 200 frames (Round 13)').toBe(0);
+    expect(allPasserellaSunk, 'ALL pedestrians near passerelle/ramps have zero > 2 cm sunken soles across ALL 200 frames (Round 13)').toBe(0);
+    expect(allPasserellaAir, 'ALL pedestrians near passerelle/ramps have zero > 15 cm mid-air sole overhangs across ALL 200 frames (Round 13)').toBe(0);
     expect(interpShadowBad, 'all 9 shadow sample points flush with zero plank/ramp penetration (Round 13)').toBe(0);
     expect(renderedPassShadowHits, 'all 9 shadow points have ZERO clipping intersections with rendered acqua-alta-passerelle mesh (Round 13)').toBe(0);
     const floodCpuMs: number[] = [];

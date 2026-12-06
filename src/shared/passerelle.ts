@@ -58,32 +58,25 @@ export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
     }
   }
   const ramps: PasserellaRamp[] = [];
-  for (const e of streets.edges) {
-    if (e.passerella || e.kind === 'bridge') continue;
-    const aP = passNodes.has(e.a);
-    const bP = passNodes.has(e.b);
-    if (aP === bP) continue;
-    const pn = aP ? e.a : e.b;
-    const on = aP ? e.b : e.a;
+  const addRamp = (pn: number, on: number, bothEnds: boolean): void => {
     const ax = streets.nodes[pn * 3];
     const ay = streets.nodes[pn * 3 + 1];
     const ox = streets.nodes[on * 3];
     const oy = streets.nodes[on * 3 + 1];
     const edgeLen = Math.hypot(ox - ax, oy - ay);
-    if (edgeLen < 1.0) continue;
-    if (elevationAt(ax, ay) >= 1.42) continue;
+    if (edgeLen < 1.0) return;
+    if (elevationAt(ax, ay) >= 1.42) return;
     // Start 0.55 m from the junction with a flat top landing out to 0.98 m (flush with the 0.925 m corner disk,
     // zero diagonal pinch and zero vertical lip!), then slope smoothly over 2.2 m down onto paving!
     const ux = (ox - ax) / edgeLen;
     const uy = (oy - ay) / edgeLen;
-    const startD = Math.min(0.55, edgeLen * 0.15);
     const flatEndD = Math.min(0.98, edgeLen * 0.30);
-    const endD = Math.min(flatEndD + 2.2, edgeLen * 0.88);
-    const len = endD - startD;
-    if (len < 0.8) continue;
-    const flatFrac = Math.max(0, Math.min(0.35, (flatEndD - startD) / len));
-    const rx0 = ax + ux * startD;
-    const ry0 = ay + uy * startD;
+    const endD = Math.min(flatEndD + 2.2, edgeLen * (bothEnds ? 0.46 : 0.88));
+    const len = endD;
+    if (len < 0.8) return;
+    const flatFrac = Math.max(0, Math.min(0.42, flatEndD / len));
+    const rx0 = ax;
+    const ry0 = ay;
     const bx = ax + ux * endD;
     const by = ay + uy * endD;
     const zB = elevationAt(bx, by);
@@ -103,6 +96,15 @@ export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
       minY: Math.min(ry0, by) - PASSERELLA_HALF_W - 0.5,
       maxY: Math.max(ry0, by) + PASSERELLA_HALF_W + 0.5,
     });
+  };
+  for (const e of streets.edges) {
+    if (e.passerella || e.kind === 'bridge') continue;
+    const aP = passNodes.has(e.a);
+    const bP = passNodes.has(e.b);
+    if (!aP && !bP) continue;
+    const both = aP && bP;
+    if (aP) addRamp(e.a, e.b, both);
+    if (bP) addRamp(e.b, e.a, both);
   }
   return ramps;
 }

@@ -1096,7 +1096,7 @@ export class PeopleLayer {
             continue;
           }
           if (!this.isSupportedPoint(wx, wy)) return false;
-          if (elevatedOnTimber && baseZ >= 1.40 && !this.isSafelyOnPasserella(wx, wy, 0.03)) return false;
+          if (elevatedOnTimber && baseZ >= 1.05 && !this.isSafelyOnPasserella(wx, wy, 0.03)) return false;
           if (passerelleDeployed && !elevatedOnTimber && baseZ < 1.42 && this.isOnPasserella(wx, wy, -0.02)) return false;
           const fz = this.surfaceAt(wx, wy, passerelleDeployed, maxDeckZ);
           if (basePass && basePass.ny < 0.999 && fz - baseZ > 0.04) return false;
@@ -1243,11 +1243,11 @@ export class PeopleLayer {
         let supported = !this.hasSupportIndex;
         // Never hoist a non-passerella ground walker (p.z < 1.35) sideways onto a 1.48 m elevated passerella!
         if (this.hasSupportIndex && isGroundOnlyPasserella && this.isOnPasserella(rx, ry, -0.26)) {
-          let nudgedOff = false;
-          for (const r of [0.25, 0.50, 0.80, 1.15, 1.50]) {
-            let bestNx = rx;
-            let bestNy = ry;
-            let bestScore = Infinity;
+          let bestNx = rx;
+          let bestNy = ry;
+          let bestScore = Infinity;
+          const anchorGround = hasAnchor && entry !== undefined && entry.prevRz < 1.35;
+          for (const r of [0.25, 0.50, 0.80, 1.15, 1.50, 1.90]) {
             for (let a = 0; a < 16; a += 1) {
               const ang = (a / 16) * Math.PI * 2;
               const nx = p.x + Math.cos(ang) * r;
@@ -1255,22 +1255,28 @@ export class PeopleLayer {
               if (this.isOnPasserella(nx, ny, -0.28)) continue;
               if (this.deckInfoAt(nx, ny, maxDeckZ) !== null) continue;
               if (!this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) continue;
-              const sc = hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : r;
+              const crossPen =
+                anchorGround &&
+                (this.isOnPasserella((anchorX + nx) * 0.5, (anchorY + ny) * 0.5, -0.24) ||
+                  this.isOnPasserella(anchorX + (nx - anchorX) * 0.25, anchorY + (ny - anchorY) * 0.25, -0.24) ||
+                  this.isOnPasserella(anchorX + (nx - anchorX) * 0.75, anchorY + (ny - anchorY) * 0.75, -0.24))
+                  ? 100
+                  : 0;
+              const sc = (hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : r) + r * 0.35 + crossPen;
               if (sc < bestScore) {
                 bestScore = sc;
                 bestNx = nx;
                 bestNy = ny;
               }
             }
-            if (bestScore < Infinity) {
-              rx = bestNx;
-              ry = bestNy;
-              supported = true;
-              nudgedOff = true;
-              break;
-            }
           }
-          if (!nudgedOff) supported = false;
+          if (bestScore < Infinity) {
+            rx = bestNx;
+            ry = bestNy;
+            supported = true;
+          } else {
+            supported = false;
+          }
         }
         if (!supported && moving && simDeck === null) {
           const laneOff = ((p.id % 5) - 2) * 0.34;
@@ -1421,7 +1427,7 @@ export class PeopleLayer {
           const my0 = (ay + by) * 0.5;
           const okPt = (qx: number, qy: number): boolean =>
             this.isSupportedPoint(qx, qy) && (!avoidPass || !this.isOnPasserella(qx, qy, -0.22));
-          for (const off of [0.30, -0.30, 0.60, -0.60, 0.95, -0.95, 1.35, -1.35]) {
+          for (const off of [0.30, -0.30, 0.60, -0.60, 0.95, -0.95, 1.35, -1.35, 1.85, -1.85]) {
             const cxM = mx0 + nx * off;
             const cyM = my0 + ny * off;
             if (!okPt(cxM, cyM)) continue;
@@ -1483,7 +1489,10 @@ export class PeopleLayer {
                   } else {
                     const chordZ = entry.prevRz + (rz - entry.prevRz) * t;
                     const sz = this.surfaceZForModel(sx, sy, sh, s, soleList, chordZ, passerelleDeployed, 0, iMaxDeckZ);
-                    if (Math.abs(sz - prevSampleZ) > 0.14 || Math.abs(sz - chordZ) > 0.12) smoothSurf = false;
+                    const onRamp = passerelleDeployed && this.isOnPasserellaRamp(sx, sy);
+                    if (Math.abs(sz - prevSampleZ) > (onRamp ? 0.18 : 0.14) || (!onRamp && Math.abs(sz - chordZ) > 0.12)) {
+                      smoothSurf = false;
+                    }
                     prevSampleZ = sz;
                     if (k === 2) knotZ[1] = sz;
                     else if (k === 4) knotZ[2] = sz;
@@ -1505,6 +1514,8 @@ export class PeopleLayer {
               const bothGroundNearPass = passerelleDeployed && entry.prevRz < 1.35 && rz < 1.35 && isGroundOnlyPasserella;
               if (bothGroundNearPass && tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, true)) {
                 interpMode = 'curve';
+              } else if (bothGroundNearPass && this.isOnPasserella((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5, -0.24)) {
+                interpMode = 'hold';
               } else {
                 interpMode = allSup ? 'ramp' : tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry) ? 'curve' : 'hold';
               }
@@ -1669,6 +1680,8 @@ export class PeopleLayer {
           const iSimZ = entry.prevPz + (p.z - entry.prevPz) * clampedAlpha;
           const iMaxDeckZ = this.bridgeTargetFor(ix, iy, iSimZ, passerelleDeployed);
           drawShZ = this.surfaceAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
+          // Prevent tiny <= 3 cm convex-hinge chord dips (e.g. ramp crest onto +1.48 m timber deck) while preserving Lipschitz continuity
+          if (drawShZ > drawZ && drawShZ - drawZ <= 0.03) drawZ = drawShZ;
           const iNorm = this.surfaceNormalAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
           const iFit = this.fitShadowPose(drawX, drawY, drawShZ, iNorm[0], iNorm[1], iNorm[2], s, passerelleDeployed, iMaxDeckZ);
           drawShScale = iFit.shScale;

@@ -5507,7 +5507,7 @@ export class MarineSim {
       const curEdge = vi0.route[vi0.routeIndex]?.edge ?? this.net.adj[vi0.nodeId]?.[0]?.edge;
       this.tickEdgeWidth[i] = curEdge ? curEdge.width : 24;
       this.tickShelter[i] = curEdge ? (curEdge.kind === 'rio' ? 0.25 : curEdge.kind === 'grand' ? 0.65 : 1.0) : 0.65;
-      this.tickEdgeSpeedLimit[i] = 0;
+      this.tickEdgeSpeedLimit[i] = curEdge ? curEdge.speedLimit : 0;
       this.tickPlannedGroundSpd[i] = -1;
     }
 
@@ -6832,6 +6832,7 @@ export class MarineSim {
             v.yieldSeconds = 0;
             v.edgeProgressM = nextProgress;
             this.launchOntoLane(v, pose, dt, wps, nextProgress);
+            this.tickPlannedGroundSpd[vi] = -1;
             this.stepMergeOntoLane(v, dt, tide);
             if (Math.hypot(v.x - prevX, v.y - prevY) < 0.05 * dt) {
               v.stallSeconds += dt;
@@ -6984,6 +6985,7 @@ export class MarineSim {
           this.enterWaitingBerth(v, berthInfo.key);
         } else {
           v.edgeProgressM = 0;
+          this.tickPlannedGroundSpd[vi] = -1;
           this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
         }
       }
@@ -7004,13 +7006,13 @@ export class MarineSim {
         v.wakeIntensity = 0;
       } else {
         const planned = this.tickPlannedGroundSpd[i];
+        const dispWaterSpd = clamp(Math.max(0, v.groundSpeedMs - curAlong), 0, spec.maxSpeedMs);
         // Preserve hydrodynamic momentum on unconstrained cruises and merge/dock maneuvers,
-        // while strictly capping waterSpeedMs downward whenever spacing/locks constrain a cruising step!
-        if (planned >= 0 && v.groundSpeedMs < planned * 0.85) {
-          const dispWaterSpd = Math.max(0, v.groundSpeedMs - curAlong);
-          v.waterSpeedMs = clamp(Math.min(v.waterSpeedMs, dispWaterSpd), 0, spec.maxSpeedMs);
+        // while reconciling waterSpeedMs whenever spacing/locks or same-tick transitions alter displacement!
+        if (planned >= 0 && Math.abs(v.groundSpeedMs - planned) > Math.max(0.25, planned * 0.15)) {
+          v.waterSpeedMs = v.groundSpeedMs < planned ? Math.min(v.waterSpeedMs, dispWaterSpd) : dispWaterSpd;
         }
-        const excess = Math.max(0, v.waterSpeedMs - 0.6);
+        const excess = Math.max(0, dispWaterSpd - 0.6);
         const widthFactor = 1 / Math.sqrt(Math.max(6, this.tickEdgeWidth[i]));
         const wakeEnergy = spec.wakeFactor * excess * excess * widthFactor * dt;
         v.wakeIntensity = clamp(wakeEnergy * 1.4, 0, 1);
