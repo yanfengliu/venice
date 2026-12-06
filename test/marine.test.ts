@@ -850,14 +850,19 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const subMmBuildings = mutBuildings.map((b) => ({ ...b, poly: [...b.poly] }));
     const preSubSim = new Sim({ ...layout, buildings: subMmBuildings }, { seed: 7, startTime: 5 * 3600 });
     const preSubSlots = (preSubSim.marine as unknown as { allBerthSlots: unknown[] }).allBerthSlots;
+    const hitSubSim = new Sim({ ...layout, buildings: subMmBuildings }, { seed: 7, startTime: 5 * 3600 });
+    const hitSubSlots = (hitSubSim.marine as unknown as { allBerthSlots: unknown[] }).allBerthSlots;
+    expect(hitSubSlots[0], 'unchanged buildings reuse identical cached BerthSlot object reference').toBe(preSubSlots[0]);
     subMmBuildings[szIdx].poly[0] += 0.00975; // 9.75 mm in-place vertex edit (caught by exact float64 bit-hash!)
     const postSubSim = new Sim({ ...layout, buildings: subMmBuildings }, { seed: 7, startTime: 5 * 3600 });
     const postSubSlots = (postSubSim.marine as unknown as { allBerthSlots: unknown[] }).allBerthSlots;
-    expect(postSubSlots, '9.75 mm in-place vertex edit invalidates BERTH_SLOT_CACHE').not.toBe(preSubSlots);
+    expect(postSubSlots[0], '9.75 mm in-place vertex edit invalidates BERTH_SLOT_CACHE slot objects').not.toBe(preSubSlots[0]);
 
-    // Round 12/13: Symmetric decodedMeshPontoonDistance matches angled hull-side-to-pontoon-corner witness!
-    const symWitness = decodedMeshPontoonDistance(vaporettoMeshHull, 0, 11.75, 0, 0, 0, Math.PI * 0.5, 10, 3);
-    expect(symWitness, 'symmetric hull-side-to-pontoon-corner distance is <= 8.35 m (old one-sided gave > 9.5 m)').toBeLessThanOrEqual(8.35);
+    // Round 12/14: Symmetric decodedMeshPontoonDistance measures angled midship-edge-to-pontoon-corner at 8.300 m <= 8.35 m
+    // (old one-sided vertex-to-pontoon-edge returned 10.542 m > 8.5 m and failed this witness!).
+    const symWitness = decodedMeshPontoonDistance(vaporettoMeshHull, 0, 15.37, 0, 0, 0, Math.PI * 0.5, 10, 3);
+    expect(symWitness, 'symmetric midship-to-pontoon-corner distance is 8.300 m <= 8.35 m (one-sided gave 10.542 m)').toBeLessThanOrEqual(8.35);
+    expect(symWitness).toBeGreaterThan(8.25);
 
     // Round 12/13 Finding 1: Obstructed Cargo 01 boxed in on its REAL seed-19 Tronchetto approach (75.5 m from reserved slot!)
     // MUST NOT credit crates offshore on docking timeout, and must restore the exact 5 original orders (24 crates) to pendingCargo!
@@ -1016,6 +1021,54 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     if (dockV.groundSpeedMs > 1.0) {
       expect(wakeSim.marine.totalWakeEnergy - energyBeforeDock, 'fast docking approach books > 0 wake energy (Round 13)').toBeGreaterThan(0);
     }
+    // Round 14: Under raised MOSE (zero current), reported waterSpeedMs equals actual 1-tick displacement across 100% of vessel-ticks!
+    const spdSim = new Sim(layout, { seed: 7, startTime: 9 * 3600, moseMode: 'raised' });
+    spdSim.setMoseMode('raised', true);
+    let waterSpeedMismatches = 0;
+    const sPreX = new Float64Array(spdSim.marine.vessels.length);
+    const sPreY = new Float64Array(spdSim.marine.vessels.length);
+    for (let s = 0; s < 300; s += 1) {
+      for (let i = 0; i < spdSim.marine.vessels.length; i += 1) {
+        sPreX[i] = spdSim.marine.vessels[i].x;
+        sPreY[i] = spdSim.marine.vessels[i].y;
+      }
+      spdSim.step();
+      for (let i = 0; i < spdSim.marine.vessels.length; i += 1) {
+        const v = spdSim.marine.vessels[i];
+        const d = Math.hypot(v.x - sPreX[i], v.y - sPreY[i]);
+        const expW = d < 0.05 ? 0 : Math.min(specFor(v.kind).maxSpeedMs, d);
+        if (Math.abs(v.waterSpeedMs - expW) > 1e-6) waterSpeedMismatches += 1;
+      }
+    }
+    expect(waterSpeedMismatches, 'zero-current reported waterSpeedMs matches actual displacement on 100% of vessel-ticks (Round 14)').toBe(0);
+    // Also verify tidal-current enabled cruising, docking, and merging ticks reconcile waterSpeedMs against curAlong!
+    const curSpdSim = new Sim(layout, { seed: 7, startTime: 9 * 3600 });
+    let tidalDockMergeCount = 0;
+    let tidalSpeedMismatches = 0;
+    for (let s = 0; s < 300; s += 1) {
+      const prePos: [number, number][] = [];
+      const preDockOrMerge: boolean[] = [];
+      for (const v of curSpdSim.marine.vessels) {
+        prePos.push([v.x, v.y]);
+        preDockOrMerge.push(v.dockingTarget !== null || v.mergingOntoLane);
+      }
+      curSpdSim.step();
+      const [cx, cy] = curSpdSim.tide.currentVector();
+      const curMag = Math.hypot(cx, cy);
+      const tickShelter = (curSpdSim.marine as unknown as { tickShelter: Float64Array }).tickShelter;
+      for (let i = 0; i < curSpdSim.marine.vessels.length; i += 1) {
+        const v = curSpdSim.marine.vessels[i];
+        const d = Math.hypot(v.x - prePos[i][0], v.y - prePos[i][1]);
+        if (d < 0.05) continue;
+        const shelter = tickShelter[i];
+        const curAlong = curMag > 0.01 ? (cx * Math.cos(v.heading) + cy * Math.sin(v.heading)) * shelter : 0;
+        const expW = Math.min(specFor(v.kind).maxSpeedMs, Math.max(0, d - curAlong));
+        if (preDockOrMerge[i] && Math.abs(curAlong) > 0.01) tidalDockMergeCount += 1;
+        if (Math.abs(v.waterSpeedMs - expW) > 1e-6) tidalSpeedMismatches += 1;
+      }
+    }
+    expect(tidalDockMergeCount, 'sampled moving docking/merging ticks under active tidal current (Round 14)').toBeGreaterThan(20);
+    expect(tidalSpeedMismatches, 'tidal-current reported waterSpeedMs matches actual displacement minus curAlong across all modes (Round 14)').toBe(0);
 
     // Round 11: Canceled vaporetto boarding (glide timeout / offshore obstruction) MUST NOT credit stopsCompleted!
     const cancelSim = new Sim(layout, { seed: 7, startTime: 8 * 3600 });

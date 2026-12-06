@@ -1083,9 +1083,11 @@ export class PeopleLayer {
           const vx = verts[i];
           const vy = verts[i + 1];
           const vz = verts[i + 2];
+          let ty = vy;
           let tz = vz;
           if (vy < 0.80 && Math.abs(vx) > 0.02) {
             const sL = vx < 0 ? sPos : -sPos;
+            ty = Math.max(0, 0.80 + (vy - 0.80) * cL - vz * sL);
             tz = (vy - 0.80) * sL + vz * cL;
           }
           const wx = rx + (cs * vx + sn * tz) * s;
@@ -1099,6 +1101,7 @@ export class PeopleLayer {
           if (elevatedOnTimber && baseZ >= 1.05 && !this.isSafelyOnPasserella(wx, wy, 0.03)) return false;
           if (passerelleDeployed && !elevatedOnTimber && baseZ < 1.42 && this.isOnPasserella(wx, wy, -0.02)) return false;
           const fz = this.surfaceAt(wx, wy, passerelleDeployed, maxDeckZ);
+          if (nearPass && baseZ + ty * s - fz > 0.135) return false;
           if (basePass && basePass.ny < 0.999 && fz - baseZ > 0.04) return false;
           const expZ = basePlane
             ? basePlane.z - (basePlane.nx * (wx - rx) - basePlane.nz * (wy - ry)) / Math.max(0.25, basePlane.ny)
@@ -1680,8 +1683,6 @@ export class PeopleLayer {
           const iSimZ = entry.prevPz + (p.z - entry.prevPz) * clampedAlpha;
           const iMaxDeckZ = this.bridgeTargetFor(ix, iy, iSimZ, passerelleDeployed);
           drawShZ = this.surfaceAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
-          // Prevent tiny <= 3 cm convex-hinge chord dips (e.g. ramp crest onto +1.48 m timber deck) while preserving Lipschitz continuity
-          if (drawShZ > drawZ && drawShZ - drawZ <= 0.03) drawZ = drawShZ;
           const iNorm = this.surfaceNormalAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
           const iFit = this.fitShadowPose(drawX, drawY, drawShZ, iNorm[0], iNorm[1], iNorm[2], s, passerelleDeployed, iMaxDeckZ);
           drawShScale = iFit.shScale;

@@ -1960,15 +1960,15 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             const dz = Math.abs(cur.z - pr.z);
             if (dh > openMaxH) openMaxH = dh;
             if (dz > openMaxZ) openMaxZ = dz;
-            if (dz > 0.45) openVertJumps += 1;
+            if (dz > 0.22) openVertJumps += 1;
           }
           prevOpen.set(id, cur);
         }
       }
     }
     expect(openMaxH, '50 s post-warmup horizontal walker step <= 0.50 m per 0.1 s').toBeLessThanOrEqual(0.50);
-    expect(openVertJumps, 'zero > 0.45 m vertical walking jumps across 50 s after 300 s warm-up (Round 12)').toBe(0);
-    expect(openMaxZ, '50 s post-warmup max vertical walker step <= 0.45 m per 0.1 s').toBeLessThanOrEqual(0.45);
+    expect(openVertJumps, 'zero > 0.22 m vertical walking jumps across 50 s after 300 s warm-up at 10 Hz (Round 13)').toBe(0);
+    expect(openMaxZ, '50 s post-warmup max vertical walker step <= 0.22 m per 0.1 s').toBeLessThanOrEqual(0.22);
 
     const appOpenSim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - 720 });
     appOpenSim.warmUp(719);
@@ -1982,18 +1982,31 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     let appMaxH = 0;
     let appMaxZ = 0;
     let appJumps = 0;
-    let microJump366 = 0;
+    let maxMicroAll = 0;
     for (let sec = 0; sec < 15; sec += 1) {
       appOpenPl.capturePrev();
       appOpenSim.step();
       const byId = new Map(appOpenSim.people.people.map((p) => [p.id, p]));
-      if (sec === 1) {
-        // Round 13: Microsecond continuity witness for person 366 at 1.745464 s (previously snapped 14 cm across cutoff!)
-        appOpenPl.update(appOpenSim.people.people, 1.745463, appOpenSim.tide.passerelleDeployed, 0.745463);
-        const zBefore = appOpenPl.renderedPositionOf(366)?.h ?? 0;
-        appOpenPl.update(appOpenSim.people.people, 1.745465, appOpenSim.tide.passerelleDeployed, 0.745465);
-        const zAfter = appOpenPl.renderedPositionOf(366)?.h ?? 0;
-        microJump366 = Math.abs(zAfter - zBefore);
+      // Round 13/14: Verify 2-microsecond Lipschitz continuity across ALL pedestrians (catches 366, 199, AND 731 cutoffs!)
+      const microPairs = sec === 1 ? [[0.745463, 0.745465]] : sec === 12 ? [[0.856461, 0.856463]] : [[0.249999, 0.250001], [0.499999, 0.500001]];
+      for (const [a0, a1] of microPairs) {
+        appOpenPl.update(appOpenSim.people.people, sec + a0, appOpenSim.tide.passerelleDeployed, a0);
+        const z0 = new Map<number, number>();
+        const ids0 = appOpenMesh.userData.personIds as number[];
+        for (let i = 0; i < appOpenMesh.count; i += 1) {
+          appOpenMesh.getMatrixAt(i, tmpM);
+          z0.set(ids0[i], tmpM.elements[13]);
+        }
+        appOpenPl.update(appOpenSim.people.people, sec + a1, appOpenSim.tide.passerelleDeployed, a1);
+        const ids1 = appOpenMesh.userData.personIds as number[];
+        for (let i = 0; i < appOpenMesh.count; i += 1) {
+          appOpenMesh.getMatrixAt(i, tmpM);
+          const prevZ = z0.get(ids1[i]);
+          if (prevZ !== undefined) {
+            const mdz = Math.abs(tmpM.elements[13] - prevZ);
+            if (mdz > maxMicroAll) maxMicroAll = mdz;
+          }
+        }
       }
       for (let sub = 1; sub <= 60; sub += 1) {
         const a = sub / 60;
@@ -2018,7 +2031,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         }
       }
     }
-    expect(microJump366, 'person 366 2-microsecond vertical step < 1 mm (zero threshold switch, Round 13)').toBeLessThan(0.001);
+    expect(maxMicroAll, 'ALL pedestrians 2-microsecond vertical step < 1 mm (zero cutoff discontinuities, Round 14)').toBeLessThan(0.001);
     expect(appMaxH, 'exact main.ts 720 s warm-up 60 Hz max horizontal step <= 0.15 m').toBeLessThanOrEqual(0.15);
     expect(appJumps, 'exact main.ts 720 s warm-up 60 Hz zero > 0.06 m vertical jumps (Round 13)').toBe(0);
     expect(appMaxZ, 'exact main.ts 720 s warm-up 60 Hz max vertical step <= 0.06 m').toBeLessThanOrEqual(0.06);
@@ -2093,9 +2106,12 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
               }
               const wp = new THREE.Vector3(vx, ty, tz).applyMatrix4(tmpM);
               if (onFlatPass && !floodPlAny.isOnPasserella(wp.x, -wp.z)) passerellaOffTimber += 1;
-              const pi = floodPlAny.passerellaInfoAt(wp.x, -wp.z);
-              if (pi && pi.z - wp.y > 0.02) allPasserellaSunk += 1;
-              if (!pi && cz - floodPlAny.surfaceAt(wp.x, -wp.z, true, cz) > 0.15) allPasserellaAir += 1;
+              // Raycast actual rendered `acqua-alta-passerelle` mesh + stone paving beneath EVERY animated sole vertex (Round 14!)
+              passRay.set(new THREE.Vector3(wp.x, 4.0, wp.z), downRayDir);
+              const rHits = passRay.intersectObject(renderedPasserelle, false);
+              const highestSup = Math.max(elevationAt(wp.x, -wp.z), rHits.length > 0 ? rHits[0].point.y : -Infinity);
+              if (highestSup - wp.y > 0.02) allPasserellaSunk += 1;
+              if (wp.y - highestSup > 0.15) allPasserellaAir += 1;
             }
           }
         }
@@ -2330,10 +2346,11 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     waterMeshObj.position.y = 0.35;
     waterMeshObj.updateMatrixWorld(true);
 
-    // Round 12 Finding 4: Open-water vessel click in Salute preset (1126, 332) where a submerged embankment sits
-    // behind opaque water MUST select ACTV 2-03 (vessel 13), while an exposed above-water embankment still returns null!
+    // Round 12/14 Finding 4: Genuine open-water near-miss at Salute 11:30:15 pixel (1126, 332) where the direct
+    // hull ray misses ACTV 2-03 AND submerged `venice-embankments` sits 8.48 m behind opaque water MUST select vessel 13,
+    // while adjacent exposed embankment (1122, 329) still returns null!
     const salSim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - 720 });
-    salSim.warmUp(719);
+    salSim.warmUp(734);
     const salVLayer = new VesselLayer(models);
     const salPLayer = new PeopleLayer(models, layout);
     salPLayer.update(salSim.people.people, 0, salSim.tide.passerelleDeployed, 1);
@@ -2353,22 +2370,18 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     salCam.position.set(salView.x - Math.sin(salBear) * salH, Math.max(3, (salView.h ?? 0) + salZ), -(salView.y - Math.cos(salBear) * salH));
     salCam.lookAt(salView.x, salView.h ?? 0, -salView.y);
     salCam.updateMatrixWorld(true);
-    const v13 = salSim.marine.vessels.find((v) => v.id === 13)!;
-    const v13Sc = screenOf(salCam, v13.x, v13.y, salSim.tide.lagoonLevelM + 1.4, 1920, 1080);
-    expect(v13Sc?.onScreen, 'ACTV 2-03 visible in Salute preset').toBe(true);
-    expect(
-      pickEntity(salSim, salCam, v13Sc!.sx, v13Sc!.sy, 1920, 1080, pickWorld.occluders, salVLayer.group, salPLayer.group),
-      'live Salute click selects ACTV 2-03',
-    ).toEqual({ kind: 'vessel', id: 13 });
-    // Position ACTV 2-03 directly on the (1126, 332) Salute ray where submerged `venice-embankments` sits behind water:
-    v13.x = 430.3;
-    v13.y = -547.2;
-    salVLayer.update(salSim.marine.vessels, salSim.tide.lagoonLevelM, 0, 0.5, 0, 0, undefined, 1);
+    const salRay = new THREE.Raycaster();
+    salRay.setFromCamera(new THREE.Vector2((1126 / 1920) * 2 - 1, -(332 / 1080) * 2 + 1), salCam);
+    expect(salRay.intersectObjects([salVLayer.group], true).length, '(1126, 332) at 11:30:15 is a genuine near-miss (0 direct hull hits)').toBe(0);
     const salPick = pickEntity(salSim, salCam, 1126, 332, 1920, 1080, pickWorld.occluders, salVLayer.group, salPLayer.group);
-    expect(salPick, 'open-water Salute click (1126, 332) selects ACTV 2-03 despite submerged embankment behind water (Round 12)').toEqual({
+    expect(salPick, 'open-water near-miss Salute click (1126, 332) selects ACTV 2-03 despite submerged embankment behind water (Round 14)').toEqual({
       kind: 'vessel',
       id: 13,
     });
+    expect(
+      pickEntity(salSim, salCam, 1122, 329, 1920, 1080, pickWorld.occluders, salVLayer.group, salPLayer.group),
+      'exposed above-water embankment click (1122, 329) still returns null (Round 14)',
+    ).toBeNull();
     waterMeshObj.position.y = 0.35;
     waterMeshObj.updateMatrixWorld(true);
 

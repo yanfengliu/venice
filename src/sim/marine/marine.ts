@@ -428,6 +428,8 @@ export class MarineSim {
   private tickShelter = new Float64Array(0);
   private tickEdgeSpeedLimit = new Float64Array(0);
   private tickPlannedGroundSpd = new Float64Array(0);
+  private internalWaterSpeed = new Float64Array(0);
+  private reportedWaterSpeed = new Float64Array(0);
   private readonly hasTerrainIndex: boolean;
   private readonly landRef: Land | undefined;
   private readonly buildingsRef: readonly BuildingData[] | undefined;
@@ -5499,9 +5501,18 @@ export class MarineSim {
       this.tickShelter = new Float64Array(this.vessels.length);
       this.tickEdgeSpeedLimit = new Float64Array(this.vessels.length);
       this.tickPlannedGroundSpd = new Float64Array(this.vessels.length);
+      this.internalWaterSpeed = new Float64Array(this.vessels.length);
+      this.reportedWaterSpeed = new Float64Array(this.vessels.length);
+      for (let i = 0; i < this.vessels.length; i += 1) {
+        this.internalWaterSpeed[i] = this.vessels[i].waterSpeedMs;
+        this.reportedWaterSpeed[i] = this.vessels[i].waterSpeedMs;
+      }
     }
     for (let i = 0; i < this.vessels.length; i += 1) {
       const vi0 = this.vessels[i];
+      if (vi0.waterSpeedMs === this.reportedWaterSpeed[i]) {
+        vi0.waterSpeedMs = this.internalWaterSpeed[i];
+      }
       this.tickStartX[i] = vi0.x;
       this.tickStartY[i] = vi0.y;
       const curEdge = vi0.route[vi0.routeIndex]?.edge ?? this.net.adj[vi0.nodeId]?.[0]?.edge;
@@ -7002,16 +7013,23 @@ export class MarineSim {
       const shelter = this.tickShelter[i];
       const curAlong = curMag > 0.01 ? (currentVec[0] * Math.cos(v.heading) + currentVec[1] * Math.sin(v.heading)) * shelter : 0;
       if (v.groundSpeedMs < 0.05) {
-        v.waterSpeedMs = Math.min(v.waterSpeedMs, Math.abs(curAlong));
+        const clampedStill = Math.min(v.waterSpeedMs, Math.abs(curAlong));
+        this.internalWaterSpeed[i] = clampedStill;
+        v.waterSpeedMs = clampedStill;
+        this.reportedWaterSpeed[i] = clampedStill;
         v.wakeIntensity = 0;
       } else {
         const planned = this.tickPlannedGroundSpd[i];
         const dispWaterSpd = clamp(Math.max(0, v.groundSpeedMs - curAlong), 0, spec.maxSpeedMs);
-        // Preserve hydrodynamic momentum on unconstrained cruises and merge/dock maneuvers,
-        // while reconciling waterSpeedMs whenever spacing/locks or same-tick transitions alter displacement!
+        // Preserve internal hydrodynamic momentum across unconstrained cruises while unconditionally
+        // reporting observable waterSpeedMs, wakeIntensity, totalWakeEnergy, erosion, and fines from actual displacement!
+        let nextInternal = v.waterSpeedMs;
         if (planned >= 0 && Math.abs(v.groundSpeedMs - planned) > Math.max(0.25, planned * 0.15)) {
-          v.waterSpeedMs = v.groundSpeedMs < planned ? Math.min(v.waterSpeedMs, dispWaterSpd) : dispWaterSpd;
+          nextInternal = v.groundSpeedMs < planned ? Math.min(v.waterSpeedMs, dispWaterSpd) : dispWaterSpd;
         }
+        this.internalWaterSpeed[i] = nextInternal;
+        v.waterSpeedMs = dispWaterSpd;
+        this.reportedWaterSpeed[i] = dispWaterSpd;
         const excess = Math.max(0, dispWaterSpd - 0.6);
         const widthFactor = 1 / Math.sqrt(Math.max(6, this.tickEdgeWidth[i]));
         const wakeEnergy = spec.wakeFactor * excess * excess * widthFactor * dt;

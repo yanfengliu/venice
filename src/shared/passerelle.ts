@@ -70,8 +70,11 @@ export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
     // zero diagonal pinch and zero vertical lip!), then slope smoothly over 2.2 m down onto paving!
     const ux = (ox - ax) / edgeLen;
     const uy = (oy - ay) / edgeLen;
-    const flatEndD = Math.min(0.98, edgeLen * 0.30);
-    const endD = Math.min(flatEndD + 2.2, edgeLen * (bothEnds ? 0.46 : 0.88));
+    // Keep the flat top landing >= PASSERELLA_HALF_W (0.95 m) so it joins the 0.925 m corner disk with ZERO cliff,
+    // then slope gently (~11 deg, 3.2 m run) down to ground paving!
+    const flatEndD = bothEnds ? Math.min(0.96, edgeLen * 0.24) : 0.96;
+    const maxRun = bothEnds ? Math.max(flatEndD + 1.4, edgeLen * 0.48) : flatEndD + 3.2;
+    const endD = Math.min(flatEndD + 3.2, maxRun);
     const len = endD;
     if (len < 0.8) return;
     const flatFrac = Math.max(0, Math.min(0.42, flatEndD / len));
