@@ -100,6 +100,95 @@ export function obbEdgeDistance(
   return best;
 }
 
+/** Tapered 2D hull footprint of `venice-vaporetto` in local [along, across] metres (+along = bow). */
+export const VAPORETTO_HULL_POLYGON: readonly (readonly [number, number])[] = [
+  [-11.8, -1.85],
+  [-8.5, -2.04],
+  [6.5, -2.04],
+  [10.2, -1.55],
+  [11.8, -0.35],
+  [11.8, 0.35],
+  [10.2, 1.55],
+  [6.5, 2.04],
+  [-8.5, 2.04],
+  [-11.8, 1.85],
+];
+
+function convexPolysOverlap(a: readonly [number, number][], b: readonly [number, number][]): boolean {
+  const separatedBy = (poly: readonly [number, number][]): boolean => {
+    for (let i = 0; i < poly.length; i += 1) {
+      const p0 = poly[i];
+      const p1 = poly[(i + 1) % poly.length];
+      const nx = -(p1[1] - p0[1]);
+      const ny = p1[0] - p0[0];
+      let minA = Infinity;
+      let maxA = -Infinity;
+      for (let k = 0; k < a.length; k += 1) {
+        const d = a[k][0] * nx + a[k][1] * ny;
+        if (d < minA) minA = d;
+        if (d > maxA) maxA = d;
+      }
+      let minB = Infinity;
+      let maxB = -Infinity;
+      for (let k = 0; k < b.length; k += 1) {
+        const d = b[k][0] * nx + b[k][1] * ny;
+        if (d < minB) minB = d;
+        if (d > maxB) maxB = d;
+      }
+      if (maxA < minB || maxB < minA) return true;
+    }
+    return false;
+  };
+  return !separatedBy(a) && !separatedBy(b);
+}
+
+/**
+ * Exact 2D Euclidean edge-to-edge distance (metres) between the tapered 3D `venice-vaporetto` hull
+ * footprint and a floating pontoon deck OBB (0 when touching/overlapping).
+ */
+export function vaporettoHullPontoonDistance(
+  vx: number,
+  vy: number,
+  vh: number,
+  px: number,
+  py: number,
+  ph: number,
+  pLen: number,
+  pWidth: number,
+): number {
+  const vc = Math.cos(vh);
+  const vs = Math.sin(vh);
+  const hull: [number, number][] = VAPORETTO_HULL_POLYGON.map(([l, b]) => [
+    vx + vc * l - vs * b,
+    vy + vs * l + vc * b,
+  ]);
+  const pc = Math.cos(ph);
+  const ps = Math.sin(ph);
+  const hl = pLen * 0.5;
+  const hb = pWidth * 0.5;
+  const rect: [number, number][] = [
+    [px + pc * hl - ps * hb, py + ps * hl + pc * hb],
+    [px - pc * hl - ps * hb, py - ps * hl + pc * hb],
+    [px - pc * hl + ps * hb, py - ps * hl - pc * hb],
+    [px + pc * hl + ps * hb, py + ps * hl - pc * hb],
+  ];
+  if (convexPolysOverlap(hull, rect)) return 0;
+  let best = Infinity;
+  for (let i = 0; i < hull.length; i += 1) {
+    const a0 = hull[i];
+    const a1 = hull[(i + 1) % hull.length];
+    for (let j = 0; j < 4; j += 1) {
+      const b0 = rect[j];
+      const b1 = rect[(j + 1) & 3];
+      const d1 = closestOnSegment(a0, b0, b1).distance;
+      if (d1 < best) best = d1;
+      const d2 = closestOnSegment(b0, a0, a1).distance;
+      if (d2 < best) best = d2;
+    }
+  }
+  return best;
+}
+
 /** Shared two-way starboard lane offset (metres) used identically by MarineSim and resolvePontoons. */
 export function starboardOffsetForCanal(kind: string, width: number, laneOffsetFraction = 0.42): number {
   if (kind === 'rio' || width < 18.5) return 0;

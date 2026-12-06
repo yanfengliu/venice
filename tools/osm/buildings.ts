@@ -54,7 +54,7 @@ function classifyBuilding(tags: Tags, area: number, cx: number, cy: number): { k
   if (b === 'church' || b === 'cathedral' || b === 'chapel' || tags.amenity === 'place_of_worship') {
     kind = 'church';
     roof = area > 500 ? 'dome' : 'pitched';
-  } else if (tags.man_made === 'tower' || /campanile/i.test(name ?? '') || (area < 90 && (numberTag(tags, 'height') ?? 0) > 22)) {
+  } else if (b === 'tower' || b === 'bell_tower' || tags.man_made === 'tower' || /campanile/i.test(name ?? '') || (area < 90 && (numberTag(tags, 'height') ?? 0) > 22)) {
     kind = 'campanile';
     roof = 'spire';
   } else if (/palazzo|ca['’]/i.test(name ?? '') || b === 'palace' || (area > 420 && area < 3500 && tags.historic)) {
@@ -262,7 +262,15 @@ export function buildBuildings(
       cleanHoles.push(flatExact(cwHole));
     }
 
-    const info = area < 34 ? { kind: 'warehouse' as BuildingKind, roof: 'flat' as RoofKind, h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 } : classifyBuilding(tags, area, cx, cy);
+    const isExplicitTower =
+      tags.building === 'tower' ||
+      tags.building === 'bell_tower' ||
+      tags.man_made === 'tower' ||
+      tags.tower === 'bell_tower';
+    const info =
+      area < 34 && !isExplicitTower
+        ? { kind: 'warehouse' as BuildingKind, roof: 'flat' as RoofKind, h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 }
+        : classifyBuilding(tags, area, cx, cy);
     if (info.landmark) seenLandmarks.add(info.landmark);
 
     const entry: BuildingData = {

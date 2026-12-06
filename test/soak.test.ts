@@ -2,9 +2,8 @@
 // pedestrians, handcart porters, businesses and municipal ledger running together across a full day.
 
 import { describe, expect, it } from 'vitest';
-import { obbEdgeDistance, resolvePontoons } from '../src/shared/pontoons.ts';
+import { resolvePontoons, vaporettoHullPontoonDistance } from '../src/shared/pontoons.ts';
 import { CONFIG } from '../src/sim/config.ts';
-import { specFor } from '../src/sim/marine/physics.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
 
@@ -48,8 +47,7 @@ describe('24-hour integrated Venice city soak', async () => {
         if (v.state === 'docked' && v.heldBerthKey?.startsWith('pier:') && v.idleGlideTarget === null) {
           const pt = pontoonByPierId.get(v.heldBerthKey.slice(5));
           if (pt) {
-            const sp = specFor(v.kind);
-            expect(obbEdgeDistance(v.x, v.y, v.heading, sp.lengthM, sp.beamM, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM)).toBeLessThanOrEqual(8.5);
+            expect(vaporettoHullPontoonDistance(v.x, v.y, v.heading, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM)).toBeLessThanOrEqual(8.5);
           }
         } else if (v.state === 'docked' && v.heldBerthKey?.startsWith('wharf:')) {
           const w = sim.marine.net.wharfById.get(v.heldBerthKey.slice(6));

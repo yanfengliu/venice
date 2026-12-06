@@ -13,7 +13,13 @@
 import { angleDiff, clamp } from '../behaviour/geometry.ts';
 import { bridgeArchOffset, pointInFlatRing } from '../../shared/geo.ts';
 import type { BuildingData, CanalEdge, Canals, Land, Streets } from '../../shared/layout.ts';
-import { obbEdgeDistance, resolvePontoons, starboardOffsetForCanal, type PontoonPose } from '../../shared/pontoons.ts';
+import {
+  obbEdgeDistance,
+  resolvePontoons,
+  starboardOffsetForCanal,
+  vaporettoHullPontoonDistance,
+  type PontoonPose,
+} from '../../shared/pontoons.ts';
 import { elevationAt, railElevationAt, subdividePolyline } from '../../shared/sestieri.ts';
 import { CONFIG } from '../config.ts';
 import type { Rng } from '../rng.ts';
@@ -49,7 +55,13 @@ export interface BerthSlot {
 
 const BERTH_SLOT_CACHE = new WeakMap<
   Canals,
-  { readonly byNode: Map<number, readonly BerthSlot[]>; readonly all: readonly BerthSlot[]; readonly nextId: number }
+  {
+    readonly landRef: Land | undefined;
+    readonly buildingsRef: readonly BuildingData[] | undefined;
+    readonly byNode: Map<number, readonly BerthSlot[]>;
+    readonly all: readonly BerthSlot[];
+    readonly nextId: number;
+  }
 >();
 
 const WGRID_X0 = -2600;
@@ -404,6 +416,9 @@ export class MarineSim {
   private tickStartX = new Float64Array(0);
   private tickStartY = new Float64Array(0);
   private readonly hasTerrainIndex: boolean;
+  private readonly landRef: Land | undefined;
+  private readonly buildingsRef: readonly BuildingData[] | undefined;
+  private lastSecondsOfDay = 0;
   /** Precomputed rendered bridge deck geometry matching src/render/static/bridges.ts so moored/waiting hulls never clip decks (F2). */
   private readonly bridgeDecks: {
     x0: number;
@@ -489,6 +504,8 @@ export class MarineSim {
     this.rng = rng;
     this.cb = callbacks;
     this.hasTerrainIndex = Boolean(land);
+    this.landRef = land;
+    this.buildingsRef = buildings;
     this.lastLagoonLevelM = startLagoonLevelM;
     this.canalNodeShoreDist = new Float32Array(canals.nodes.length);
     if (streets) {
@@ -1073,7 +1090,6 @@ export class MarineSim {
   boardGondolaAtStazio(personId: number, stazioId: string, fareEur: number, lagoonLevelM: number): Vessel | null {
     const stazio = this.net.stazioById.get(stazioId);
     if (!stazio) return null;
-    const spec = specFor('gondola');
     // Rotate docked gondolas at the same stazio by fewest completed trips (FIFO queue fairness)
     const candidates = this.vessels
       .filter(
@@ -1087,46 +1103,44 @@ export class MarineSim {
       .sort((a, b) => a.stopsCompleted - b.stopsCompleted || a.id - b.id);
     for (const gondola of candidates) {
       if (!this.planGondolaLoop(gondola, lagoonLevelM)) continue;
-      if (gondola.route.length === 0 || !this.isLaneEntryClear(gondola, gondola.route[0])) {
+      if (gondola.route.length === 0) continue;
+      // Use the exact same curved departure planner as ambient departures so enclosed basins like
+      // Bacino Orseolo (n262 -> curved Rio Orseolo e273) board tracked visitors on the first hail (F0)!
+      const depPlan = this.buildDeparturePlan(gondola, lagoonLevelM);
+      if (!depPlan) {
         gondola.route = [];
         continue;
       }
-      const firstPose = this.net.sampleDirected(gondola.route[0], 0, this.starboardOf(gondola.route[0]));
-      const dToStart = Math.hypot(firstPose.x - gondola.x, firstPose.y - gondola.y);
-      let chordClear = true;
-      if (dToStart > spec.maxSpeedMs) {
-        const steps = Math.max(2, Math.ceil(dToStart / 2.5));
-        for (let k = 1; k <= steps; k += 1) {
-          const frac = k / steps;
-          const cx = gondola.x + (firstPose.x - gondola.x) * frac;
-          const cy = gondola.y + (firstPose.y - gondola.y) * frac;
-          if (
-            this.findYieldBlocker(gondola, cx, cy, firstPose.heading) !== -1 ||
-            !this.isHullInOpenWater(cx, cy, firstPose.heading, spec.lengthM, spec.beamM, 0.35)
-          ) {
-            chordClear = false;
-            break;
-          }
-        }
-      }
-      if (!chordClear) {
+      const targetDe = gondola.route[depPlan.targetRouteIndex];
+      if (
+        (depPlan.targetRouteIndex === 0 && depPlan.mergeS <= 1.0 && !this.isLaneEntryClear(gondola, gondola.route[0])) ||
+        this.findMergeCorridorBlocker(gondola, targetDe, depPlan.mergeS, depPlan.waypoints, lagoonLevelM) !== -1
+      ) {
         gondola.route = [];
         continue;
       }
-      const { zoneId: launchZone, exitDe: launchExit } = this.launchJunctionFor(gondola, gondola.route);
+      const baseLaunch = this.launchJunctionFor(gondola, gondola.route);
+      const launchZone = depPlan.bypassZone ? -1 : baseLaunch.zoneId;
+      const launchExit = baseLaunch.exitDe;
+      gondola.mergeWaypoints = depPlan.waypoints;
+      gondola.mergeTargetS = depPlan.mergeS;
       if (launchZone !== -1 && !this.tryAcquireJunction(gondola, launchZone, launchExit)) {
+        gondola.mergeWaypoints = [];
         gondola.route = [];
         continue;
       }
-      if (this.isSingleDir(gondola.route[0].edge) && !this.acquireRioLock(gondola, gondola.route[0])) {
+      if (this.isSingleDir(targetDe.edge) && !this.acquireRioLock(gondola, targetDe)) {
         this.releaseJunction(gondola);
+        gondola.mergeWaypoints = [];
         gondola.route = [];
         continue;
       }
       gondola.bookedPersonId = personId;
       gondola.activeFareEur = fareEur;
       gondola.ambientPassengers = 0;
-      this.launchOntoLane(gondola, firstPose, 1, [firstPose], 0);
+      gondola.routeIndex = depPlan.targetRouteIndex;
+      gondola.edgeProgressM = depPlan.mergeS;
+      this.launchOntoLane(gondola, depPlan.waypoints[depPlan.waypoints.length - 1], 1, depPlan.waypoints, depPlan.mergeS);
       this.boardTrackedPassenger(gondola, personId);
       gondola.state = 'underway';
       gondola.waitSeconds = 0;
@@ -2010,9 +2024,8 @@ export class MarineSim {
     const c = Math.cos(heading);
     const s = Math.sin(heading);
     const effPad = Math.max(bldgPad, 0.45);
-    // Fast corner + center rejection before full 1.6 m dense hull scan (100% mathematically identical result, R22!)
+    // Fast 4-corner rejection (exact subset of the dense 1.6 m hull scan -> 100% identical result, R22!)
     if (
-      !this.isPointInOpenWater(x, y, effPad) ||
       !this.isPointInOpenWater(x + c * hl - s * hb, y + s * hl + c * hb, effPad) ||
       !this.isPointInOpenWater(x + c * hl + s * hb, y + s * hl - c * hb, effPad) ||
       !this.isPointInOpenWater(x - c * hl - s * hb, y - s * hl + c * hb, effPad) ||
@@ -2381,7 +2394,7 @@ export class MarineSim {
   private buildBerthSlots(): void {
     if (!this.hasTerrainIndex) return;
     const cached = BERTH_SLOT_CACHE.get(this.net.canals);
-    if (cached) {
+    if (cached && cached.landRef === this.landRef && cached.buildingsRef === this.buildingsRef) {
       for (const [nid, list] of cached.byNode) {
         const copy = [...list];
         this.berthSlotsByNode.set(nid, copy);
@@ -2518,20 +2531,18 @@ export class MarineSim {
         if (Math.hypot(x - cn.x, y - cn.y) > effMaxCnD) return false;
         if (role === 'pier' && anchorPontoon) {
           // F0: EVERY ACTV vaporetto pier berth MUST lie directly beside its rendered floating pontoon
-          // (exact hull-to-pontoon edge gap <= 8.0 m, NEVER falling back to an offshore pier marker!).
-          const edgeGap = obbEdgeDistance(
+          // measured against the ACTUAL tapered 3D vaporetto hull (<= 8.35 m, strictly < 8.50 m).
+          const hullGap = vaporettoHullPontoonDistance(
             x,
             y,
             h,
-            env.len,
-            env.beam,
             anchorPontoon.x,
             anchorPontoon.y,
             anchorPontoon.heading,
             anchorPontoon.lengthM,
             anchorPontoon.widthM,
           );
-          if (edgeGap > 8.0) return false;
+          if (hullGap > 8.35) return false;
         } else if (anchorObj) {
           if (Math.hypot(x - anchorX, y - anchorY) > env.maxAnchorD) return false;
         }
@@ -2586,9 +2597,9 @@ export class MarineSim {
             for (const dl of dlVals) {
               const px = pt.x + cH * dl + bx * side * dw;
               const py = pt.y + sH * dl + by * side * dw;
-              // Fast check: edge gap to pontoon must be <= 8.0 m before testing angles/peels
+              // Fast check: OBB edge gap is a lower bound on tapered hull gap, so > 8.35 m cannot pass
               const roughGap = obbEdgeDistance(px, py, pt.heading, env.len, env.beam, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
-              if (roughGap > 8.6) continue;
+              if (roughGap > 8.35) continue;
               let addedPose = false;
               for (const dh of [0, 0.12, -0.12, 0.24, -0.24]) {
                 const tryH = pt.heading + dh;
@@ -2625,7 +2636,7 @@ export class MarineSim {
                   }
                 }
                 if (!chosen) continue;
-                const edgeGap = obbEdgeDistance(px, py, tryH, env.len, env.beam, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
+                const edgeGap = vaporettoHullPontoonDistance(px, py, tryH, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
                 cands.push({
                   nodeId: nid,
                   role,
@@ -2935,6 +2946,8 @@ export class MarineSim {
     const cacheByNode = new Map<number, readonly BerthSlot[]>();
     for (const [nid, list] of this.berthSlotsByNode) cacheByNode.set(nid, [...list]);
     BERTH_SLOT_CACHE.set(this.net.canals, {
+      landRef: this.landRef,
+      buildingsRef: this.buildingsRef,
       byNode: cacheByNode,
       all: [...this.allBerthSlots],
       nextId: this.nextBerthSlotId,
@@ -3192,8 +3205,8 @@ export class MarineSim {
     }
     const baseAng = Math.atan2(dy, dx);
     let moved = false;
-    glideSearch: for (const stepM of [maxStep, maxStep * 0.55]) {
-      for (const angOff of [0, 0.35, -0.35, 0.7, -0.7, 1.1, -1.1, 1.6, -1.6]) {
+    glideSearch: for (const stepM of [maxStep, maxStep * 0.55, Math.min(0.6, maxStep * 0.3)]) {
+      for (const angOff of [0, 0.35, -0.35, 0.7, -0.7, 1.1, -1.1, 1.6, -1.6, 2.2, -2.2, 2.7, -2.7, Math.PI]) {
         const tryAng = baseAng + angOff;
         const nx = v.x + Math.cos(tryAng) * stepM;
         const ny = v.y + Math.sin(tryAng) * stepM;
@@ -3318,11 +3331,20 @@ export class MarineSim {
         if (bestSlot) break;
       }
       if (bestSlot) {
-        // Choose heading vs heading + π (identical OBB) closest to current heading for minimal turn
+        // Choose heading vs heading + π closest to current heading for minimal turn, EXCEPT for asymmetric
+        // tapered ACTV vaporetto pier berths where reversing 180° must also keep tapered 3D bow gap <= 8.35 m (F0)!
         const altH = bestSlot.heading + Math.PI;
-        const chosenH = Math.abs(angleDiff(bestSlot.heading, v.heading)) <= Math.abs(angleDiff(altH, v.heading))
-          ? bestSlot.heading
-          : altH;
+        let altAllowed = true;
+        if (v.kind === 'vaporetto' && bestSlot.role === 'pier') {
+          const pt = this.pontoonByPierId.get(v.stopIds[v.stopCursor]) ?? this.pontoons.find((p) => p.canalNode === v.nodeId);
+          if (pt && vaporettoHullPontoonDistance(bestSlot.x, bestSlot.y, altH, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM) > 8.35) {
+            altAllowed = false;
+          }
+        }
+        const chosenH =
+          !altAllowed || Math.abs(angleDiff(bestSlot.heading, v.heading)) <= Math.abs(angleDiff(altH, v.heading))
+            ? bestSlot.heading
+            : altH;
         v.berthSlotId = bestSlot.id;
         this.slotOccupant.set(bestSlot.id, v.id);
         v.x = bestSlot.x;
@@ -4120,11 +4142,11 @@ export class MarineSim {
     const sv = specFor(v.kind);
     const su = specFor(u.kind);
     let uPtsCached: { x: number; y: number; heading: number }[] | null = null;
-    // Safe trailing convoy onto a shared downstream zone/exit lane: if holder `u` is ALREADY on an edge `uDe`
-    // strictly ahead in `v`'s route (same direction, and identical remaining zone exit `uExit === vExit`),
-    // is moving away (`stallSeconds === 0`) with full along-path separation `vDistToUDe + u.edgeProgressM >= minClearS`,
-    // and its remaining poses do NOT overlap `v`'s approach poses before `uDe`, `v` can safely trail `u`
-    // (guarded by same-lane spacing and `findYieldBlocker`, eliminating dead 30–50 s waits across multi-node zones!).
+    // Safe trailing convoy onto a shared downstream zone/exit lane:
+    // - If holder `u` is ALREADY on `vExit` (leaving the zone), any craft may trail once clear along-path.
+    // - If holder `u` is still on an internal edge inside the zone (`uDe !== vExit`), ONLY allow a same-speed
+    //   or SLOWER craft (`sv.maxSpeedMs <= su.maxSpeedMs + 0.25`) to trail an unyielding leader (`u.yieldingTo === -1`)
+    //   so fast water taxis never pile into slow gondolas mid-zone (preventing Seed 19/42 multi-node deadlocks!).
     const sameZoneExit =
       vExit !== null &&
       uExit !== null &&
@@ -4139,21 +4161,27 @@ export class MarineSim {
       u.state === 'underway' &&
       u.dockingTarget === null &&
       !u.mergingOntoLane &&
-      u.stallSeconds === 0
+      u.stallSeconds === 0 &&
+      u.yieldingTo === -1
     ) {
+      const uAlreadyOnExit = uDe.edgeId === vExit.edgeId && uDe.reversed === vExit.reversed;
+      const speedSafe = uAlreadyOnExit || sv.maxSpeedMs <= su.maxSpeedMs + 0.25;
       let matchIdx = -1;
       let vDistToUDe = 0;
-      for (let idx = vStart; idx < v.route.length; idx += 1) {
-        const re = v.route[idx];
-        if (idx > vStart && re.edgeId === uDe.edgeId && re.reversed === uDe.reversed) {
-          matchIdx = idx;
-          break;
+      if (speedSafe) {
+        for (let idx = vStart; idx < v.route.length; idx += 1) {
+          const re = v.route[idx];
+          if (idx > vStart && re.edgeId === uDe.edgeId && re.reversed === uDe.reversed) {
+            matchIdx = idx;
+            break;
+          }
+          vDistToUDe += idx === vStart ? Math.max(0, re.edge.length - v.edgeProgressM) : re.edge.length;
+          if (re.edgeId === vExit.edgeId && re.reversed === vExit.reversed) break;
         }
-        vDistToUDe += idx === vStart ? Math.max(0, re.edge.length - v.edgeProgressM) : re.edge.length;
-        if (re.edgeId === vExit.edgeId && re.reversed === vExit.reversed) break;
       }
       const minClearS = (sv.lengthM + su.lengthM) * 0.5 + 4.5;
-      if (matchIdx !== -1 && u.edgeProgressM >= 2.0 && vDistToUDe + u.edgeProgressM >= minClearS) {
+      const uProgOk = uAlreadyOnExit ? u.edgeProgressM >= 2.0 : u.edgeProgressM >= 4.0 && sv.maxSpeedMs <= su.maxSpeedMs + 0.25;
+      if (matchIdx !== -1 && uProgOk && vDistToUDe + u.edgeProgressM >= minClearS) {
         uPtsCached = this.sweptZonePoses(u, zoneId);
         // Sample only `v`'s near-zone approach poses BEFORE entering `uDe` (entry onto `uDe` itself is tandem following!)
         const vPrePts: { x: number; y: number; heading: number }[] = [];
@@ -4957,7 +4985,7 @@ export class MarineSim {
           ? Math.max(0, Math.min(curDe.edge.length - 4, (this.edgeSafeStopS.get(this.deKey(curDe)) ?? 0) - 2))
           : Math.max(0, curDe.edge.length - 4);
       const lat = this.starboardOf(curDe);
-      if (v.mergeWaypoints.length === 1 && stopCap > v.mergeTargetS + 6) {
+      if (stopCap > v.mergeTargetS + 6) {
         for (const ds of [16, 28, 42]) {
           const altS = Math.min(stopCap, v.mergeTargetS + ds);
           if (altS <= v.mergeTargetS + 4) continue;
@@ -5182,7 +5210,7 @@ export class MarineSim {
         let atPontoon = false;
         if (v.kind === 'vaporetto') {
           const pt = this.pontoonByPierId.get(v.stopIds[v.stopCursor]);
-          if (pt && obbEdgeDistance(v.x, v.y, v.heading, spec.lengthM, spec.beamM, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM) <= 8.5) {
+          if (pt && vaporettoHullPontoonDistance(v.x, v.y, v.heading, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM) <= 8.4) {
             atPontoon = true;
           }
         }
@@ -5215,14 +5243,21 @@ export class MarineSim {
       }
     }
     const maxDockElapsedS = Math.max(32, Math.ceil(45 / Math.max(0.8, spec.maxSpeedMs)) + 16);
-    // Insert a single open-water detour waypoint around `blk` (handles parked boats between `v` and its berth slot!)
-    if (blk && !usingDetour && v.dockingElapsedS < maxDockElapsedS * 0.75 && v.dockingBlockedTicks >= 3 && v.dockingBlockedTicks <= 8) {
+    // Insert a single open-water detour waypoint around `blk` (let brisk passing craft clear in ~5 s before detouring!)
+    const minDetourTicks = blk && blk.state === 'underway' && blk.groundSpeedMs >= 1.5 ? 6 : 3;
+    if (
+      blk &&
+      !usingDetour &&
+      v.dockingElapsedS < maxDockElapsedS * 0.75 &&
+      v.dockingBlockedTicks >= minDetourTicks &&
+      v.dockingBlockedTicks <= minDetourTicks + 5
+    ) {
       const perpX = distM > 1e-3 ? -dy / distM : -Math.sin(v.heading);
       const perpY = distM > 1e-3 ? dx / distM : Math.cos(v.heading);
       const midX = (v.x + finalTgt.x) * 0.5;
       const midY = (v.y + finalTgt.y) * 0.5;
       const detourCands: { x: number; y: number; heading: number }[] = [];
-      for (const off of [12, -12, 20, -20, 28, -28]) {
+      for (const off of [8, -8, 12, -12, 18, -18, 24, -24]) {
         detourCands.push({ x: midX + perpX * off, y: midY + perpY * off, heading: finalTgt.heading });
         detourCands.push({ x: blk.x + perpX * off, y: blk.y + perpY * off, heading: finalTgt.heading });
       }
@@ -5360,6 +5395,7 @@ export class MarineSim {
 
   step(timeS: number, secondsOfDay: number, dt: number, tide: TideSim): void {
     this.lastLagoonLevelM = tide.lagoonLevelM;
+    this.lastSecondsOfDay = secondsOfDay;
     const hour = secondsOfDay / 3600;
     const currentVec = tide.currentVector();
 
@@ -5432,6 +5468,9 @@ export class MarineSim {
           (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0
         ) {
           this.releaseBerth(v);
+          // Physically glide off the active loading quay slot into an overflow slip so incoming loaded freight
+          // gets a real physical `wharf` berth slot (never forcing `berthSlotId = -1`!).
+          this.startBerthGlide(v, tide.lagoonLevelM);
         }
         // Wait for a vaporetto's berth glide to finish alongside its pontoon before boarding (F0).
         // If an external obstruction blocks the glide past 35 s, cancel boarding rather than boarding mid-water!
@@ -5484,11 +5523,16 @@ export class MarineSim {
           }
         }
         // Veritas waste barges rest overnight (21:00–05:30) ONLY once back at their Tronchetto home hub,
-        // releasing their loading-quay berth reservation so active cargo barges never queue overnight!
+        // releasing BOTH their loading-quay berth reservation AND physical `wharf` slot onto a `wharfOvf` slip
+        // so active overnight cargo barges always dock at a real physical Tronchetto loading slot!
         if (v.kind === 'wasteBarge' && (hour < 5.5 || hour > 21.0) && v.wasteBins === 0) {
           const home = this.net.wharfById.get(v.homeId);
           if (!home || v.nodeId === home.canalNode) {
-            if (v.heldBerthKey) this.releaseBerth(v);
+            const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
+            if (v.heldBerthKey || curSlot?.role === 'wharf') {
+              if (v.heldBerthKey) this.releaseBerth(v);
+              this.startBerthGlide(v, tide.lagoonLevelM);
+            }
             v.dwellRemainingS = 120;
             this.stepIdleGlide(v, dt, tide.lagoonLevelM);
             continue;
@@ -5732,15 +5776,21 @@ export class MarineSim {
           this.launchOntoLane(v, depPlan!.waypoints[depPlan!.waypoints.length - 1], dt, depPlan!.waypoints, depPlan!.mergeS);
           this.stepMergeOntoLane(v, dt, tide);
         } else {
-          // Idle empty freight/waste barge with no pending work yields its active loading quay berth to
-          // arriving barges waiting in `berthWaiters` (prevents 6 idle barges from blocking Tronchetto at night!)
-          if (
-            v.heldBerthKey &&
-            ((v.kind === 'cargoBarge' && v.cargoCrates === 0 && v.stagedOrders.length === 0) ||
-              (v.kind === 'wasteBarge' && v.wasteBins === 0)) &&
-            (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0
-          ) {
-            this.releaseBerth(v);
+          // Idle empty freight/waste barge with no pending work yields BOTH its loading-quay berth lock AND
+          // its physical `wharf` slot into a `wharfOvf` layover slip at its home hub so incoming working freight
+          // always receives a real physical loading berth (`berthSlotId !== -1`)!
+          const isIdleEmptyBarge =
+            (v.kind === 'cargoBarge' && v.cargoCrates === 0 && v.stagedOrders.length === 0) ||
+            (v.kind === 'wasteBarge' && v.wasteBins === 0);
+          if (isIdleEmptyBarge) {
+            const home = this.net.wharfById.get(v.homeId);
+            const atHome = home !== undefined && v.nodeId === home.canalNode;
+            const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
+            const waiterWaiting = v.heldBerthKey ? (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0 : false;
+            if ((atHome && (v.heldBerthKey || curSlot?.role === 'wharf')) || waiterWaiting) {
+              if (v.heldBerthKey) this.releaseBerth(v);
+              this.startBerthGlide(v, tide.lagoonLevelM);
+            }
           }
           v.dwellRemainingS = 18;
           this.stepIdleGlide(v, dt, tide.lagoonLevelM);
@@ -6049,8 +6099,8 @@ export class MarineSim {
           }
           return bestReentry;
         };
-        if (berthInfo) this.enqueueBerthWaiter(v, berthInfo.key);
         const alreadyHeld = berthInfo ? v.heldBerthKey === berthInfo.key : true;
+        if (berthInfo && !alreadyHeld) this.enqueueBerthWaiter(v, berthInfo.key);
         const berthReady = !berthInfo || alreadyHeld || this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap);
         const reentry = berthReady ? findClearReentry() : null;
         // If re-entering an internal edge of a multi-node junction zone (e.g. e37 inside zone 38), acquire that zone first!
@@ -6918,14 +6968,18 @@ export class MarineSim {
   }
 
   private finishVaporettoBoarding(v: Vessel, pierId: string): void {
-    // Hard F0 invariant: NEVER board or alight passengers while mid-glide or > 8.5 m off the floating pontoon!
+    // Hard F0 invariant: NEVER board, alight, or credit an ACTV stop while mid-glide or > 8.40 m
+    // from the rendered pontoon deck measured on the actual tapered 3D vaporetto hull!
     if (v.idleGlideTarget !== null) return;
     const pt = this.pontoonByPierId.get(pierId);
     if (pt) {
-      const sp = specFor(v.kind);
-      const edgeGap = obbEdgeDistance(v.x, v.y, v.heading, sp.lengthM, sp.beamM, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
-      if (edgeGap > 8.5) return;
+      const hullGap = vaporettoHullPontoonDistance(v.x, v.y, v.heading, pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
+      if (hullGap > 8.4) return;
     }
+    const lineKey = v.line ?? '1';
+    this.totalActvCompletedCalls += 1;
+    this.actvCompletedByLine.set(lineKey, (this.actvCompletedByLine.get(lineKey) ?? 0) + 1);
+    this.lastActvCallSecByLine.set(lineKey, this.lastSecondsOfDay);
     this.cb.onVaporettoDock?.(v, pierId);
     // Adjust ONLY ambient commuters, strictly preserving trackedPassengerIds manifest!
     const maxAmbient = Math.max(0, v.maxPassengers - v.trackedPassengerIds.size);
@@ -6962,10 +7016,6 @@ export class MarineSim {
 
     if (v.kind === 'vaporetto') {
       const pierId = v.stopIds[v.stopCursor];
-      const lineKey = v.line ?? '1';
-      this.totalActvCompletedCalls += 1;
-      this.actvCompletedByLine.set(lineKey, (this.actvCompletedByLine.get(lineKey) ?? 0) + 1);
-      this.lastActvCallSecByLine.set(lineKey, secondsOfDay);
       v.state = 'docked';
       if (!alreadyMoored) this.startBerthGlide(v, lagoonLevelM);
       // Reduced headway adds longer layovers at multi-berth termini without congesting single-pontoon mid-canal stops
@@ -6983,7 +7033,7 @@ export class MarineSim {
         v.pendingDockPierId = null;
         this.finishVaporettoBoarding(v, pierId);
       } else {
-        // Defer passenger boarding/alighting until berth glide brings hull alongside the pontoon (F0)!
+        // Defer passenger boarding/alighting & ACTV stop credit until berth glide brings hull alongside the pontoon (F0)!
         v.pendingDockPierId = pierId;
       }
       return;

@@ -52,6 +52,10 @@ interface CachedPose {
   prevRy: number;
   prevRz: number;
   prevShZ: number;
+  prevShNx: number;
+  prevShNy: number;
+  prevShNz: number;
+  prevShScale: number;
   prevH: number;
   prevHasCart: boolean;
   prevCx: number;
@@ -63,6 +67,8 @@ interface CachedPose {
   prevOnElevated: boolean;
   interpLinear: boolean;
   interpMidOk: boolean;
+  gaitScale: number;
+  prevGaitScale: number;
   lastX: number;
   lastY: number;
   lastZ: number;
@@ -201,8 +207,21 @@ export class PeopleLayer {
   private readonly islandGrid = new Map<number, PolyBox[]>();
   private readonly cutoutGrid = new Map<number, PolyBox[]>();
   private readonly bridgeGrid = new Map<number, BridgeRect[]>();
-  /** Passerella street segments so `surfaceZForModel` preserves +1.48 m plank height ONLY on passerelle (F32). */
-  private readonly passerellaSegs: [number, number, number, number][] = [];
+  /** Passerella street segments spatially hashed into 80 m cells so flooded 60x CPU frames stay < 4 ms (F32, R22). */
+  private readonly passerellaSegs: {
+    ax: number;
+    ay: number;
+    bx: number;
+    by: number;
+    dx: number;
+    dy: number;
+    len: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+  }[] = [];
+  private readonly passerellaGrid = new Map<number, typeof this.passerellaSegs>();
   /** Exact deduplicated local-space XYZ triples `[lx0, minLy0, lz0, ...]` of every low shoe & wheel vertex (F32). */
   private readonly shoeVerts: number[] = [];
   private readonly soleVerts: number[] = [];
@@ -294,7 +313,29 @@ export class PeopleLayer {
       // Exact rendered Acqua Alta timber passerelle polylines matching src/render/static/ground.ts:327 (1.85 m wide, +1.48 m deck)
       for (const line of layout.land.passerelle) {
         for (let k = 0; k < line.length - 2; k += 2) {
-          this.passerellaSegs.push([line[k], line[k + 1], line[k + 2], line[k + 3]]);
+          const ax = line[k];
+          const ay = line[k + 1];
+          const bx = line[k + 2];
+          const by = line[k + 3];
+          const dx = bx - ax;
+          const dy = by - ay;
+          const len = Math.hypot(dx, dy);
+          if (len < 0.05) continue;
+          const seg = {
+            ax,
+            ay,
+            bx,
+            by,
+            dx,
+            dy,
+            len,
+            minX: Math.min(ax, bx) - 2.0,
+            maxX: Math.max(ax, bx) + 2.0,
+            minY: Math.min(ay, by) - 2.0,
+            maxY: Math.max(ay, by) + 2.0,
+          };
+          this.passerellaSegs.push(seg);
+          addBoxToGrid(this.passerellaGrid, seg);
         }
       }
     }
@@ -412,6 +453,10 @@ export class PeopleLayer {
       entry.prevRy = entry.ry;
       entry.prevRz = entry.rz;
       entry.prevShZ = entry.shZ;
+      entry.prevShNx = entry.shNx;
+      entry.prevShNy = entry.shNy;
+      entry.prevShNz = entry.shNz;
+      entry.prevShScale = entry.shScale;
       entry.prevH = entry.ph;
       entry.prevHasCart = entry.hasCart;
       entry.prevCx = entry.cx;
@@ -420,6 +465,7 @@ export class PeopleLayer {
       entry.prevCh = entry.ch;
       entry.prevCPitch = entry.cPitch;
       entry.prevOnElevated = entry.onElevated;
+      entry.prevGaitScale = entry.gaitScale;
     }
   }
 
@@ -529,8 +575,37 @@ export class PeopleLayer {
       if (!this.isSupportedPoint(vx, vy)) return false;
     }
     // Fast path for flat paving far from bridges and passerelle (stone gradient < 0.005 m across a 0.35 m shoe, R22!)
-    if (!passerelleDeployed && !this.bridgeGrid.has(cellKey(Math.floor(rx / GRID_CELL), Math.floor(ry / GRID_CELL)))) {
+    const gKey = cellKey(Math.floor(rx / GRID_CELL), Math.floor(ry / GRID_CELL));
+    const nearBridge = this.bridgeGrid.has(gKey);
+    const nearPass = passerelleDeployed && this.passerellaGrid.has(gKey);
+    if (!nearBridge && !nearPass) {
       return true;
+    }
+    // Continuous sloped bridge-deck path: when center and every low vertex sit on the SAME sloped bridge deck,
+    // verify vertical coherence against the deck's exact tangent plane (<= 0.08 m) instead of a flat horizontal
+    // 0.10 m cap, which rejected 25-deg arched Venetian footbridges and hurled walkers 3.6 m off the bridge (F32, R17)!
+    const centerDeck = nearBridge ? this.deckInfoAt(rx, ry) : null;
+    if (centerDeck) {
+      let allOnDeck = true;
+      for (let i = 0; i < verts.length; i += 3) {
+        const lx0 = verts[i] * s;
+        const ly0 = verts[i + 1] * s;
+        const lz0 = verts[i + 2] * s;
+        const lz = ly0 * sP + lz0 * cP;
+        const vx = rx + lx0 * cT + lz * sT;
+        const vy = ry + lx0 * sT - lz * cT;
+        const vDeck = this.deckInfoAt(vx, vy);
+        if (!vDeck) {
+          allOnDeck = false;
+          break;
+        }
+        const planeZ = centerDeck.z - (centerDeck.nx * (vx - rx) - centerDeck.nz * (vy - ry)) / Math.max(0.2, centerDeck.ny);
+        if (Math.abs(vDeck.z - planeZ) > 0.12) {
+          allOnDeck = false;
+          break;
+        }
+      }
+      if (allOnDeck) return true;
     }
     // 2. Verify vertical coherence strictly across bottom-most sole/wheel contact vertices (never mixing shins/handles!)
     const check = contactVerts.length > 0 ? contactVerts : verts;
@@ -615,19 +690,122 @@ export class PeopleLayer {
   }
 
   private isOnPasserella(x: number, y: number): boolean {
-    for (let i = 0; i < this.passerellaSegs.length; i += 1) {
-      const [ax, ay, bx, by] = this.passerellaSegs[i];
-      const dx = bx - ax;
-      const dy = by - ay;
-      const len = Math.hypot(dx, dy);
-      if (len < 0.05) continue;
-      const proj = ((x - ax) * dx + (y - ay) * dy) / len;
-      if (proj < 0 || proj > len) continue;
-      const perp = Math.abs(-(x - ax) * dy + (y - ay) * dx) / len;
+    const pList = this.passerellaGrid.get(cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL)));
+    if (!pList) return false;
+    for (let i = 0; i < pList.length; i += 1) {
+      const seg = pList[i];
+      if (x < seg.minX || x > seg.maxX || y < seg.minY || y > seg.maxY) continue;
+      const proj = ((x - seg.ax) * seg.dx + (y - seg.ay) * seg.dy) / seg.len;
+      if (proj < 0 || proj > seg.len) continue;
+      const perp = Math.abs(-(x - seg.ax) * seg.dy + (y - seg.ay) * seg.dx) / seg.len;
       // Rendered passerelle ribbon is strictly rectangular 1.85 m wide (half-width 0.925 m) per segment (ground.ts:330)
       if (perp <= 0.925 - 0.005) return true;
     }
     return false;
+  }
+
+  private isNearPasserella(x: number, y: number, pad = 2.5): boolean {
+    const pList = this.passerellaGrid.get(cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL)));
+    if (!pList) return false;
+    for (let i = 0; i < pList.length; i += 1) {
+      const seg = pList[i];
+      if (x < seg.minX - pad || x > seg.maxX + pad || y < seg.minY - pad || y > seg.maxY + pad) continue;
+      const proj = ((x - seg.ax) * seg.dx + (y - seg.ay) * seg.dy) / seg.len;
+      if (proj < -pad || proj > seg.len + pad) continue;
+      const perp = Math.abs(-(x - seg.ax) * seg.dy + (y - seg.ay) * seg.dx) / seg.len;
+      if (perp <= 0.925 + pad) return true;
+    }
+    return false;
+  }
+
+  /** Fit a ground contact shadow scale strictly onto the local surface so zero shadow corners float or clip (F32). */
+  private fitShadowPose(
+    rx: number,
+    ry: number,
+    shZ: number,
+    shNx: number,
+    shNy: number,
+    shNz: number,
+    s: number,
+    passerelleDeployed: boolean,
+  ): { shScale: number; shNx: number; shNy: number; shNz: number } {
+    if (!this.hasSupportIndex) return { shScale: s, shNx, shNy, shNz };
+    const gKey = cellKey(Math.floor(rx / GRID_CELL), Math.floor(ry / GRID_CELL));
+    if (!this.bridgeGrid.has(gKey) && !(passerelleDeployed && this.passerellaGrid.has(gKey))) {
+      return { shScale: s, shNx: 0, shNy: 1, shNz: 0 };
+    }
+    shNormal.set(shNx, shNy, shNz);
+    quat.setFromUnitVectors(yAxis, shNormal);
+    for (const mult of [1.0, 0.72, 0.50, 0.34, 0.22, 0.12]) {
+      const trySc = s * mult;
+      const half = 0.30 * trySc;
+      let ok = true;
+      for (const sx of [-half, half]) {
+        for (const sz of [-half, half]) {
+          pos.set(sx, 0, sz).applyQuaternion(quat);
+          const wx = rx + pos.x;
+          const wy = ry - pos.z;
+          const wz = shZ + 0.028 + pos.y;
+          const surf = this.surfaceAt(wx, wy, passerelleDeployed);
+          if (wz - surf < 0.002 || wz - surf > 0.068) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) break;
+      }
+      if (ok) return { shScale: trySc, shNx, shNy, shNz };
+    }
+    return { shScale: 0, shNx: 0, shNy: 1, shNz: 0 };
+  }
+
+  /** Compute the maximum GPU gait amplitude scale `[0..1]` whose exact GPU-swung sole vertices stay supported
+   *  and flush with the same timber passerella, sloped bridge deck, or canal-edge paving (F32). */
+  private maxGaitScaleAt(
+    rx: number,
+    ry: number,
+    heading: number,
+    s: number,
+    baseZ: number,
+    passerelleDeployed: boolean,
+  ): number {
+    if (!this.hasSupportIndex) return 1.0;
+    const verts = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
+    if (verts.length === 0) return 1.0;
+    const th = heading + Math.PI * 0.5;
+    const cs = Math.cos(th);
+    const sn = Math.sin(th);
+    const baseDeck = this.deckInfoAt(rx, ry);
+    const fits = (ampFrac: number): boolean => {
+      for (const gSin of [-1, -0.5, 0.5, 1]) {
+        const gSwing = gSin * 0.44 * ampFrac;
+        const cL = Math.cos(gSwing);
+        const sPos = Math.sin(gSwing);
+        for (let i = 0; i < verts.length; i += 3) {
+          const vx = verts[i];
+          const vy = verts[i + 1];
+          const vz = verts[i + 2];
+          let tz = vz;
+          if (vy < 0.80 && Math.abs(vx) > 0.02) {
+            const sL = vx < 0 ? sPos : -sPos;
+            tz = (vy - 0.80) * sL + vz * cL;
+          }
+          const wx = rx + (cs * vx + sn * tz) * s;
+          const wy = ry + (sn * vx - cs * tz) * s;
+          if (!this.isSupportedPoint(wx, wy)) return false;
+          const fz = this.surfaceAt(wx, wy, passerelleDeployed);
+          const expZ = baseDeck
+            ? baseDeck.z - (baseDeck.nx * (wx - rx) - baseDeck.nz * (wy - ry)) / Math.max(0.25, baseDeck.ny)
+            : baseZ;
+          if (Math.abs(fz - expZ) > 0.16) return false;
+        }
+      }
+      return true;
+    };
+    for (const ampFrac of [1.0, 0.65, 0.35, 0.15]) {
+      if (fits(ampFrac)) return ampFrac;
+    }
+    return 0.0;
   }
 
   /** Compute exact non-penetrating base elevation across ALL decoded low shoe/wheel vertices on the rendered
@@ -746,21 +924,30 @@ export class PeopleLayer {
         const anchorY = entry ? entry.ry : p.y;
         const hasAnchor = entry !== undefined;
         // Subtle lateral lane offset so walking crowds spread across calle width without hanging over water (F32)
+        // NEVER lane-offset off a bridge parapet or from ground paving up onto a bridge deck (eliminates 1+ m vertical snaps!).
+        const simDeck = this.hasSupportIndex ? this.deckInfoAt(p.x, p.y) : null;
+        const simSurfZ = this.hasSupportIndex ? this.surfaceAt(p.x, p.y, passerelleDeployed) : p.z;
         let supported = !this.hasSupportIndex;
-        if (moving) {
+        if (moving && simDeck === null) {
           const laneOff = ((p.id % 5) - 2) * 0.34;
           const candX = p.x + Math.sin(p.heading) * laneOff;
           const candY = p.y - Math.cos(p.heading) * laneOff;
-          if (this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10)) {
+          if (
+            this.deckInfoAt(candX, candY) === null &&
+            Math.abs(this.surfaceAt(candX, candY, passerelleDeployed) - simSurfZ) <= 0.25 &&
+            this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10)
+          ) {
             rx = candX;
             ry = candY;
             supported = true;
           }
         }
         if (!supported && !this.isModelSupported(rx, ry, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10)) {
-          // Nudge bridge-end/rim-edge walkers onto the closest coherent deck/stone point to their previous pose
-          outer: for (const spread of [0.10, 0.16]) {
-            for (const r of [0.18, 0.35, 0.55, 0.8, 1.1, 1.45, 1.85, 2.35, 2.9, 3.6]) {
+          // Nudge bridge-end/rim-edge walkers onto the closest coherent deck/stone point within <= 1.35 m
+          // staying in the same elevation regime (NEVER jumping across a bridge parapet or abutment, R17!).
+          const simCloseToAnchor = hasAnchor && Math.hypot(p.x - anchorX, p.y - anchorY) <= 2.0;
+          outer: for (const spread of [0.10, 0.18]) {
+            for (const r of [0.16, 0.32, 0.50, 0.72, 1.0, 1.35]) {
               let bestNx = rx;
               let bestNy = ry;
               let bestScore = Infinity;
@@ -768,6 +955,9 @@ export class PeopleLayer {
                 const ang = (a / 16) * Math.PI * 2;
                 const nx = p.x + Math.cos(ang) * r;
                 const ny = p.y + Math.sin(ang) * r;
+                if (simCloseToAnchor && Math.hypot(nx - anchorX, ny - anchorY) > 2.2) continue;
+                if (simDeck === null && this.deckInfoAt(nx, ny) !== null) continue;
+                if (Math.abs(this.surfaceAt(nx, ny, passerelleDeployed) - simSurfZ) > 0.65) continue;
                 if (this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, spread)) {
                   const sc = hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : a;
                   if (sc < bestScore) {
@@ -789,47 +979,11 @@ export class PeopleLayer {
         rz = this.surfaceZForModel(rx, ry, p.heading, s, this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts, p.z, passerelleDeployed);
         shZ = this.surfaceAt(rx, ry, passerelleDeployed);
         const norm = this.surfaceNormalAt(rx, ry, passerelleDeployed);
-        shNx = norm[0];
-        shNy = norm[1];
-        shNz = norm[2];
-        // Clamp shadow quad scale if near a bridge parapet, segment crease, or passerella plank edge so ZERO
-        // shadow corners ever overhang a drop-off or clip below an adjacent ramp (F32)!
-        shScale = s;
-        if (this.hasSupportIndex) {
-          shNormal.set(shNx, shNy, shNz);
-          quat.setFromUnitVectors(yAxis, shNormal);
-          let fittedSh = false;
-          for (const mult of [1.0, 0.72, 0.50, 0.34, 0.22]) {
-            const trySc = s * mult;
-            const half = 0.30 * trySc;
-            let ok = true;
-            for (const sx of [-half, half]) {
-              for (const sz of [-half, half]) {
-                pos.set(sx, 0, sz).applyQuaternion(quat);
-                const wx = rx + pos.x;
-                const wy = ry - pos.z;
-                const wz = shZ + 0.028 + pos.y;
-                const surf = this.surfaceAt(wx, wy, passerelleDeployed);
-                if (wz - surf < 0.002 || wz - surf > 0.068) {
-                  ok = false;
-                  break;
-                }
-              }
-              if (!ok) break;
-            }
-            if (ok) {
-              shScale = trySc;
-              fittedSh = true;
-              break;
-            }
-          }
-          if (!fittedSh) {
-            shScale = s * 0.16;
-            shNx = 0;
-            shNy = 1;
-            shNz = 0;
-          }
-        }
+        const fitted = this.fitShadowPose(rx, ry, shZ, norm[0], norm[1], norm[2], s, passerelleDeployed);
+        shScale = fitted.shScale;
+        shNx = fitted.shNx;
+        shNy = fitted.shNy;
+        shNz = fitted.shNz;
         cz = rz;
         if (wantsCart) {
           const cs = 1.2;
@@ -895,7 +1049,11 @@ export class PeopleLayer {
           cz = this.surfaceZForModel(cx, cy, ch, cs, this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts, rz, passerelleDeployed, cPitch);
         }
         const onElevated =
-          passerelleDeployed || (this.hasSupportIndex && this.deckInfoAt(rx, ry) !== null);
+          this.hasSupportIndex &&
+          (this.deckInfoAt(rx, ry) !== null || (passerelleDeployed && this.isNearPasserella(rx, ry, 2.5)));
+        // Verify EVERY actual GPU-swung sole vertex stays flush on the same timber passerella, sloped bridge,
+        // or canal-edge paving so animated shoe soles NEVER overhang a 1.85 m plank or canal edge (F32)!
+        const gaitScale = moving ? this.maxGaitScaleAt(rx, ry, p.heading, s, shZ, passerelleDeployed) : 1.0;
         if (entry) {
           entry.px = p.x;
           entry.py = p.y;
@@ -923,6 +1081,7 @@ export class PeopleLayer {
             !this.hasSupportIndex ||
             !entry.hasPrev ||
             (entry.interpLinear && this.isSupportedPoint((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5));
+          entry.gaitScale = gaitScale;
           entry.seenTick = tick;
         } else {
           entry = {
@@ -951,6 +1110,10 @@ export class PeopleLayer {
             prevRy: ry,
             prevRz: rz,
             prevShZ: shZ,
+            prevShNx: shNx,
+            prevShNy: shNy,
+            prevShNz: shNz,
+            prevShScale: shScale,
             prevH: p.heading,
             prevHasCart: wantsCart,
             prevCx: cx,
@@ -962,6 +1125,8 @@ export class PeopleLayer {
             prevOnElevated: onElevated,
             interpLinear: !onElevated,
             interpMidOk: true,
+            gaitScale,
+            prevGaitScale: gaitScale,
             lastX: rx,
             lastY: ry,
             lastZ: rz,
@@ -978,11 +1143,17 @@ export class PeopleLayer {
       let drawZ = rz;
       let drawH = p.heading;
       let drawShZ = shZ;
+      let drawShNx = shNx;
+      let drawShNy = shNy;
+      let drawShNz = shNz;
+      let drawShScale = shScale;
       let drawCx = cx;
       let drawCy = cy;
       let drawCz = cz;
       let drawCh = ch;
       let drawCPitch = cPitch;
+
+      let drawGaitScale = entry.gaitScale;
 
       const stepDist = entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
       const canInterp = entry.hasPrev && clampedAlpha < 0.9999 && stepDist > 0.005 && stepDist <= 4.5;
@@ -998,12 +1169,18 @@ export class PeopleLayer {
             drawH = ih;
             drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
             drawShZ = entry.prevShZ + (shZ - entry.prevShZ) * clampedAlpha;
+            drawGaitScale = Math.min(entry.gaitScale, entry.prevGaitScale);
           } else if (clampedAlpha < 0.5) {
             drawX = entry.prevRx;
             drawY = entry.prevRy;
             drawZ = entry.prevRz;
             drawH = entry.prevH;
             drawShZ = entry.prevShZ;
+            drawShNx = entry.prevShNx;
+            drawShNy = entry.prevShNy;
+            drawShNz = entry.prevShNz;
+            drawShScale = entry.prevShScale;
+            drawGaitScale = entry.prevGaitScale;
           }
           if (wantsCart && entry.prevHasCart) {
             const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
@@ -1016,19 +1193,34 @@ export class PeopleLayer {
             }
           }
         } else {
-          if (!this.hasSupportIndex || this.isSupportedPoint(ix, iy)) {
+          const passEdgeOk =
+            !(passerelleDeployed && this.isNearPasserella(ix, iy, 1.5) && this.deckInfoAt(ix, iy) === null) ||
+            this.isModelSupported(ix, iy, ih, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14);
+          if (!this.hasSupportIndex || (this.isSupportedPoint(ix, iy) && passEdgeOk)) {
             drawX = ix;
             drawY = iy;
             drawH = ih;
             const soleList = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
             drawZ = this.surfaceZForModel(drawX, drawY, drawH, s, soleList, entry.prevRz + (rz - entry.prevRz) * clampedAlpha, passerelleDeployed);
             drawShZ = this.surfaceAt(drawX, drawY, passerelleDeployed);
+            const iNorm = this.surfaceNormalAt(drawX, drawY, passerelleDeployed);
+            const iFit = this.fitShadowPose(drawX, drawY, drawShZ, iNorm[0], iNorm[1], iNorm[2], s, passerelleDeployed);
+            drawShScale = iFit.shScale;
+            drawShNx = iFit.shNx;
+            drawShNy = iFit.shNy;
+            drawShNz = iFit.shNz;
+            if (moving) drawGaitScale = this.maxGaitScaleAt(drawX, drawY, drawH, s, drawShZ, passerelleDeployed);
           } else if (clampedAlpha < 0.5) {
             drawX = entry.prevRx;
             drawY = entry.prevRy;
             drawZ = entry.prevRz;
             drawH = entry.prevH;
             drawShZ = entry.prevShZ;
+            drawShNx = entry.prevShNx;
+            drawShNy = entry.prevShNy;
+            drawShNz = entry.prevShNz;
+            drawShScale = entry.prevShScale;
+            drawGaitScale = entry.prevGaitScale;
           }
           if (wantsCart && entry.prevHasCart) {
             const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
@@ -1060,9 +1252,9 @@ export class PeopleLayer {
       entry.lastY = drawY;
       entry.lastZ = drawZ;
 
-      // Drive GPU leg-and-arm walking gait only while genuinely walking (0 when standing still)
+      // Drive GPU leg-and-arm walking gait only while genuinely walking (scaled cleanly near narrow plank edges!)
       if (this.strideAttr) {
-        const gaitAmp = moving && (!entry.hasPrev || stepDist > 0.02) ? Math.min(1, p.speedMs / 1.25) : 0;
+        const gaitAmp = moving && (!entry.hasPrev || stepDist > 0.02) ? Math.min(1, p.speedMs / 1.25) * drawGaitScale : 0;
         const gaitPhase = gaitAmp > 0 ? animSeconds * (3.8 + p.speedMs * 2.4) + p.id * 1.37 : 0;
         this.strideAttr.setXY(pCount, gaitPhase, gaitAmp);
       }
@@ -1092,10 +1284,10 @@ export class PeopleLayer {
       this.peopleMesh.setColorAt(pCount, OUTFIT_COLORS[p.outfit % OUTFIT_COLORS.length]);
       (this.peopleMesh.userData.personIds as number[])[pCount] = p.id;
       if (this.shadowMesh) {
-        if (shNy > 0.999) {
+        if (drawShNy > 0.999) {
           const sArr = this.shadowMesh.instanceMatrix.array as Float32Array;
           const sOff = pCount * 16;
-          sArr[sOff] = shScale;
+          sArr[sOff] = drawShScale;
           sArr[sOff + 1] = 0;
           sArr[sOff + 2] = 0;
           sArr[sOff + 3] = 0;
@@ -1105,15 +1297,15 @@ export class PeopleLayer {
           sArr[sOff + 7] = 0;
           sArr[sOff + 8] = 0;
           sArr[sOff + 9] = 0;
-          sArr[sOff + 10] = shScale;
+          sArr[sOff + 10] = drawShScale;
           sArr[sOff + 11] = 0;
           sArr[sOff + 12] = drawX;
           sArr[sOff + 13] = drawShZ + 0.028;
           sArr[sOff + 14] = -drawY;
           sArr[sOff + 15] = 1;
         } else {
-          scale.set(shScale, 1, shScale);
-          shNormal.set(shNx, shNy, shNz);
+          scale.set(drawShScale, 1, drawShScale);
+          shNormal.set(drawShNx, drawShNy, drawShNz);
           quat.setFromUnitVectors(yAxis, shNormal);
           pos.set(drawX, drawShZ + 0.028, -drawY);
           mat4.compose(pos, quat, scale);

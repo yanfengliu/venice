@@ -189,20 +189,114 @@ export function pickEntity(
   let directPersonPick: { id: number; dist: number } | null = null;
   if (peopleGroup && w > 0 && vh > 0) {
     // Refresh InstancedMesh boundingSphere lazily on click (zero per-frame overhead, never misses moved crowds)
+    peopleGroup.updateMatrixWorld(true);
     peopleGroup.traverse((obj) => {
-      if (obj instanceof THREE.InstancedMesh) {
+      if (obj instanceof THREE.InstancedMesh && obj.name !== 'venice-crowd') {
         if (obj.count > 0) obj.computeBoundingSphere();
         else obj.boundingSphere = null;
+        const hits = raycaster.intersectObject(obj, false);
+        for (const hit of hits) {
+          const ids = hit.object.userData?.personIds as number[] | undefined;
+          const pid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
+          if (pid === undefined) continue;
+          if (hit.distance < rayOccluderDist - 0.05 && (!directPersonPick || hit.distance < directPersonPick.dist)) {
+            directPersonPick = { id: pid, dist: hit.distance };
+          }
+          break;
+        }
       }
     });
-    const pHits = raycaster.intersectObject(peopleGroup, true);
-    for (const hit of pHits) {
-      const ids = hit.object.userData?.personIds as number[] | undefined;
-      const pid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
-      if (pid === undefined) continue;
-      if (hit.distance < rayOccluderDist - 0.05) {
-        directPersonPick = { id: pid, dist: hit.distance };
-        break;
+    // Exact CPU-evaluated triangle raycast of the live GPU-gait-posed crowd mesh (matches library.ts:218-244
+    // vertex shader bit-for-bit so clicked walking limbs/torsos hit pixel-accurately without AABB over-stealing, F22).
+    const crowdObj = peopleGroup.getObjectByName('venice-crowd');
+    if (crowdObj instanceof THREE.InstancedMesh && crowdObj.count > 0) {
+      const ids = crowdObj.userData?.personIds as number[] | undefined;
+      const posAttr = crowdObj.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+      const idxAttr = crowdObj.geometry.getIndex();
+      const strideAttr = crowdObj.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute | undefined;
+      if (posAttr && posAttr.count > 0) {
+        const arr = crowdObj.instanceMatrix.array;
+        const ro = raycaster.ray.origin;
+        const rd = raycaster.ray.direction;
+        const tmpCenter = new THREE.Vector3();
+        const tmpInstM = new THREE.Matrix4();
+        const tmpWorldM = new THREE.Matrix4();
+        const tmpInvM = new THREE.Matrix4();
+        const localRay = new THREE.Ray();
+        const va = new THREE.Vector3();
+        const vb = new THREE.Vector3();
+        const vc = new THREE.Vector3();
+        const hitLocal = new THREE.Vector3();
+        const hitWorld = new THREE.Vector3();
+        const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
+        const evalGaitVert = (vi: number, gAmp: number, gSin: number, gSwing: number, out: THREE.Vector3): void => {
+          let x = posAttr.getX(vi);
+          let y = posAttr.getY(vi);
+          let z = posAttr.getZ(vi);
+          if (gAmp > 0.01) {
+            if (y < 0.80 && Math.abs(x) > 0.02) {
+              const cL = Math.cos(gSwing);
+              const sL = x < 0 ? Math.sin(gSwing) : -Math.sin(gSwing);
+              const dy = y - 0.80;
+              const dz = z;
+              y = Math.max(0.0, 0.80 + dy * cL - dz * sL);
+              z = dy * sL + dz * cL;
+            } else if (y >= 0.74 && y <= 1.32 && Math.abs(x) > 0.20) {
+              const armA = gSwing * 0.72;
+              const cA = Math.cos(armA);
+              const sA = x < 0 ? -Math.sin(armA) : Math.sin(armA);
+              const dy = y - 1.30;
+              const dz = z;
+              y = 1.30 + dy * cA - dz * sA;
+              z = dy * sA + dz * cA;
+            }
+            if (y >= 0.78) {
+              y += Math.abs(gSin) * 0.032 * gAmp;
+            }
+          }
+          out.set(x, y, z);
+        };
+        for (let i = 0; i < crowdObj.count; i += 1) {
+          const pid = ids?.[i];
+          if (pid === undefined) continue;
+          const off = i * 16;
+          const s = Math.max(0.5, arr[off + 5]);
+          const cx = arr[off + 12];
+          const cy = arr[off + 13] + 0.92 * s;
+          const cz = arr[off + 14];
+          const rad = 1.2 * s;
+          const dx = cx - ro.x;
+          const dy = cy - ro.y;
+          const dz = cz - ro.z;
+          const proj = dx * rd.x + dy * rd.y + dz * rd.z;
+          if (proj < -rad || proj - rad > rayOccluderDist) continue;
+          tmpCenter.set(cx, cy, cz);
+          if (raycaster.ray.distanceSqToPoint(tmpCenter) > rad * rad) continue;
+
+          crowdObj.getMatrixAt(i, tmpInstM);
+          tmpWorldM.multiplyMatrices(crowdObj.matrixWorld, tmpInstM);
+          tmpInvM.copy(tmpWorldM).invert();
+          localRay.copy(raycaster.ray).applyMatrix4(tmpInvM);
+          const gPhase = strideAttr ? strideAttr.getX(i) : 0;
+          const gAmp = strideAttr ? strideAttr.getY(i) : 0;
+          const gSin = gAmp > 0.01 ? Math.sin(gPhase) : 0;
+          const gSwing = gSin * 0.44 * gAmp;
+          for (let t = 0; t < triCount; t += 1) {
+            const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
+            const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
+            const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2;
+            evalGaitVert(i0, gAmp, gSin, gSwing, va);
+            evalGaitVert(i1, gAmp, gSin, gSwing, vb);
+            evalGaitVert(i2, gAmp, gSin, gSwing, vc);
+            if (localRay.intersectTriangle(va, vb, vc, true, hitLocal)) {
+              hitWorld.copy(hitLocal).applyMatrix4(tmpWorldM);
+              const hitD = hitWorld.distanceTo(ro);
+              if (hitD < rayOccluderDist - 0.05 && (!directPersonPick || hitD < directPersonPick.dist)) {
+                directPersonPick = { id: pid, dist: hitD };
+              }
+            }
+          }
+        }
       }
     }
   }

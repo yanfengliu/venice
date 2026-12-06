@@ -192,15 +192,14 @@ export class VesselLayer {
       counts.set(v.kind, idx + 1);
 
       // Collect directional Kelvin V-wake candidates with exact 3-tier frustum priority (F24, F45):
-      // Trigger on water-relative speed / hydrodynamic wakeIntensity (not just groundSpeedMs, so craft
-      // steaming against tidal current with full wakeIntensity = 1.0 always receive their visible wake!).
-      if (v.wakeIntensity > 0.02 || v.waterSpeedMs > 0.8 || v.groundSpeedMs > 0.8) {
+      // Trigger strictly on hydrodynamic wakeIntensity / waterSpeedMs (matching physics.ts — NEVER groundSpeedMs
+      // alone, so docked/drifting craft with zero water speed emit zero phantom wakes!).
+      if (v.wakeIntensity > 0.02 || v.waterSpeedMs > 0.8) {
         const dx = Math.cos(vh);
         const dy = Math.sin(vh);
         const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
         const radius = v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9;
-        const effSpeed = Math.max(v.waterSpeedMs, v.groundSpeedMs);
-        const intensity = Math.min(1, v.wakeIntensity * 0.9 + (effSpeed / 5.5) * 0.45);
+        const intensity = Math.min(1, v.wakeIntensity * 0.9 + (v.waterSpeedMs / 5.5) * 0.45);
         const camDist = Math.hypot(vx - camX, vy - camY);
         const wx = vx - dx * back;
         const wy = vy - dy * back;
