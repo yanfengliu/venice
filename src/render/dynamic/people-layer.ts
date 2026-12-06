@@ -66,8 +66,11 @@ interface CachedPose {
   prevCPitch: number;
   onElevated: boolean;
   prevOnElevated: boolean;
-  interpLinear: boolean;
-  interpMidOk: boolean;
+  targetZ: number;
+  prevTargetZ: number;
+  interpMode: 'linear' | 'surface' | 'ramp' | 'curve' | 'hold';
+  curveMidX: number;
+  curveMidY: number;
   gaitScale: number;
   prevGaitScale: number;
   lastX: number;
@@ -467,6 +470,7 @@ export class PeopleLayer {
       entry.prevCh = entry.ch;
       entry.prevCPitch = entry.cPitch;
       entry.prevOnElevated = entry.onElevated;
+      entry.prevTargetZ = entry.targetZ;
       entry.prevGaitScale = entry.gaitScale;
     }
   }
@@ -743,19 +747,47 @@ export class PeopleLayer {
     return [0, 1, 0];
   }
 
-  private isOnPasserella(x: number, y: number): boolean {
+  private isOnPasserella(x: number, y: number, pad = 0.005): boolean {
     const pList = this.passerellaGrid.get(cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL)));
     if (!pList) return false;
     for (let i = 0; i < pList.length; i += 1) {
       const seg = pList[i];
-      if (x < seg.minX || x > seg.maxX || y < seg.minY || y > seg.maxY) continue;
+      if (x < seg.minX - Math.max(0, -pad) || x > seg.maxX + Math.max(0, -pad) || y < seg.minY - Math.max(0, -pad) || y > seg.maxY + Math.max(0, -pad)) {
+        continue;
+      }
       const proj = ((x - seg.ax) * seg.dx + (y - seg.ay) * seg.dy) / seg.len;
-      if (proj < 0 || proj > seg.len) continue;
+      const endTol = pad < 0 ? -pad : 0;
+      if (proj < -endTol || proj > seg.len + endTol) continue;
       const perp = Math.abs(-(x - seg.ax) * seg.dy + (y - seg.ay) * seg.dx) / seg.len;
-      // Rendered passerelle ribbon is strictly rectangular 1.85 m wide (half-width 0.925 m) per segment (ground.ts:330)
-      if (perp <= 0.925 - 0.005) return true;
+      // Rendered passerelle ribbon is strictly rectangular 1.85 m wide (half-width 0.925 m) per segment (ground.ts:403)
+      if (perp <= 0.925 - pad) return true;
     }
     return false;
+  }
+
+  /** True iff a point AND a 5-point cross of radius `r` sit inside the union of passerella segments (guards open ends & V-wedge bends!). */
+  private isSafelyOnPasserella(x: number, y: number, r = 0.03): boolean {
+    return (
+      this.isOnPasserella(x, y) &&
+      this.isOnPasserella(x + r, y) &&
+      this.isOnPasserella(x - r, y) &&
+      this.isOnPasserella(x, y + r) &&
+      this.isOnPasserella(x, y - r)
+    );
+  }
+
+  /** True iff every static bottom sole vertex at `(rx, ry, heading, s)` sits strictly inside passerella timber. */
+  private areStaticSolesOnPasserella(rx: number, ry: number, heading: number, s: number): boolean {
+    const verts = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
+    const th = heading + Math.PI * 0.5;
+    const cs = Math.cos(th);
+    const sn = Math.sin(th);
+    for (let i = 0; i < verts.length; i += 3) {
+      const wx = rx + (cs * verts[i] + sn * verts[i + 2]) * s;
+      const wy = ry + (sn * verts[i] - cs * verts[i + 2]) * s;
+      if (!this.isOnPasserella(wx, wy)) return false;
+    }
+    return true;
   }
 
   private isNearPasserella(x: number, y: number, pad = 2.5): boolean {
@@ -789,7 +821,7 @@ export class PeopleLayer {
   /** True iff ANY physical bridge deck or deployed passerella slab intersects `[wz - 0.002, wz + 0.72]` at `(x, y)`
    *  (catches lower bridge abutments even when a higher overlapping bridge sits 2 m overhead!). */
   private hasLowObstacleAt(x: number, y: number, wz: number, passerelleDeployed: boolean): boolean {
-    if (passerelleDeployed && this.isOnPasserella(x, y) && 1.48 > wz - 0.002 && 1.48 - wz <= 0.72) {
+    if (passerelleDeployed && this.isOnPasserella(x, y, -0.025) && 1.48 > wz - 0.002 && 1.48 - wz <= 0.78) {
       return true;
     }
     const bList = this.bridgeGrid.get(cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL)));
@@ -865,7 +897,6 @@ export class PeopleLayer {
       let ok = true;
       for (const sx of [-half, 0, half]) {
         for (const sz of [-half, 0, half]) {
-          if (sx === 0 && sz === 0) continue;
           pos.set(sx, 0, sz).applyQuaternion(quat);
           const wx = rx + pos.x;
           const wy = ry - pos.z;
@@ -914,7 +945,13 @@ export class PeopleLayer {
     const baseDeck = nearBridge ? this.deckInfoAt(rx, ry, maxDeckZ) : null;
     const elevatedOnTimber = nearPass && baseDeck === null && (this.isOnPasserella(rx, ry) || baseZ >= 1.40);
     const nearComplex = baseDeck !== null || elevatedOnTimber || nearBridge || nearPass;
-    const gSins = nearComplex ? [-1, -0.75, -0.5, -0.25, 0.25, 0.5, 0.75, 1] : [-1, 1];
+    // On timber passerelle, check a dense 17-step phase sweep + 30 mm cross margin so V-wedge polyline joints
+    // and open plank ends NEVER allow any intermediate gait phase to overhang by even 1 mm (Round 12)!
+    const gSins = elevatedOnTimber
+      ? [-1, -0.875, -0.75, -0.625, -0.5, -0.375, -0.25, -0.125, 0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1]
+      : nearComplex
+        ? [-1, -0.75, -0.5, -0.25, 0.25, 0.5, 0.75, 1]
+        : [-1, 1];
     const fits = (ampFrac: number): boolean => {
       for (const gSin of gSins) {
         const gSwing = gSin * 0.44 * ampFrac;
@@ -937,7 +974,7 @@ export class PeopleLayer {
             continue;
           }
           if (!this.isSupportedPoint(wx, wy)) return false;
-          if (elevatedOnTimber && !this.isOnPasserella(wx, wy)) return false;
+          if (elevatedOnTimber && !this.isSafelyOnPasserella(wx, wy, 0.03)) return false;
           const fz = this.surfaceAt(wx, wy, passerelleDeployed, maxDeckZ);
           const expZ = baseDeck
             ? baseDeck.z - (baseDeck.nx * (wx - rx) - baseDeck.nz * (wy - ry)) / Math.max(0.25, baseDeck.ny)
@@ -1207,6 +1244,92 @@ export class PeopleLayer {
         // Verify EVERY actual GPU-swung sole vertex stays flush on the same timber passerella, sloped bridge,
         // or canal-edge paving using actual grounded height `rz` (never center `shZ`!) so soles NEVER overhang (F32)!
         const gaitScale = moving ? this.maxGaitScaleAt(rx, ry, p.heading, s, rz, passerelleDeployed, maxDeckZ) : 1.0;
+        let interpMode: 'linear' | 'surface' | 'ramp' | 'curve' | 'hold' = 'linear';
+        let curveMidX = rx;
+        let curveMidY = ry;
+        const tryCornerCurve = (ax: number, ay: number, bx: number, by: number): boolean => {
+          const dx = bx - ax;
+          const dy = by - ay;
+          const len = Math.hypot(dx, dy);
+          if (len < 0.05 || len > 3.0) return false;
+          const nx = -dy / len;
+          const ny = dx / len;
+          const mx0 = (ax + bx) * 0.5;
+          const my0 = (ay + by) * 0.5;
+          for (const off of [0.30, -0.30, 0.60, -0.60, 0.95, -0.95, 1.35, -1.35]) {
+            const cxM = mx0 + nx * off;
+            const cyM = my0 + ny * off;
+            if (!this.isSupportedPoint(cxM, cyM)) continue;
+            // Verify quadratic Bezier sample points t = 0.25, 0.5, 0.75 all stay on solid support
+            const q25x = 0.5625 * ax + 0.375 * cxM + 0.0625 * bx;
+            const q25y = 0.5625 * ay + 0.375 * cyM + 0.0625 * by;
+            const q50x = 0.25 * ax + 0.5 * cxM + 0.25 * bx;
+            const q50y = 0.25 * ay + 0.5 * cyM + 0.25 * by;
+            const q75x = 0.0625 * ax + 0.375 * cxM + 0.5625 * bx;
+            const q75y = 0.0625 * ay + 0.375 * cyM + 0.5625 * by;
+            if (this.isSupportedPoint(q25x, q25y) && this.isSupportedPoint(q50x, q50y) && this.isSupportedPoint(q75x, q75y)) {
+              curveMidX = cxM;
+              curveMidY = cyM;
+              return true;
+            }
+          }
+          return false;
+        };
+        if (entry && entry.hasPrev) {
+          const sd = Math.hypot(rx - entry.prevRx, ry - entry.prevRy);
+          if (!onElevated && !entry.prevOnElevated) {
+            if (!this.hasSupportIndex || this.isSupportedPoint((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5)) {
+              interpMode = 'linear';
+            } else if (tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry)) {
+              interpMode = 'curve';
+            } else {
+              interpMode = 'hold';
+            }
+          } else if (sd > 0.005 && sd <= 4.5) {
+            // Precompute exact 60 Hz continuity across 7 interior samples once per 1 Hz tick (zero per-frame discontinuity!).
+            const sameRegime = (entry.prevTargetZ < -1e6) === (maxDeckZ < -1e6);
+            const soleList = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
+            let allSup = true;
+            let smoothSurf = sameRegime;
+            let prevSampleZ = entry.prevRz;
+            for (let k = 1; k <= 7; k += 1) {
+              const t = k / 8;
+              const sx = entry.prevRx + (rx - entry.prevRx) * t;
+              const sy = entry.prevRy + (ry - entry.prevRy) * t;
+              if (this.hasSupportIndex && !this.isSupportedPoint(sx, sy)) {
+                allSup = false;
+                smoothSurf = false;
+                break;
+              }
+              if (smoothSurf) {
+                const sh = lerpAngle(entry.prevH, p.heading, t);
+                const iSimZ = entry.prevPz + (p.z - entry.prevPz) * t;
+                const iMaxDeckZ = this.bridgeTargetFor(sx, sy, iSimZ, passerelleDeployed);
+                if ((iMaxDeckZ < -1e6) !== (maxDeckZ < -1e6)) {
+                  smoothSurf = false;
+                } else {
+                  const passOk =
+                    !(passerelleDeployed && this.isNearPasserella(sx, sy, 1.5) && this.deckInfoAt(sx, sy, iMaxDeckZ) === null) ||
+                    this.isModelSupported(sx, sy, sh, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, iMaxDeckZ);
+                  if (!passOk) {
+                    smoothSurf = false;
+                  } else {
+                    const chordZ = entry.prevRz + (rz - entry.prevRz) * t;
+                    const sz = this.surfaceZForModel(sx, sy, sh, s, soleList, chordZ, passerelleDeployed, 0, iMaxDeckZ);
+                    if (Math.abs(sz - prevSampleZ) > 0.18 || Math.abs(sz - chordZ) > 0.15) smoothSurf = false;
+                    prevSampleZ = sz;
+                  }
+                }
+              }
+            }
+            if (smoothSurf && Math.abs(rz - prevSampleZ) > 0.18) smoothSurf = false;
+            interpMode = smoothSurf ? 'surface' : allSup ? 'ramp' : tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry) ? 'curve' : 'hold';
+          } else {
+            interpMode = 'hold';
+          }
+        } else {
+          interpMode = onElevated ? 'surface' : 'linear';
+        }
         if (entry) {
           entry.px = p.x;
           entry.py = p.y;
@@ -1229,11 +1352,10 @@ export class PeopleLayer {
           entry.ch = ch;
           entry.cPitch = cPitch;
           entry.onElevated = onElevated;
-          entry.interpLinear = !onElevated && !entry.prevOnElevated;
-          entry.interpMidOk =
-            !this.hasSupportIndex ||
-            !entry.hasPrev ||
-            (entry.interpLinear && this.isSupportedPoint((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5));
+          entry.targetZ = maxDeckZ;
+          entry.interpMode = interpMode;
+          entry.curveMidX = curveMidX;
+          entry.curveMidY = curveMidY;
           entry.gaitScale = gaitScale;
           entry.seenTick = tick;
         } else {
@@ -1277,8 +1399,11 @@ export class PeopleLayer {
             prevCPitch: cPitch,
             onElevated,
             prevOnElevated: onElevated,
-            interpLinear: !onElevated,
-            interpMidOk: true,
+            targetZ: maxDeckZ,
+            prevTargetZ: maxDeckZ,
+            interpMode,
+            curveMidX,
+            curveMidY,
             gaitScale,
             prevGaitScale: gaitScale,
             lastX: rx,
@@ -1315,33 +1440,20 @@ export class PeopleLayer {
         const ix = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
         const iy = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
         const ih = lerpAngle(entry.prevH, p.heading, clampedAlpha);
-        if (entry.interpLinear) {
+        if (entry.interpMode === 'linear') {
           // Fast path for ~95% of pedestrians walking on flat stone paving (zero per-frame polygon/bridge queries, R22!)
-          if (entry.interpMidOk) {
-            drawX = ix;
-            drawY = iy;
-            drawH = ih;
-            if (Math.abs(shZ - entry.prevShZ) > 0.005) {
-              drawShZ = elevationAt(drawX, drawY);
-              drawZ = drawShZ;
-            } else {
-              drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
-              drawShZ = entry.prevShZ + (shZ - entry.prevShZ) * clampedAlpha;
-            }
-            drawShScale = Math.min(entry.shScale, entry.prevShScale);
-            drawGaitScale = Math.min(entry.gaitScale, entry.prevGaitScale);
-          } else if (clampedAlpha < 0.5) {
-            drawX = entry.prevRx;
-            drawY = entry.prevRy;
-            drawZ = entry.prevRz;
-            drawH = entry.prevH;
-            drawShZ = entry.prevShZ;
-            drawShNx = entry.prevShNx;
-            drawShNy = entry.prevShNy;
-            drawShNz = entry.prevShNz;
-            drawShScale = entry.prevShScale;
-            drawGaitScale = entry.prevGaitScale;
+          drawX = ix;
+          drawY = iy;
+          drawH = ih;
+          if (Math.abs(shZ - entry.prevShZ) > 0.005) {
+            drawShZ = elevationAt(drawX, drawY);
+            drawZ = drawShZ;
+          } else {
+            drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
+            drawShZ = entry.prevShZ + (shZ - entry.prevShZ) * clampedAlpha;
           }
+          drawShScale = Math.min(entry.shScale, entry.prevShScale);
+          drawGaitScale = Math.min(entry.gaitScale, entry.prevGaitScale);
           if (wantsCart && entry.prevHasCart) {
             const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
             if (cartDist <= 4.5) {
@@ -1352,34 +1464,58 @@ export class PeopleLayer {
               drawCz = entry.prevCz + (cz - entry.prevCz) * clampedAlpha;
             }
           }
-        } else {
+        } else if (entry.interpMode === 'surface') {
+          drawX = ix;
+          drawY = iy;
+          drawH = ih;
           const iSimZ = entry.prevPz + (p.z - entry.prevPz) * clampedAlpha;
           const iMaxDeckZ = this.bridgeTargetFor(ix, iy, iSimZ, passerelleDeployed);
-          const passEdgeOk =
-            !(passerelleDeployed && this.isNearPasserella(ix, iy, 1.5) && this.deckInfoAt(ix, iy, iMaxDeckZ) === null) ||
-            this.isModelSupported(ix, iy, ih, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, iMaxDeckZ);
-          if (!this.hasSupportIndex || (this.isSupportedPoint(ix, iy) && passEdgeOk)) {
-            drawX = ix;
-            drawY = iy;
-            drawH = ih;
-            const soleList = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
-            drawZ = this.surfaceZForModel(drawX, drawY, drawH, s, soleList, entry.prevRz + (rz - entry.prevRz) * clampedAlpha, passerelleDeployed, 0, iMaxDeckZ);
-            const rampZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
-            if (Math.abs(rz - entry.prevRz) > 0.90 && Math.abs(drawZ - rampZ) > 0.65) {
-              drawZ = drawZ > rampZ ? rampZ + 0.55 : rampZ - 0.55;
-              drawShScale = 0;
-              drawGaitScale = 0;
-            } else {
-              drawShZ = this.surfaceAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
-              const iNorm = this.surfaceNormalAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
-              const iFit = this.fitShadowPose(drawX, drawY, drawShZ, iNorm[0], iNorm[1], iNorm[2], s, passerelleDeployed, iMaxDeckZ);
-              drawShScale = iFit.shScale;
-              drawShNx = iFit.shNx;
-              drawShNy = iFit.shNy;
-              drawShNz = iFit.shNz;
-              if (moving) drawGaitScale = this.maxGaitScaleAt(drawX, drawY, drawH, s, drawZ, passerelleDeployed, iMaxDeckZ);
-            }
-          } else if (clampedAlpha < 0.5) {
+          const soleList = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
+          const chordZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
+          const rawZ = this.surfaceZForModel(drawX, drawY, drawH, s, soleList, chordZ, passerelleDeployed, 0, iMaxDeckZ);
+          if (Math.abs(rawZ - chordZ) > 0.14) {
+            drawZ = chordZ;
+            drawShScale = 0;
+            drawGaitScale = 0;
+          } else {
+            drawZ = rawZ;
+            drawShZ = this.surfaceAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
+            const iNorm = this.surfaceNormalAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
+            const iFit = this.fitShadowPose(drawX, drawY, drawShZ, iNorm[0], iNorm[1], iNorm[2], s, passerelleDeployed, iMaxDeckZ);
+            drawShScale = iFit.shScale;
+            drawShNx = iFit.shNx;
+            drawShNy = iFit.shNy;
+            drawShNz = iFit.shNz;
+            if (moving) drawGaitScale = this.maxGaitScaleAt(drawX, drawY, drawH, s, drawZ, passerelleDeployed, iMaxDeckZ);
+          }
+        } else if (entry.interpMode === 'ramp') {
+          // Smooth elevation ramp across a ground<->bridge or passerella step transition (zero 60 Hz jumps, Round 12!)
+          drawX = ix;
+          drawY = iy;
+          drawH = ih;
+          drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
+          if (
+            passerelleDeployed &&
+            drawZ >= 1.44 &&
+            (Math.abs(rz - 1.48) < 0.04 || Math.abs(entry.prevRz - 1.48) < 0.04) &&
+            !this.areStaticSolesOnPasserella(drawX, drawY, drawH, s)
+          ) {
+            drawZ = 1.435;
+          }
+          drawShScale = 0;
+          drawGaitScale = 0;
+        } else if (entry.interpMode === 'curve') {
+          // Smooth concave canal-corner Bezier path staying 100% on solid support with zero mid-tick snap!
+          const u1 = 1 - clampedAlpha;
+          drawX = u1 * u1 * entry.prevRx + 2 * u1 * clampedAlpha * entry.curveMidX + clampedAlpha * clampedAlpha * rx;
+          drawY = u1 * u1 * entry.prevRy + 2 * u1 * clampedAlpha * entry.curveMidY + clampedAlpha * clampedAlpha * ry;
+          drawH = ih;
+          drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
+          drawShScale = 0;
+          drawGaitScale = 0;
+        } else {
+          // Unsupported chord corner hold: preserve vertical continuity without crossing open water
+          if (clampedAlpha < 0.5) {
             drawX = entry.prevRx;
             drawY = entry.prevRy;
             drawZ = entry.prevRz;
@@ -1391,27 +1527,32 @@ export class PeopleLayer {
             drawShScale = entry.prevShScale;
             drawGaitScale = entry.prevGaitScale;
           }
-          if (wantsCart && entry.prevHasCart) {
-            const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
-            if (cartDist <= 4.5) {
-              const icx = entry.prevCx + (cx - entry.prevCx) * clampedAlpha;
-              const icy = entry.prevCy + (cy - entry.prevCy) * clampedAlpha;
-              if (!this.hasSupportIndex || this.isSupportedPoint(icx, icy)) {
-                drawCx = icx;
-                drawCy = icy;
-                drawCh = lerpAngle(entry.prevCh, ch, clampedAlpha);
-                drawCPitch = entry.prevCPitch + (cPitch - entry.prevCPitch) * clampedAlpha;
-                drawCz = this.surfaceZForModel(
-                  drawCx,
-                  drawCy,
-                  drawCh,
-                  1.2,
-                  this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts,
-                  drawZ,
-                  passerelleDeployed,
-                  drawCPitch,
-                );
-              }
+          if (Math.abs(rz - entry.prevRz) > 0.35) {
+            drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
+            drawShScale = 0;
+            drawGaitScale = 0;
+          }
+        }
+        if (entry.interpMode !== 'linear' && wantsCart && entry.prevHasCart) {
+          const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
+          if (cartDist <= 4.5) {
+            const icx = entry.prevCx + (cx - entry.prevCx) * clampedAlpha;
+            const icy = entry.prevCy + (cy - entry.prevCy) * clampedAlpha;
+            if (!this.hasSupportIndex || this.isSupportedPoint(icx, icy)) {
+              drawCx = icx;
+              drawCy = icy;
+              drawCh = lerpAngle(entry.prevCh, ch, clampedAlpha);
+              drawCPitch = entry.prevCPitch + (cPitch - entry.prevCPitch) * clampedAlpha;
+              drawCz = this.surfaceZForModel(
+                drawCx,
+                drawCy,
+                drawCh,
+                1.2,
+                this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts,
+                drawZ,
+                passerelleDeployed,
+                drawCPitch,
+              );
             }
           }
         }

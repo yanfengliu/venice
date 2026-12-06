@@ -48,6 +48,44 @@ function loadVaporettoMeshFootprint(): readonly [number, number][] {
   return [...lower, ...upper];
 }
 
+function pointToSegDist2D(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 <= 1e-12) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+}
+
+function pointInConvexCCW(px: number, py: number, poly: readonly [number, number][]): boolean {
+  for (let i = 0; i < poly.length; i += 1) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    if ((b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]) < -1e-9) return false;
+  }
+  return true;
+}
+
+function segsIntersect2D(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const cr = (x1: number, y1: number, x2: number, y2: number, x3: number, y3: number) =>
+    (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1);
+  const d1 = cr(ax, ay, bx, by, cx, cy);
+  const d2 = cr(ax, ay, bx, by, dx, dy);
+  const d3 = cr(cx, cy, dx, dy, ax, ay);
+  const d4 = cr(cx, cy, dx, dy, bx, by);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+/** Exact symmetric 2D Euclidean distance between the decoded 3D vaporetto convex hull and an oriented pontoon box. */
 function decodedMeshPontoonDistance(
   hullPts: readonly [number, number][],
   vx: number,
@@ -65,19 +103,48 @@ function decodedMeshPontoonDistance(
   const sP = Math.sin(ph);
   const hL = pLen * 0.5;
   const hW = pWid * 0.5;
+  const worldHull: [number, number][] = hullPts.map(([mx, mz]) => [vx + mz * cV - mx * sV, vy + mz * sV + mx * cV]);
+  const pontoonRect: [number, number][] = [
+    [px - cP * hL + sP * hW, py - sP * hL - cP * hW],
+    [px + cP * hL + sP * hW, py + sP * hL - cP * hW],
+    [px + cP * hL - sP * hW, py + sP * hL + cP * hW],
+    [px - cP * hL - sP * hW, py - sP * hL + cP * hW],
+  ];
+  // Ensure CCW winding on worldHull (world transform preserves orientation, guard just in case)
+  let area2 = 0;
+  for (let i = 0; i < worldHull.length; i += 1) {
+    const a = worldHull[i];
+    const b = worldHull[(i + 1) % worldHull.length];
+    area2 += a[0] * b[1] - b[0] * a[1];
+  }
+  if (area2 < 0) worldHull.reverse();
+  for (const p of worldHull) if (pointInConvexCCW(p[0], p[1], pontoonRect)) return 0;
+  for (const p of pontoonRect) if (pointInConvexCCW(p[0], p[1], worldHull)) return 0;
+  for (let i = 0; i < worldHull.length; i += 1) {
+    const a = worldHull[i];
+    const b = worldHull[(i + 1) % worldHull.length];
+    for (let j = 0; j < 4; j += 1) {
+      const c = pontoonRect[j];
+      const d = pontoonRect[(j + 1) % 4];
+      if (segsIntersect2D(a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1])) return 0;
+    }
+  }
   let best = Infinity;
-  for (let i = 0; i < hullPts.length; i += 1) {
-    const [mx, mz] = hullPts[i];
-    const wx = vx + mz * cV - mx * sV;
-    const wy = vy + mz * sV + mx * cV;
+  for (const [wx, wy] of worldHull) {
     const dx = wx - px;
     const dy = wy - py;
     const u = dx * cP + dy * sP;
     const w = -dx * sP + dy * cP;
-    const du = Math.max(0, Math.abs(u) - hL);
-    const dw = Math.max(0, Math.abs(w) - hW);
-    const d = Math.hypot(du, dw);
+    const d = Math.hypot(Math.max(0, Math.abs(u) - hL), Math.max(0, Math.abs(w) - hW));
     if (d < best) best = d;
+  }
+  for (const [cx, cy] of pontoonRect) {
+    for (let i = 0; i < worldHull.length; i += 1) {
+      const a = worldHull[i];
+      const b = worldHull[(i + 1) % worldHull.length];
+      const d = pointToSegDist2D(cx, cy, a[0], a[1], b[0], b[1]);
+      if (d < best) best = d;
+    }
   }
   return best;
 }
@@ -139,10 +206,10 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     let vaporettoDockCallbacks = 0;
     let decodedOffshoreBoardings = 0;
     const mInternals = sim.marine as unknown as {
-      berthSlotById: Map<number, { id: number; nodeId: number; role: string }>;
+      berthSlotById: Map<number, { id: number; nodeId: number; role: string; x: number; y: number }>;
       cb: {
         onGondolaDropoff?: (v: { homeId: string }, pid: number, nid: number, fare: number, completed: boolean) => void;
-        onCargoLoaded?: (v: { berthSlotId: number; idleGlideTarget: unknown }, originWharfId: string, orders: unknown) => void;
+        onCargoLoaded?: (v: { x: number; y: number; berthSlotId: number; idleGlideTarget: unknown }, originWharfId: string, orders: unknown) => void;
         onVaporettoDock?: (v: { x: number; y: number; heading: number }, pierId: string) => void;
       };
     };
@@ -157,7 +224,14 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       totalCargoLoads += 1;
       const origin = layout.canals.wharves.find((w) => w.id === originWharfId);
       const sl = v.berthSlotId !== -1 ? mInternals.berthSlotById.get(v.berthSlotId) : undefined;
-      if (!origin || !sl || sl.role !== 'wharf' || sl.nodeId !== origin.canalNode || v.idleGlideTarget !== null) {
+      if (
+        !origin ||
+        !sl ||
+        sl.role !== 'wharf' ||
+        sl.nodeId !== origin.canalNode ||
+        v.idleGlideTarget !== null ||
+        Math.hypot(v.x - sl.x, v.y - sl.y) > 6.0
+      ) {
         overflowCargoLoads += 1;
       }
       origCargoLoad?.(v, originWharfId, orders);
@@ -720,6 +794,100 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const sanZacPier = layout.canals.piers.find((p) => p.id === 'san-zaccaria')!;
     expect(altSlotArr.filter((sl) => sl.nodeId === sanZacPier.canalNode && sl.role === 'pier').length, 'altered San Zaccaria retains >= 1 legal pier berth slot').toBeGreaterThanOrEqual(1);
 
+    // Round 12: In-place mutation of the SAME buildings array reference MUST invalidate warm pontoon, terrain, and berth caches!
+    const mutBuildings = [...layout.buildings];
+    const beforeMutPontoons = resolvePontoons(layout.canals, layout.land, mutBuildings);
+    const beforeMutSanZac = beforeMutPontoons.find((pt) => pt.pierId === 'san-zaccaria')!;
+    const beforeMutSim = new Sim({ ...layout, buildings: mutBuildings }, { seed: 7, startTime: 5 * 3600 });
+    const beforeMutSlots = (beforeMutSim.marine as unknown as { allBerthSlots: { nodeId: number; role: string; x: number; y: number }[] }).allBerthSlots;
+    mutBuildings.push({
+      kind: 'house' as const,
+      roof: 'flat' as const,
+      h: 12,
+      tone: 0,
+      sestiere: 'san-marco' as const,
+      poly: [720, -455, 745, -455, 745, -430, 720, -430],
+    });
+    const afterMutPontoons = resolvePontoons(layout.canals, layout.land, mutBuildings);
+    const afterMutSanZac = afterMutPontoons.find((pt) => pt.pierId === 'san-zaccaria')!;
+    expect(Math.hypot(afterMutSanZac.x - beforeMutSanZac.x, afterMutSanZac.y - beforeMutSanZac.y), 'in-place buildings.push invalidates PONTOON_CACHE').toBeGreaterThan(20);
+    const afterMutSim = new Sim({ ...layout, buildings: mutBuildings }, { seed: 7, startTime: 5 * 3600 });
+    const afterMutSlots = (afterMutSim.marine as unknown as { allBerthSlots: { nodeId: number; role: string; x: number; y: number }[] }).allBerthSlots;
+    expect(afterMutSlots).not.toBe(beforeMutSlots);
+    const afterMutPierSlots = afterMutSlots.filter((sl) => sl.nodeId === sanZacPier.canalNode && sl.role === 'pier');
+    expect(afterMutPierSlots.length, 'in-place mutated San Zaccaria retains >= 1 legal pier slot').toBeGreaterThanOrEqual(1);
+    for (const sl of afterMutPierSlots) {
+      expect(sl.x >= 720 && sl.x <= 745 && sl.y >= -455 && sl.y <= -430, 'mutated pier slot never sits inside pushed building').toBe(false);
+    }
+
+    // Round 12: Symmetric decodedMeshPontoonDistance handles angled hull-side-to-pontoon-corner approaches accurately!
+    const symDist = decodedMeshPontoonDistance(vaporettoMeshHull, 0, 10.4, 0, 0, 0, Math.PI / 4, 10, 3);
+    expect(symDist, 'symmetric angled hull-to-pontoon distance uses pontoon corners against hull sides').toBeLessThan(8.5);
+
+    // Round 12 Finding 1: Obstructed Cargo 01 boxed in on its REAL seed-19 Tronchetto approach (75.5 m from reserved slot!)
+    // MUST NOT credit crates offshore on docking timeout, and must return staged orders cleanly after deferred timeout!
+    const obsSim = new Sim(layout, { seed: 19, startTime: 5 * 3600 });
+    let obsBarge: (typeof obsSim.marine.vessels)[number] | undefined;
+    for (let s = 0; s < 300; s += 1) {
+      obsSim.step();
+      const cand = obsSim.marine.vessels.find(
+        (v) => v.kind === 'cargoBarge' && v.dockingTarget !== null && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0,
+      );
+      if (cand) {
+        obsBarge = cand;
+        break;
+      }
+    }
+    expect(obsBarge, 'Cargo 01 naturally enters Tronchetto docking approach on seed 19').toBeDefined();
+    const obsSlots = (obsSim.marine as unknown as { berthSlotById: Map<number, { id: number; nodeId: number; role: string; x: number; y: number; heading: number }> }).berthSlotById;
+    const obsSlot = obsSlots.get(obsBarge!.berthSlotId)!;
+    expect(Math.hypot(obsBarge!.x - obsSlot.x, obsBarge!.y - obsSlot.y), 'Cargo 01 is > 40 m offshore when boxed in').toBeGreaterThan(40);
+    let cratesCreditedOffshore = 0;
+    const obsCb = (obsSim.marine as unknown as { cb: { onCargoLoaded?: (v: unknown, w: string, o: { crates: number }[]) => void } }).cb;
+    const prevObsLoad = obsCb.onCargoLoaded;
+    obsCb.onCargoLoaded = (v, w, o) => {
+      if ((v as { id: number }).id === obsBarge!.id) cratesCreditedOffshore += o.reduce((s, x) => s + x.crates, 0);
+      prevObsLoad?.(v, w, o);
+    };
+    const bxOff = obsBarge!.x;
+    const byOff = obsBarge!.y;
+    const bhOff = obsBarge!.heading;
+    const cB = Math.cos(bhOff);
+    const sB = Math.sin(bhOff);
+    const blockers = obsSim.marine.vessels.filter((v) => v.kind === 'gondola').slice(0, 4);
+    const boxLocal: [number, number, number][] = [
+      [10.2, 0, bhOff + Math.PI * 0.5],
+      [-10.2, 0, bhOff + Math.PI * 0.5],
+      [0, 4.4, bhOff],
+      [0, -4.4, bhOff],
+    ];
+    for (let bi = 0; bi < 4; bi += 1) {
+      const g = blockers[bi];
+      g.state = 'idle';
+      g.dwellRemainingS = 9999;
+      g.idleGlideTarget = null;
+      g.route = [];
+      g.x = bxOff + boxLocal[bi][0] * cB - boxLocal[bi][1] * sB;
+      g.y = byOff + boxLocal[bi][0] * sB + boxLocal[bi][1] * cB;
+      g.heading = boxLocal[bi][2];
+    }
+    for (let s = 0; s < 15; s += 1) obsSim.step();
+    expect(cratesCreditedOffshore, 'boxed-in Cargo 01 > 40 m offshore credits 0 crates on docking timeout').toBe(0);
+    expect(obsBarge!.cargoCrates, 'boxed-in Cargo 01 holds 0 crates offshore').toBe(0);
+    expect(obsSim.marine.unberthedCargoLoads, 'zero unberthed cargo loads on docking timeout').toBe(0);
+    let returnedToPending = false;
+    let enteredDocked = false;
+    for (let s = 0; s < 75; s += 1) {
+      obsSim.step();
+      if (obsBarge!.state === 'docked') enteredDocked = true;
+      if (obsBarge!.stagedOrders.length === 0) returnedToPending = true;
+    }
+    expect(enteredDocked, 'boxed-in Cargo 01 timed out of docking approach without loading offshore').toBe(true);
+    expect(cratesCreditedOffshore, 'still 0 offshore crates after deferred glide timeout').toBe(0);
+    expect(obsBarge!.cargoCrates, 'boxed-in barge still holds 0 crates after deferred glide timeout').toBe(0);
+    expect(obsSim.marine.unberthedCargoLoads, 'still 0 unberthed cargo loads after deferred glide timeout').toBe(0);
+    expect(returnedToPending, 'timed-out staged orders returned cleanly to pendingCargo').toBe(true);
+
     // Round 11: Canceled vaporetto boarding (glide timeout / offshore obstruction) MUST NOT credit stopsCompleted!
     const cancelSim = new Sim(layout, { seed: 7, startTime: 8 * 3600 });
     const cancelVap = cancelSim.marine.vessels.find((v) => v.kind === 'vaporetto')!;
@@ -793,10 +961,10 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       let overflowLoads = 0;
       let vapCallbacks = 0;
       const mN = simN.marine as unknown as {
-        berthSlotById: Map<number, { id: number; nodeId: number; role: string }>;
+        berthSlotById: Map<number, { id: number; nodeId: number; role: string; x: number; y: number }>;
         cb: {
           onVaporettoDock?: (v: { x: number; y: number; heading: number }, pierId: string) => void;
-          onCargoLoaded?: (v: { berthSlotId: number; idleGlideTarget: unknown }, originWharfId: string, orders: unknown) => void;
+          onCargoLoaded?: (v: { x: number; y: number; berthSlotId: number; idleGlideTarget: unknown }, originWharfId: string, orders: unknown) => void;
         };
       };
       const origDock = mN.cb.onVaporettoDock;
@@ -813,7 +981,14 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         totalLoads += 1;
         const origin = layout.canals.wharves.find((w) => w.id === originWharfId);
         const sl = v.berthSlotId !== -1 ? mN.berthSlotById.get(v.berthSlotId) : undefined;
-        if (!origin || !sl || sl.role !== 'wharf' || sl.nodeId !== origin.canalNode || v.idleGlideTarget !== null) {
+        if (
+          !origin ||
+          !sl ||
+          sl.role !== 'wharf' ||
+          sl.nodeId !== origin.canalNode ||
+          v.idleGlideTarget !== null ||
+          Math.hypot(v.x - sl.x, v.y - sl.y) > 6.0
+        ) {
           overflowLoads += 1;
         }
         origLoad?.(v, originWharfId, orders);

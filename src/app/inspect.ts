@@ -362,10 +362,10 @@ export function pickEntity(
         if (tMax > rayOccluderDist && (tMin + tMax) * 0.5 >= rayOccluderDist - 0.005) continue;
       }
     } else {
-      // Near-miss pixel: ONLY allow open-water near-miss picking when the click ray did NOT hit an opaque
-      // building/bridge/pontoon façade (`raySolidOccluderDist === Infinity`) and did NOT intersect an occluded
-      // vessel behind a façade (`exactHitDistByVessel.size === 0`), and vessel LOS is unoccluded (F22)!
-      if (raySolidOccluderDist < Infinity || exactHitDistByVessel.size > 0) continue;
+      // Near-miss pixel: ONLY allow open-water near-miss picking when the click ray did NOT hit a VISIBLE
+      // opaque building/bridge/pontoon/embankment above water (`raySolidOccluderDist <= rayOccluderDist`) and did
+      // NOT intersect an occluded vessel behind a façade (`exactHitDistByVessel.size === 0`), and vessel LOS is clear (F22)!
+      if (raySolidOccluderDist <= rayOccluderDist + 1e-4 || exactHitDistByVessel.size > 0) continue;
       if (isOccluded(camera, v.x, v.y, h, occluders, 0.08, sim.layout)) continue;
     }
     if (d < bestDist || camDist < bestCamDist) {

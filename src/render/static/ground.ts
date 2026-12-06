@@ -404,7 +404,34 @@ export function buildGround(land: Land, canals: Canals, buildings: readonly Buil
     for (let i = 0; i < line.length; i += 2) {
       const x = line[i];
       const y = line[i + 1];
-      passBuilder.box(x, y, 0.72, DECK_H, 0.16, 1.75, 0, legCol, legCol);
+      // Place every steel trestle support strictly inside its adjacent 1.85 m timber plank segment
+      // (inset 0.10 m from segment end, width 1.66 m <= 1.85 m, length 0.16 m) so zero trestles ever
+      // protrude diagonally or at sharp polyline corners onto Piazza paving!
+      const hasNext = i + 2 < line.length;
+      const hasPrev = i >= 2;
+      const nextLen = hasNext ? Math.hypot(line[i + 2] - x, line[i + 3] - y) : 0;
+      const prevLen = hasPrev ? Math.hypot(x - line[i - 2], y - line[i - 1]) : 0;
+      let sx = x;
+      let sy = y;
+      let ang = 0;
+      if (nextLen >= prevLen && nextLen > 0.20) {
+        const ux = (line[i + 2] - x) / nextLen;
+        const uy = (line[i + 3] - y) / nextLen;
+        const inset = Math.min(0.10, nextLen * 0.25);
+        sx = x + ux * inset;
+        sy = y + uy * inset;
+        ang = Math.atan2(uy, ux);
+      } else if (prevLen > 0.20) {
+        const ux = (x - line[i - 2]) / prevLen;
+        const uy = (y - line[i - 1]) / prevLen;
+        const inset = Math.min(0.10, prevLen * 0.25);
+        sx = x - ux * inset;
+        sy = y - uy * inset;
+        ang = Math.atan2(uy, ux);
+      } else {
+        continue;
+      }
+      passBuilder.box(sx, sy, 0.72, DECK_H, 0.16, 1.66, ang, legCol, legCol);
     }
   }
   const stonePbr = istrianStoneTextures();

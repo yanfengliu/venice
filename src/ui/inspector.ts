@@ -79,7 +79,7 @@ export function createInspectorPanel(parent: HTMLElement, onFollow: () => void, 
           ['Wake intensity', `${Math.round(v.wakeIntensity * 100)}%`],
           loadPair,
           ['Heave / Roll', `${(v.heaveM * 100).toFixed(1)} cm / ${(v.rollRad * 57.3).toFixed(1)}°`],
-          ['Stops today', String(v.stopsCompleted)],
+          ['Stops completed', String(v.stopsCompleted)],
           ['Canal node', `#${v.nodeId}`],
         ]);
       } else if (selection.kind === 'person') {

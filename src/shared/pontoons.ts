@@ -21,8 +21,29 @@ export const PONTOON_WIDTH_M = 3.0;
 const NO_BUILDINGS_KEY: readonly BuildingData[] = [];
 const PONTOON_CACHE = new WeakMap<
   Canals,
-  WeakMap<Land, WeakMap<readonly BuildingData[], readonly PontoonPose[]>>
+  WeakMap<Land, WeakMap<readonly BuildingData[], { readonly sig: string; readonly poses: readonly PontoonPose[] }>>
 >();
+
+/** Fast deterministic content signature for `buildings` so in-place array mutations (push/splice/vertex edits)
+ *  always invalidate warm pontoon, terrain, and berth-slot caches without relying on array identity alone. */
+export function buildingsSignature(buildings?: readonly BuildingData[]): string {
+  if (!buildings || buildings.length === 0) return '0';
+  let h1 = (2166136261 ^ buildings.length) | 0;
+  let h2 = (0x9e3779b9 ^ buildings.length) | 0;
+  for (let i = 0; i < buildings.length; i += 1) {
+    const b = buildings[i];
+    const poly = b.poly;
+    const n = poly.length;
+    h1 = Math.imul(h1 ^ n ^ Math.round(b.h * 100), 16777619);
+    h2 = Math.imul(h2 ^ (n * 31 + Math.round(b.h * 10)), 2246822519);
+    for (let k = 0; k < n; k += 1) {
+      const q = Math.round(poly[k] * 100);
+      h1 = Math.imul(h1 ^ q, 16777619);
+      h2 = Math.imul(h2 ^ (q + k), 2246822519);
+    }
+  }
+  return `${buildings.length}:${h1 >>> 0}:${h2 >>> 0}`;
+}
 
 /** 2D SAT overlap test between two oriented boxes with extra separation margin on all sides. */
 export function obbOverlap(
@@ -241,8 +262,9 @@ export function resolvePontoons(
     }));
   }
   const bKey = buildings ?? NO_BUILDINGS_KEY;
+  const bSig = buildingsSignature(buildings);
   const cached = PONTOON_CACHE.get(canals)?.get(land)?.get(bKey);
-  if (cached) return cached;
+  if (cached && cached.sig === bSig) return cached.poses;
 
   // Build fast slab-indexed island/cutout/building predicates (matching MarineSim SLAB=16 so resolvePontoons runs in <30 ms!)
   const SLAB = 16;
@@ -688,6 +710,6 @@ export function resolvePontoons(
     byBldg = new WeakMap();
     byLand.set(land, byBldg);
   }
-  byBldg.set(bKey, poses);
+  byBldg.set(bKey, { sig: bSig, poses });
   return poses;
 }

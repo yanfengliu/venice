@@ -14,6 +14,7 @@ import { angleDiff, clamp } from '../behaviour/geometry.ts';
 import { bridgeArchOffset, pointInFlatRing } from '../../shared/geo.ts';
 import type { BuildingData, CanalEdge, Canals, Land, Streets } from '../../shared/layout.ts';
 import {
+  buildingsSignature,
   obbEdgeDistance,
   resolvePontoons,
   starboardOffsetForCanal,
@@ -58,6 +59,7 @@ const BERTH_SLOT_CACHE = new WeakMap<
   {
     readonly landRef: Land | undefined;
     readonly buildingsRef: readonly BuildingData[] | undefined;
+    readonly buildingsSig: string;
     readonly byNode: Map<number, readonly BerthSlot[]>;
     readonly all: readonly BerthSlot[];
     readonly nextId: number;
@@ -82,6 +84,7 @@ interface BoundedPoly {
 
 interface TerrainIndexCache {
   readonly buildingsRef: readonly BuildingData[] | undefined;
+  readonly buildingsSig: string;
   readonly landIslands: { outer: BoundedPoly; holes: BoundedPoly[] }[];
   readonly landCutouts: { outer: BoundedPoly; holes: BoundedPoly[] }[];
   readonly islandGrid: Map<number, { outer: BoundedPoly; holes: BoundedPoly[] }[]>;
@@ -93,7 +96,12 @@ interface TerrainIndexCache {
 const TERRAIN_INDEX_CACHE = new WeakMap<Land, TerrainIndexCache>();
 const PONTOON_CACHE = new WeakMap<
   Canals,
-  { readonly landRef: Land | undefined; readonly buildingsRef: readonly BuildingData[] | undefined; readonly pontoons: readonly PontoonPose[] }
+  {
+    readonly landRef: Land | undefined;
+    readonly buildingsRef: readonly BuildingData[] | undefined;
+    readonly buildingsSig: string;
+    readonly pontoons: readonly PontoonPose[];
+  }
 >();
 
 export type HeadwayMode = 'normal' | 'peak' | 'reduced';
@@ -415,9 +423,11 @@ export class MarineSim {
   private readonly poleGrid = new Map<number, { x: number; y: number; r: number }[]>();
   private tickStartX = new Float64Array(0);
   private tickStartY = new Float64Array(0);
+  private tickWakeEnergy = new Float64Array(0);
   private readonly hasTerrainIndex: boolean;
   private readonly landRef: Land | undefined;
   private readonly buildingsRef: readonly BuildingData[] | undefined;
+  private readonly buildingsSig: string;
   private lastSecondsOfDay = 0;
   /** Precomputed rendered bridge deck geometry matching src/render/static/bridges.ts so moored/waiting hulls never clip decks (F2). */
   private readonly bridgeDecks: {
@@ -506,6 +516,7 @@ export class MarineSim {
     this.hasTerrainIndex = Boolean(land);
     this.landRef = land;
     this.buildingsRef = buildings;
+    this.buildingsSig = buildingsSignature(buildings);
     this.lastLagoonLevelM = startLagoonLevelM;
     this.canalNodeShoreDist = new Float32Array(canals.nodes.length);
     if (streets) {
@@ -599,7 +610,7 @@ export class MarineSim {
     }
     if (land) {
       const cachedTerrain = TERRAIN_INDEX_CACHE.get(land);
-      if (cachedTerrain && cachedTerrain.buildingsRef === buildings) {
+      if (cachedTerrain && cachedTerrain.buildingsRef === buildings && cachedTerrain.buildingsSig === this.buildingsSig) {
         this.landIslands = cachedTerrain.landIslands;
         this.landCutouts = cachedTerrain.landCutouts;
         this.islandGrid = cachedTerrain.islandGrid;
@@ -750,6 +761,7 @@ export class MarineSim {
         this.waterCellGrid = wGrid;
         TERRAIN_INDEX_CACHE.set(land, {
           buildingsRef: buildings,
+          buildingsSig: this.buildingsSig,
           landIslands: this.landIslands,
           landCutouts: this.landCutouts,
           islandGrid: this.islandGrid,
@@ -768,11 +780,21 @@ export class MarineSim {
     }
 
     const cachedPontoons = PONTOON_CACHE.get(canals);
-    if (cachedPontoons && cachedPontoons.landRef === land && cachedPontoons.buildingsRef === buildings) {
+    if (
+      cachedPontoons &&
+      cachedPontoons.landRef === land &&
+      cachedPontoons.buildingsRef === buildings &&
+      cachedPontoons.buildingsSig === this.buildingsSig
+    ) {
       this.pontoons = cachedPontoons.pontoons;
     } else {
       this.pontoons = resolvePontoons(canals, land, buildings);
-      PONTOON_CACHE.set(canals, { landRef: land, buildingsRef: buildings, pontoons: this.pontoons });
+      PONTOON_CACHE.set(canals, {
+        landRef: land,
+        buildingsRef: buildings,
+        buildingsSig: this.buildingsSig,
+        pontoons: this.pontoons,
+      });
     }
     for (const pt of this.pontoons) {
       this.pontoonByPierId.set(pt.pierId, pt);
@@ -1697,12 +1719,7 @@ export class MarineSim {
                   this.pendingCargo.unshift(...batch);
                   return false;
                 }
-                const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
-                const onPhysicalWharf =
-                  curSlot !== undefined &&
-                  curSlot.role === 'wharf' &&
-                  curSlot.nodeId === origin.canalNode &&
-                  v.idleGlideTarget === null;
+                const onPhysicalWharf = this.isPhysicallyAtWharfSlot(v, origin);
                 if (onPhysicalWharf) {
                   this.loadStagedOrdersAtOrigin(v, origin.id, batch);
                   v.cargoPhase = 'to-dest';
@@ -1843,14 +1860,24 @@ export class MarineSim {
     return false;
   }
 
+  /** True iff a freight barge holds a `wharf` loading slot at `origin` AND its hull is physically moored within 6.0 m of that slot (F3). */
+  private isPhysicallyAtWharfSlot(v: Vessel, origin: { canalNode: number } | undefined): boolean {
+    if (!this.hasTerrainIndex) return true;
+    const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
+    return (
+      curSlot !== undefined &&
+      curSlot.role === 'wharf' &&
+      (!origin || curSlot.nodeId === origin.canalNode) &&
+      v.idleGlideTarget === null &&
+      Math.hypot(v.x - curSlot.x, v.y - curSlot.y) <= 6.0
+    );
+  }
+
   private loadStagedOrdersAtOrigin(v: Vessel, originWharfId: string, orders: CargoOrder[]): void {
     const origin = this.net.wharfById.get(originWharfId);
     if (origin && v.nodeId === origin.canalNode) this.cargoLoadsAtOrigin += 1;
     else this.cargoLoadsAwayFromOrigin += 1;
-    const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
-    const onPhysicalWharf =
-      !this.hasTerrainIndex ||
-      (curSlot !== undefined && curSlot.role === 'wharf' && (!origin || curSlot.nodeId === origin.canalNode) && v.idleGlideTarget === null);
+    const onPhysicalWharf = this.isPhysicallyAtWharfSlot(v, origin);
     if (v.heldBerthKey !== `wharf:${originWharfId}` || !onPhysicalWharf) this.unberthedCargoLoads += 1;
     v.cargoManifest = orders;
     v.stagedOrders = [];
@@ -2415,7 +2442,7 @@ export class MarineSim {
   private buildBerthSlots(): void {
     if (!this.hasTerrainIndex) return;
     const cached = BERTH_SLOT_CACHE.get(this.net.canals);
-    if (cached && cached.landRef === this.landRef && cached.buildingsRef === this.buildingsRef) {
+    if (cached && cached.landRef === this.landRef && cached.buildingsRef === this.buildingsRef && cached.buildingsSig === this.buildingsSig) {
       for (const [nid, list] of cached.byNode) {
         const copy = [...list];
         this.berthSlotsByNode.set(nid, copy);
@@ -2969,6 +2996,7 @@ export class MarineSim {
     BERTH_SLOT_CACHE.set(this.net.canals, {
       landRef: this.landRef,
       buildingsRef: this.buildingsRef,
+      buildingsSig: this.buildingsSig,
       byNode: cacheByNode,
       all: [...this.allBerthSlots],
       nextId: this.nextBerthSlotId,
@@ -5341,6 +5369,9 @@ export class MarineSim {
       if (v.kind === 'vaporetto') {
         const pt = this.pontoonByPierId.get(v.stopIds[v.stopCursor]);
         if (pt && Math.hypot(v.x - pt.x, v.y - pt.y) > 16) atPontoon = false;
+      } else if (v.kind === 'cargoBarge') {
+        const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
+        if (!curSlot || curSlot.role !== 'wharf' || Math.hypot(v.x - curSlot.x, v.y - curSlot.y) > 6.0) atPontoon = false;
       }
       this.completeArrival(v, secondsOfDay, tide.lagoonLevelM, atPontoon);
     }
@@ -5440,14 +5471,17 @@ export class MarineSim {
     if (this.tickStartX.length !== this.vessels.length) {
       this.tickStartX = new Float64Array(this.vessels.length);
       this.tickStartY = new Float64Array(this.vessels.length);
+      this.tickWakeEnergy = new Float64Array(this.vessels.length);
     }
     for (let i = 0; i < this.vessels.length; i += 1) {
       this.tickStartX[i] = this.vessels[i].x;
       this.tickStartY[i] = this.vessels[i].y;
+      this.tickWakeEnergy[i] = 0;
     }
 
     const backedThisTick = new Set<number>();
-    for (const v of this.vessels) {
+    for (let vi = 0; vi < this.vessels.length; vi += 1) {
+      const v = this.vessels[vi];
       const spec = specFor(v.kind);
       if (v.kind === 'vaporetto') this.tickVaporettoScheduleClock(v, dt);
       if (backedThisTick.has(v.id)) continue;
@@ -5513,29 +5547,25 @@ export class MarineSim {
             if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
           }
         }
-        // Deferred physical wharf cargo loading: wait until berth glide reaches an actual `wharf` loading slot!
+        // Deferred physical wharf cargo loading: wait until berth glide reaches an actual `wharf` loading slot within 6.0 m!
         if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.originWharfId && v.stagedOrders.length > 0) {
           const origin = this.net.wharfById.get(v.originWharfId);
           if (origin && v.nodeId === origin.canalNode) {
-            const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
-            const onPhysicalWharf =
-              !this.hasTerrainIndex || (curSlot !== undefined && curSlot.role === 'wharf' && curSlot.nodeId === origin.canalNode);
-            if (v.idleGlideTarget === null && onPhysicalWharf && v.heldBerthKey === `wharf:${origin.id}`) {
+            if (this.isPhysicallyAtWharfSlot(v, origin) && v.heldBerthKey === `wharf:${origin.id}`) {
               this.loadStagedOrdersAtOrigin(v, origin.id, v.stagedOrders);
               v.cargoPhase = 'to-dest';
               v.dwellRemainingS = Math.min(60, v.cargoCrates * 4);
               v.waitSeconds = 0;
-            } else if (v.idleGlideTarget !== null) {
-              if (v.waitSeconds < 35) {
-                v.waitSeconds += dt;
-                if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
-              } else {
-                // Return staged orders cleanly to pendingCargo rather than loading off-wharf!
-                this.pendingCargo.unshift(...v.stagedOrders);
-                v.stagedOrders = [];
-                v.cargoPhase = 'idle';
-                v.waitSeconds = 0;
-              }
+            } else if (v.waitSeconds < 35) {
+              if (v.idleGlideTarget === null) this.startBerthGlide(v, tide.lagoonLevelM);
+              v.waitSeconds += dt;
+              if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
+            } else {
+              // Return staged orders cleanly to pendingCargo rather than loading off-wharf!
+              this.pendingCargo.unshift(...v.stagedOrders);
+              v.stagedOrders = [];
+              v.cargoPhase = 'idle';
+              v.waitSeconds = 0;
             }
           }
         }
@@ -6364,11 +6394,8 @@ export class MarineSim {
       v.pitchRad = hydro.pitchRad;
       v.rollRad = hydro.rollRad;
       v.wakeIntensity = clamp(hydro.wakeEnergy * 1.4, 0, 1);
-      this.totalWakeEnergy += hydro.wakeEnergy;
-
-      if (hydro.wakeEnergy > 0.25) {
-        this.cb.onWakeErosion?.(hydro.wakeEnergy * CONFIG.marine.wakeErosionCostEur * 0.01);
-      }
+      // Defer wake-energy & erosion accounting until post-movement reconciliation so stationary zero-current craft add zero wake energy (F45).
+      this.tickWakeEnergy[vi] = hydro.wakeEnergy;
 
       if (hydro.speeding) {
         this.totalSpeedViolations += 1;
@@ -6922,16 +6949,24 @@ export class MarineSim {
     }
 
     // Reconcile reported groundSpeedMs strictly to actual 1-tick world displacement / dt (F37/F31),
-    // and reconcile waterSpeedMs when movement constraints hold a vessel stationary so zero-current craft emit zero wake (F45)!
+    // and reconcile waterSpeedMs + wake-energy accounting when movement constraints hold a vessel stationary (F45)!
     const curMag = Math.hypot(currentVec[0], currentVec[1]);
     for (let i = 0; i < this.vessels.length; i += 1) {
       const v = this.vessels[i];
       const moved = Math.hypot(v.x - this.tickStartX[i], v.y - this.tickStartY[i]);
       v.groundSpeedMs = dt > 0 ? moved / dt : 0;
+      const wakeE = this.tickWakeEnergy[i];
       if (v.groundSpeedMs < 0.05) {
         const curAlong = curMag > 0.01 ? Math.abs(currentVec[0] * Math.cos(v.heading) + currentVec[1] * Math.sin(v.heading)) : 0;
         v.waterSpeedMs = Math.min(v.waterSpeedMs, curAlong);
         v.wakeIntensity = 0;
+        if (curAlong >= 0.5 && wakeE > 0) {
+          this.totalWakeEnergy += wakeE;
+          if (wakeE > 0.25) this.cb.onWakeErosion?.(wakeE * CONFIG.marine.wakeErosionCostEur * 0.01);
+        }
+      } else if (wakeE > 0) {
+        this.totalWakeEnergy += wakeE;
+        if (wakeE > 0.25) this.cb.onWakeErosion?.(wakeE * CONFIG.marine.wakeErosionCostEur * 0.01);
       }
     }
 
@@ -7213,31 +7248,18 @@ export class MarineSim {
 
     if (v.kind === 'cargoBarge') {
       if (v.cargoPhase === 'to-origin' && v.originWharfId && v.stagedOrders.length > 0) {
-        // Arrived at wholesale origin wharf: load crates ONLY once physically moored in an active `wharf` slot!
+        // Arrived at wholesale origin wharf: load crates ONLY once physically moored within 6.0 m of an active `wharf` slot!
         const origin = this.net.wharfById.get(v.originWharfId);
-        const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
-        const onPhysicalWharf =
-          !this.hasTerrainIndex ||
-          (alreadyMoored &&
-            curSlot !== undefined &&
-            curSlot.role === 'wharf' &&
-            (!origin || curSlot.nodeId === origin.canalNode) &&
-            v.idleGlideTarget === null);
+        const onPhysicalWharf = !this.hasTerrainIndex || (alreadyMoored && this.isPhysicallyAtWharfSlot(v, origin));
         v.state = 'docked';
         if (onPhysicalWharf && v.heldBerthKey === `wharf:${v.originWharfId}`) {
           this.loadStagedOrdersAtOrigin(v, v.originWharfId, v.stagedOrders);
           v.cargoPhase = 'to-dest';
           v.dwellRemainingS = Math.min(60, v.cargoCrates * 4);
         } else {
-          // Defer loading until the berth glide finishes on a physical `wharf` slot (never load from overflow/mid-water!)
+          // Defer loading until the berth glide finishes on a physical `wharf` slot (never load from overflow/offshore!)
           this.startBerthGlide(v, lagoonLevelM);
-          const afterSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
-          if (
-            v.idleGlideTarget === null &&
-            afterSlot?.role === 'wharf' &&
-            (!origin || afterSlot.nodeId === origin.canalNode) &&
-            v.heldBerthKey === `wharf:${v.originWharfId}`
-          ) {
+          if (this.isPhysicallyAtWharfSlot(v, origin) && v.heldBerthKey === `wharf:${v.originWharfId}`) {
             this.loadStagedOrdersAtOrigin(v, v.originWharfId, v.stagedOrders);
             v.cargoPhase = 'to-dest';
             v.dwellRemainingS = Math.min(60, v.cargoCrates * 4);

@@ -28,13 +28,30 @@ function hash2d(x: number, y: number): number {
   return (h ^ (h >>> 16)) >>> 0;
 }
 
+function isBellTowerTags(tags: Tags): boolean {
+  const b = tags.building;
+  const part = tags['building:part'];
+  return (
+    b === 'tower' ||
+    b === 'bell_tower' ||
+    part === 'bell_tower' ||
+    part === 'tower' ||
+    tags.man_made === 'tower' ||
+    tags.tower === 'bell_tower' ||
+    tags['tower:type'] === 'bell_tower' ||
+    /campanile/i.test(tags.name ?? '')
+  );
+}
+
 function classifyBuilding(tags: Tags, area: number, cx: number, cy: number): { kind: BuildingKind; roof: RoofKind; h: number; tone: number; landmark?: LandmarkId; name?: string } {
   const b = tags.building ?? 'yes';
   const name = tags.name;
   const hHash = hash2d(cx, cy);
+  const explicitBellTower = isBellTowerTags(tags);
 
-  // Check landmark anchors
+  // Check landmark anchors (never let a church/civic landmark anchor swallow an adjacent mapped bell-tower part like Frari's 55 m campanile!)
   for (const lm of LANDMARK_ANCHORS) {
+    if (explicitBellTower && lm.kind !== 'campanile') continue;
     const d = Math.hypot(cx - lm.pos[0], cy - lm.pos[1]);
     if (d <= lm.radius && ((name && lm.match?.test(name)) || d <= lm.radius * 0.45)) {
       const explicitH = numberTag(tags, 'height');
@@ -51,12 +68,12 @@ function classifyBuilding(tags: Tags, area: number, cx: number, cy: number): { k
 
   let kind: BuildingKind = 'house';
   let roof: RoofKind = 'pitched';
-  if (b === 'church' || b === 'cathedral' || b === 'chapel' || tags.amenity === 'place_of_worship') {
-    kind = 'church';
-    roof = area > 500 ? 'dome' : 'pitched';
-  } else if (b === 'tower' || b === 'bell_tower' || tags.man_made === 'tower' || /campanile/i.test(name ?? '') || (area < 90 && (numberTag(tags, 'height') ?? 0) > 22)) {
+  if (explicitBellTower || (area < 90 && (numberTag(tags, 'height') ?? 0) > 22)) {
     kind = 'campanile';
     roof = 'spire';
+  } else if (b === 'church' || b === 'cathedral' || b === 'chapel' || tags.amenity === 'place_of_worship') {
+    kind = 'church';
+    roof = area > 500 ? 'dome' : 'pitched';
   } else if (/palazzo|ca['’]/i.test(name ?? '') || b === 'palace' || (area > 420 && area < 3500 && tags.historic)) {
     kind = 'palazzo';
     roof = 'hip';
@@ -206,20 +223,22 @@ export function buildBuildings(
   };
 
   const pushPoly = (ring: Vec2[], tags: Tags, rawHoles: readonly Vec2[][] = []): void => {
+    const isExplicitTower = isBellTowerTags(tags);
+    const minArea = isExplicitTower ? 4 : 18;
     const area = Math.abs(ringArea(ring));
-    if (area < 18 || area > 55_000) return;
+    if (area < minArea || area > 55_000) return;
     const [cx, cy] = ringCentroid(ring);
     if (cx < bounds[0] - 40 || cx > bounds[2] + 40 || cy < bounds[1] - 40 || cy > bounds[3] + 40) return;
     // Skip bridge-mounted buildings (e.g. Ponte di Rialto arcade shops drawn as part of our bespoke Rialto bridge)
     if (tags.building === 'bridge' || tags.bridge === 'yes') return;
     if (Math.hypot(cx - rialtoCenter[0], cy - rialtoCenter[1]) < 28 && area < 1500) return;
 
-    const tol = area > 400 ? 0.7 : 0.45;
+    const tol = isExplicitTower ? 0.25 : area > 400 ? 0.7 : 0.45;
     const simple = simplifyRing(ring, tol);
     if (simple.length < 3) return;
     // Cap super-noisy rings while keeping architectural silhouette, then untangle any self-intersections (F21)
     const trimmed = cleanBuildingRing(simple.length > 26 ? simplifyRing(simple, 1.3) : simple);
-    if (trimmed.length < 3 || Math.abs(ringArea(trimmed)) < 18) return;
+    if (trimmed.length < 3 || Math.abs(ringArea(trimmed)) < minArea) return;
     const flatOuter = flatExact(trimmed);
 
     // Preserve ALL real Venetian inner courtyard holes >= 0.5 m² (clockwise winding, exact 0.125 m grid, F21)
@@ -262,11 +281,6 @@ export function buildBuildings(
       cleanHoles.push(flatExact(cwHole));
     }
 
-    const isExplicitTower =
-      tags.building === 'tower' ||
-      tags.building === 'bell_tower' ||
-      tags.man_made === 'tower' ||
-      tags.tower === 'bell_tower';
     const info =
       area < 34 && !isExplicitTower
         ? { kind: 'warehouse' as BuildingKind, roof: 'flat' as RoofKind, h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 }

@@ -138,7 +138,85 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(marbleTris).toBeGreaterThan(200);
     expect(marbleAbove85).toBe(0);
     expect(marbleInBldgOrCanal).toBe(0);
-    // Round 9 Finding 2: ALL 29 floating ACTV pontoons touch rendered stone with 0.000 m air gap AND <= 10% buried deck area!
+    // Round 9/12 Finding 5: Exact analytical 2D trapezoid integration over oriented pontoon rectangles verifies ALL 29
+    // floating ACTV pontoons touch rendered stone (> 0%) AND stay strictly <= 10.0% buried (zero grid discretization bias,
+    // handles overlapping canal cutouts and holes to float64 precision!).
+    const allShoreRings: (readonly number[])[] = [];
+    for (const isl of layout.land.islands) {
+      allShoreRings.push(isl.poly.outer);
+      for (const h of isl.poly.holes ?? []) allShoreRings.push(h);
+    }
+    for (const c of layout.land.canalCutouts) {
+      allShoreRings.push(c.outer);
+      for (const h of c.holes ?? []) allShoreRings.push(h);
+    }
+    const exactBuriedPct = (px: number, py: number, ph: number, len: number, wid: number): number => {
+      const cH = Math.cos(ph), sH = Math.sin(ph), hL = len * 0.5, hW = wid * 0.5;
+      const maxR = Math.hypot(hL, hW) + 1;
+      const segs: [number, number, number, number][] = [];
+      for (const ring of allShoreRings) {
+        for (let i = 0; i < ring.length; i += 2) {
+          const ni = (i + 2) % ring.length;
+          const ax = ring[i], ay = ring[i + 1], bx = ring[ni], by = ring[ni + 1];
+          if (Math.max(ax, bx) < px - maxR || Math.min(ax, bx) > px + maxR || Math.max(ay, by) < py - maxR || Math.min(ay, by) > py + maxR) continue;
+          const u1 = (ax - px) * cH + (ay - py) * sH;
+          const w1 = -(ax - px) * sH + (ay - py) * cH;
+          const u2 = (bx - px) * cH + (by - py) * sH;
+          const w2 = -(bx - px) * sH + (by - py) * cH;
+          if (Math.max(u1, u2) < -hL - 1e-9 || Math.min(u1, u2) > hL + 1e-9 || Math.max(w1, w2) < -hW - 1e-9 || Math.min(w1, w2) > hW + 1e-9) continue;
+          segs.push([u1, w1, u2, w2]);
+        }
+      }
+      const us: number[] = [-hL, hL];
+      const pushU = (u: number): void => { if (u > -hL + 1e-9 && u < hL - 1e-9) us.push(u); };
+      for (const [u1, w1, u2, w2] of segs) {
+        pushU(u1); pushU(u2);
+        const dw = w2 - w1;
+        if (Math.abs(dw) > 1e-12) {
+          for (const wb of [-hW, hW]) {
+            const t = (wb - w1) / dw;
+            if (t > 0 && t < 1) pushU(u1 + (u2 - u1) * t);
+          }
+        }
+      }
+      for (let i = 0; i < segs.length; i += 1) {
+        const [a1, b1, a2, b2] = segs[i];
+        const da = a2 - a1, db = b2 - b1;
+        for (let j = i + 1; j < segs.length; j += 1) {
+          const [c1, d1, c2, d2] = segs[j];
+          const dc = c2 - c1, dd = d2 - d1;
+          const den = da * dd - db * dc;
+          if (Math.abs(den) < 1e-12) continue;
+          const t = ((c1 - a1) * dd - (d1 - b1) * dc) / den;
+          const s = ((c1 - a1) * db - (d1 - b1) * da) / den;
+          if (t > 0 && t < 1 && s > 0 && s < 1) pushU(a1 + da * t);
+        }
+      }
+      us.sort((a, b) => a - b);
+      let landArea = 0;
+      for (let k = 0; k < us.length - 1; k += 1) {
+        const du = us[k + 1] - us[k];
+        if (du < 1e-10) continue;
+        const um = 0.5 * (us[k] + us[k + 1]);
+        const ws: number[] = [-hW, hW];
+        for (const [u1, w1, u2, w2] of segs) {
+          if ((u1 < um && u2 > um) || (u2 < um && u1 > um)) {
+            const w = w1 + ((um - u1) / (u2 - u1)) * (w2 - w1);
+            if (w > -hW + 1e-9 && w < hW - 1e-9) ws.push(w);
+          }
+        }
+        ws.sort((a, b) => a - b);
+        let solidW = 0;
+        for (let j = 0; j < ws.length - 1; j += 1) {
+          const dw = ws[j + 1] - ws[j];
+          if (dw < 1e-10) continue;
+          const wm = 0.5 * (ws[j] + ws[j + 1]);
+          if (isSolidLand(px + cH * um - sH * wm, py + sH * um + cH * wm)) solidW += dw;
+        }
+        landArea += du * solidW;
+      }
+      return (landArea / (len * wid)) * 100;
+    };
     const pontoons = resolvePontoons(layout.canals, layout.land, layout.buildings);
     expect(pontoons.length).toBe(layout.canals.piers.length);
     for (const pt of pontoons) {
@@ -159,22 +237,16 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         for (const h of c.holes ?? []) scan(h);
       }
       expect(minShore, `ACTV pontoon ${pt.pierId} stranded offshore`).toBeLessThanOrEqual(2.5);
-      const cH = Math.cos(pt.heading);
-      const sH = Math.sin(pt.heading);
-      let solidCells = 0;
-      const nL = 50;
-      const nW = 25;
-      for (let il = 0; il < nL; il += 1) {
-        const dl = -pt.lengthM * 0.5 + (il + 0.5) * (pt.lengthM / nL);
-        for (let iw = 0; iw < nW; iw += 1) {
-          const dw = -pt.widthM * 0.5 + (iw + 0.5) * (pt.widthM / nW);
-          if (isSolidLand(pt.x + cH * dl - sH * dw, pt.y + sH * dl + cH * dw)) solidCells += 1;
-        }
-      }
-      expect(solidCells, `ACTV pontoon ${pt.pierId} has air gap to rendered stone`).toBeGreaterThan(0);
-      const buriedPct = (solidCells / (nL * nW)) * 100;
-      expect(buriedPct, `ACTV pontoon ${pt.pierId} buried deck percentage`).toBeLessThanOrEqual(10);
+      const buriedPct = exactBuriedPct(pt.x, pt.y, pt.heading, pt.lengthM, pt.widthM);
+      expect(buriedPct, `ACTV pontoon ${pt.pierId} has air gap to rendered stone`).toBeGreaterThan(0);
+      expect(buriedPct, `ACTV pontoon ${pt.pierId} exact analytical buried deck percentage`).toBeLessThanOrEqual(10);
     }
+    // Verify analytical polygon oracle catches Redentore shifted 29 cm shoreward (> 10.5% burial, missed by old 50x25 grid!)
+    const redPt = pontoons.find((pt) => pt.pierId === 'redentore')!;
+    const redBase = exactBuriedPct(redPt.x, redPt.y, redPt.heading, redPt.lengthM, redPt.widthM);
+    const redShiftA = exactBuriedPct(redPt.x - Math.sin(redPt.heading) * 0.29, redPt.y + Math.cos(redPt.heading) * 0.29, redPt.heading, redPt.lengthM, redPt.widthM);
+    const redShiftB = exactBuriedPct(redPt.x + Math.sin(redPt.heading) * 0.29, redPt.y - Math.cos(redPt.heading) * 0.29, redPt.heading, redPt.lengthM, redPt.widthM);
+    expect(Math.max(redShiftA, redShiftB), `analytical oracle catches Redentore +29 cm shoreward (base=${redBase.toFixed(2)}%)`).toBeGreaterThan(10.5);
     const fullWorld = buildStaticWorld(layout);
     expect(fullWorld.occluders.some((o) => o.name === 'actv-imbarcaderi')).toBe(true);
     expect(fullWorld.occluders.some((o) => o.name === 'venice-islands')).toBe(true);
@@ -1266,17 +1338,21 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(questura!.roof, 'Questura tower preserves spire roof').toBe('spire');
     expect(questura!.h, 'Questura tower preserves tall height').toBeGreaterThanOrEqual(30);
     expect(hasBuildingNear(-615.4, -289.8, 8), 'Campo Santa Margherita hut preserved').toBe(true);
-    // Round 11: OSM bell-tower building:parts (including Sant'Elena's 45 m brick campanile) are preserved!
+    // Round 11/12 Finding 6: ALL mapped OSM bell towers & building:part bell_towers (including Sant'Elena 45 m,
+    // Frari 55 m, San Giobbe 30 m, and < 18 m² towers) are preserved as `campanile` footprints!
     const campanili = layout.buildings.filter((b) => b.kind === 'campanile');
-    expect(campanili.length, 'historic Venetian campanili preserved from building + building:part').toBeGreaterThanOrEqual(40);
-    expect(campanili.filter((b) => b.h >= 40).length, 'tall >= 40 m campanili').toBeGreaterThanOrEqual(20);
-    const santElenaTower = campanili.find((b) => {
-      let cx = 0, cy = 0;
-      const n = b.poly.length / 2;
-      for (let k = 0; k < b.poly.length; k += 2) { cx += b.poly[k]; cy += b.poly[k + 1]; }
-      return Math.hypot(cx / n - 2597.3, cy / n - -1132.3) < 25 && b.h >= 44;
-    });
-    expect(santElenaTower, 'Sant Elena 45 m bell tower preserved').toBeDefined();
+    expect(campanili.length, 'historic Venetian campanili preserved from building + building:part').toBeGreaterThanOrEqual(52);
+    expect(campanili.filter((b) => b.h >= 40).length, 'tall >= 40 m campanili').toBeGreaterThanOrEqual(24);
+    const findCampNear = (tx: number, ty: number, minH: number, r = 25) =>
+      campanili.find((b) => {
+        let cx = 0, cy = 0;
+        const n = b.poly.length / 2;
+        for (let k = 0; k < b.poly.length; k += 2) { cx += b.poly[k]; cy += b.poly[k + 1]; }
+        return Math.hypot(cx / n - tx, cy / n - ty) < r && b.h >= minH;
+      });
+    expect(findCampNear(2597.3, -1132.3, 44), 'Sant Elena 45 m bell tower preserved').toBeDefined();
+    expect(findCampNear(-472.5, -92.4, 54), 'Frari 55 m bell tower preserved as campanile (not swallowed by church)').toBeDefined();
+    expect(findCampNear(-932.7, 833.8, 29), 'San Giobbe 30 m bell tower preserved as campanile (not 12 m warehouse)').toBeDefined();
     // Outer-way palazzo names inherited on building relations
     const namedPalazzi = layout.buildings.filter((b) => b.name && /Palazzo/i.test(b.name)).length;
     expect(namedPalazzi).toBeGreaterThanOrEqual(80);
@@ -1823,8 +1899,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(walkingGaitActive).toBeGreaterThan(100);
     expect(standingGaitZero).toBeGreaterThan(50);
 
-    // Round 10/11: Opening scene WITH the exact 300 s production warm-up (main.ts:98) — verify BOTH horizontal
-    // AND vertical continuity across EVERY walking pedestrian at 10 Hz (0 bridge-overpass teleports!).
+    // Round 10/11/12 Finding 2: Verify walking continuity at BOTH:
+    // (a) 300 s warm-up at 09:00 over 50 s at 10 Hz (covers person 771 at 44.92 s & canal-corner Bezier smoothing), AND
+    // (b) exact production main.ts:98 720 s warm-up at 11:30 over 15 s at 60 Hz (covers person 490 at Ponte de l'Ogio!).
     const openSim = new Sim(layout, { seed: 7, startTime: 9 * 3600 });
     openSim.run(300);
     const openPl = new PeopleLayer(models, layout);
@@ -1834,7 +1911,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     let openMaxH = 0;
     let openMaxZ = 0;
     let openVertJumps = 0;
-    for (let sec = 0; sec < 15; sec += 1) {
+    for (let sec = 0; sec < 50; sec += 1) {
       openPl.capturePrev();
       openSim.step();
       const byId = new Map(openSim.people.people.map((p) => [p.id, p]));
@@ -1855,19 +1932,62 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             const dz = Math.abs(cur.z - pr.z);
             if (dh > openMaxH) openMaxH = dh;
             if (dz > openMaxZ) openMaxZ = dz;
-            if (dz > 0.85) openVertJumps += 1;
+            if (dz > 0.45) openVertJumps += 1;
           }
           prevOpen.set(id, cur);
         }
       }
     }
-    expect(openMaxH, 'post-warmup horizontal walker step <= 0.75 m per 0.1 s').toBeLessThanOrEqual(0.75);
-    expect(openVertJumps, 'zero > 0.85 m vertical walking teleports across ALL pedestrians after 300 s warm-up (Round 11)').toBe(0);
-    expect(openMaxZ, 'post-warmup max vertical walker step <= 0.85 m per 0.1 s').toBeLessThanOrEqual(0.85);
+    expect(openMaxH, '50 s post-warmup horizontal walker step <= 0.50 m per 0.1 s').toBeLessThanOrEqual(0.50);
+    expect(openVertJumps, 'zero > 0.45 m vertical walking jumps across 50 s after 300 s warm-up (Round 12)').toBe(0);
+    expect(openMaxZ, '50 s post-warmup max vertical walker step <= 0.45 m per 0.1 s').toBeLessThanOrEqual(0.45);
 
-    // Round 10/11: Flooded Acqua Alta (seed 7, 120 s warm-up + 10 s replay):
-    // (a) ZERO GPU-gait sole corners leave the 1.85 m timber passerella,
-    // (b) ZERO interpolated sloped-bridge/passerella shadow float or penetration defects across ALL 9 points (center + edges + corners!),
+    const appOpenSim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - 720 });
+    appOpenSim.warmUp(719);
+    const appOpenPl = new PeopleLayer(models, layout);
+    const appOpenMesh = appOpenPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
+    appOpenPl.update(appOpenSim.people.people, 0, appOpenSim.tide.passerelleDeployed, 1);
+    appOpenPl.capturePrev();
+    appOpenSim.step();
+    appOpenPl.update(appOpenSim.people.people, 0, appOpenSim.tide.passerelleDeployed, 1);
+    const prevApp = new Map<number, { x: number; y: number; z: number; state: string }>();
+    let appMaxH = 0;
+    let appMaxZ = 0;
+    let appJumps = 0;
+    for (let sec = 0; sec < 15; sec += 1) {
+      appOpenPl.capturePrev();
+      appOpenSim.step();
+      const byId = new Map(appOpenSim.people.people.map((p) => [p.id, p]));
+      for (let sub = 1; sub <= 60; sub += 1) {
+        const a = sub / 60;
+        appOpenPl.update(appOpenSim.people.people, sec + a, appOpenSim.tide.passerelleDeployed, a);
+        const ids = appOpenMesh.userData.personIds as number[];
+        for (let i = 0; i < appOpenMesh.count; i += 1) {
+          const id = ids[i];
+          appOpenMesh.getMatrixAt(i, tmpM);
+          tmpP.setFromMatrixPosition(tmpM);
+          const po = byId.get(id);
+          if (!po) continue;
+          const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y, state: po.state };
+          const pr = prevApp.get(id);
+          if (pr && pr.state === cur.state && isWalkState(po.state)) {
+            const dh = Math.hypot(cur.x - pr.x, cur.y - pr.y);
+            const dz = Math.abs(cur.z - pr.z);
+            if (dh > appMaxH) appMaxH = dh;
+            if (dz > appMaxZ) appMaxZ = dz;
+            if (dz > 0.30) appJumps += 1;
+          }
+          prevApp.set(id, cur);
+        }
+      }
+    }
+    expect(appMaxH, 'exact main.ts 720 s warm-up 60 Hz max horizontal step <= 0.15 m').toBeLessThanOrEqual(0.15);
+    expect(appJumps, 'exact main.ts 720 s warm-up 60 Hz zero > 0.30 m vertical jumps (Round 12)').toBe(0);
+    expect(appMaxZ, 'exact main.ts 720 s warm-up 60 Hz max vertical step <= 0.30 m').toBeLessThanOrEqual(0.30);
+
+    // Round 10/11/12 Finding 3: Flooded Acqua Alta (seed 7, 120 s warm-up + 10 s replay):
+    // (a) ZERO GPU-gait sole corners leave the 1.85 m timber passerella at 20 Hz (covers person 676 at 9.65 s!),
+    // (b) ZERO interpolated shadow points (all 9 points including center!) intersect the ACTUAL RENDERED `acqua-alta-passerelle` mesh (covers person 1258 at 8.50 s!),
     // (c) 60x flooded CPU peopleLayer.update median < 25 ms (R22!).
     const floodSim = new Sim(layout, { seed: 7, startTime: 9 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
     floodSim.setWeather('acqua-alta', true);
@@ -1878,6 +1998,13 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const floodMesh = floodPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
     const floodShMesh = floodPl.group.getObjectByName('venice-crowd-shadows') as THREE.InstancedMesh;
     const floodStride = floodMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+    const floodGround = buildGround(layout.land, layout.canals);
+    const renderedPasserelle = floodGround.group.getObjectByName('acqua-alta-passerelle') as THREE.Mesh;
+    expect(renderedPasserelle).toBeDefined();
+    renderedPasserelle.visible = true;
+    renderedPasserelle.updateMatrixWorld(true);
+    const passRay = new THREE.Raycaster();
+    const downRayDir = new THREE.Vector3(0, -1, 0);
     const floodPlAny = floodPl as unknown as {
       soleVerts: number[];
       isOnPasserella: (x: number, y: number) => boolean;
@@ -1888,10 +2015,12 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     floodPl.update(floodSim.people.people, 0, true, 1);
     let passerellaOffTimber = 0;
     let interpShadowBad = 0;
+    let renderedPassShadowHits = 0;
     for (let sec = 0; sec < 10; sec += 1) {
       floodPl.capturePrev();
       floodSim.step();
-      for (const a of [0.25, 0.5, 0.75, 1.0]) {
+      for (let sub = 1; sub <= 20; sub += 1) {
+        const a = sub / 20;
         floodPl.update(floodSim.people.people, sec + a, true, a);
         for (let i = 0; i < floodMesh.count; i += 1) {
           floodMesh.getMatrixAt(i, tmpM);
@@ -1925,25 +2054,39 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             }
           }
         }
-        for (let i = 0; i < floodShMesh.count; i += 1) {
-          floodShMesh.getMatrixAt(i, tmpM);
-          for (const sx of [-0.3, 0, 0.3]) {
-            for (const sz of [-0.3, 0, 0.3]) {
-              const wp = new THREE.Vector3(sx, 0, sz).applyMatrix4(tmpM);
-              const surfOwn = floodPlAny.surfaceAt(wp.x, -wp.z, true, wp.y - 0.028);
-              const gap = wp.y - surfOwn;
-              const penPass = floodPlAny.isOnPasserella(wp.x, -wp.z) && 1.48 > wp.y - 0.001 && 1.48 - wp.y <= 0.70;
-              if (gap < 0.001 || gap > 0.080 || penPass) {
-                interpShadowBad += 1;
-                break;
+        if (sub % 5 === 0) {
+          for (let i = 0; i < floodShMesh.count; i += 1) {
+            floodShMesh.getMatrixAt(i, tmpM);
+            const scx = tmpM.elements[12];
+            const scy = tmpM.elements[13];
+            const scz = -tmpM.elements[14];
+            const nearP = scy < 1.46 && floodPlAny.isNearPasserella(scx, scz, 2.0);
+            for (const sx of [-0.3, 0, 0.3]) {
+              for (const sz of [-0.3, 0, 0.3]) {
+                const wp = new THREE.Vector3(sx, 0, sz).applyMatrix4(tmpM);
+                const surfOwn = floodPlAny.surfaceAt(wp.x, -wp.z, true, wp.y - 0.028);
+                const gap = wp.y - surfOwn;
+                const penPass = floodPlAny.isOnPasserella(wp.x, -wp.z) && 1.48 > wp.y - 0.001 && 1.48 - wp.y <= 0.78;
+                if (gap < 0.001 || gap > 0.080 || penPass) {
+                  interpShadowBad += 1;
+                  break;
+                }
+                if (nearP) {
+                  passRay.set(new THREE.Vector3(wp.x, 2.0, wp.z), downRayDir);
+                  const hits = passRay.intersectObject(renderedPasserelle, false);
+                  if (hits.length > 0 && hits[0].point.y > wp.y - 0.005 && hits[0].point.y - wp.y < 0.85) {
+                    renderedPassShadowHits += 1;
+                  }
+                }
               }
             }
           }
         }
       }
     }
-    expect(passerellaOffTimber, 'GPU-gait soles never overhang 1.85 m passerella timber').toBe(0);
-    expect(interpShadowBad, 'all 9 shadow sample points flush with zero plank/step penetration (Round 11)').toBe(0);
+    expect(passerellaOffTimber, '20 Hz GPU-gait soles never overhang 1.85 m passerella timber (Round 12)').toBe(0);
+    expect(interpShadowBad, 'all 9 shadow sample points flush with zero plank/step penetration (Round 12)').toBe(0);
+    expect(renderedPassShadowHits, 'all 9 shadow points have ZERO intersections with rendered acqua-alta-passerelle mesh (Round 12)').toBe(0);
     const floodCpuMs: number[] = [];
     for (let f = 0; f < 40; f += 1) {
       floodPl.capturePrev();
@@ -1955,21 +2098,44 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     floodCpuMs.sort((a, b) => a - b);
     expect(floodCpuMs[20], 'flooded 60x peopleLayer.update median < 25 ms').toBeLessThan(25);
 
-    // Round 10/11 F45: Under raised MOSE (zero current), real Sim.step() reconciles stale waterSpeedMs on a
-    // stationary craft to 0 so VesselLayer emits ZERO phantom wake!
+    // Round 10/11/12 Finding 7 (F45): Under raised MOSE (zero current), real Sim.step() reconciles an
+    // UNDERWAY-BLOCKED stationary craft (exercising stepHydrodynamics -> movement block -> reconciliation, NOT docked!)
+    // so waterSpeedMs === 0, wakeIntensity === 0, totalWakeEnergy increases by 0, AND VesselLayer emits 0 phantom wakes!
     const moseSim = new Sim(layout, { seed: 7, startTime: 9 * 3600, moseMode: 'raised' });
     moseSim.setMoseMode('raised', true);
-    const taxi = moseSim.marine.vessels.find((v) => v.kind === 'waterTaxi')!;
-    taxi.state = 'docked';
-    taxi.dwellRemainingS = 30;
-    taxi.groundSpeedMs = 0;
-    taxi.waterSpeedMs = 2.532;
-    taxi.wakeIntensity = 0.25;
+    moseSim.run(120);
+    const underwayCraft = moseSim.marine.vessels.find(
+      (v) => v.state === 'underway' && v.route.length > 0 && !v.mergingOntoLane && v.dockingTarget === null,
+    )!;
+    expect(underwayCraft).toBeDefined();
+    // Place an idle blocker directly ahead on the same spot so stepHydrodynamics computes thrust but movement constraints hold moved === 0
+    const blockerCraft = moseSim.marine.vessels.find((v) => v.id !== underwayCraft.id && v.kind === 'gondola')!;
+    blockerCraft.state = 'idle';
+    blockerCraft.dwellRemainingS = 9999;
+    blockerCraft.idleGlideTarget = null;
+    blockerCraft.route = [];
+    const blockDist = 7.5;
+    blockerCraft.x = underwayCraft.x + Math.cos(underwayCraft.heading) * blockDist;
+    blockerCraft.y = underwayCraft.y + Math.sin(underwayCraft.heading) * blockDist;
+    blockerCraft.heading = underwayCraft.heading + Math.PI * 0.5;
+    underwayCraft.waterSpeedMs = 2.8;
+    underwayCraft.groundSpeedMs = 2.8;
+    underwayCraft.wakeIntensity = 0.6;
+    const wakeBefore = moseSim.marine.totalWakeEnergy;
+    // Measure isolated energy contribution by freezing other vessels for 1 tick
+    const savedStates = moseSim.marine.vessels.map((v) => ({ v, st: v.state, dw: v.dwellRemainingS }));
+    for (const entry of savedStates) {
+      if (entry.v.id !== underwayCraft.id) {
+        entry.v.state = 'idle';
+        entry.v.dwellRemainingS = 9999;
+      }
+    }
     moseSim.step();
-    expect(taxi.groundSpeedMs, 'stationary taxi stays stationary').toBe(0);
-    expect(taxi.waterSpeedMs, 'Sim.step reconciles stationary taxi waterSpeedMs under raised MOSE (Round 11)').toBe(0);
-    expect(taxi.wakeIntensity, 'Sim.step zeroes stationary taxi wakeIntensity (Round 11)').toBe(0);
-    const zeroWakes = vesselLayer.update([taxi], moseSim.tide.lagoonLevelM, 0, 2.0, 0, 0, undefined, 1);
+    expect(underwayCraft.groundSpeedMs, 'underway-blocked craft stays stationary').toBe(0);
+    expect(underwayCraft.waterSpeedMs, 'Sim.step reconciles underway-blocked waterSpeedMs to 0 under raised MOSE (Round 12)').toBe(0);
+    expect(underwayCraft.wakeIntensity, 'Sim.step zeroes underway-blocked wakeIntensity (Round 12)').toBe(0);
+    expect(moseSim.marine.totalWakeEnergy - wakeBefore, 'stationary zero-current craft adds ZERO wake energy (Round 12)').toBe(0);
+    const zeroWakes = vesselLayer.update([underwayCraft], moseSim.tide.lagoonLevelM, 0, 2.0, 0, 0, undefined, 1);
     expect(zeroWakes.length).toBe(0);
 
     // Round 10 F22: iron lantern poles occlude pedestrians behind them AND GPU-animated swung legs are directly pickable!
@@ -2060,8 +2226,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const subSlot = (pMesh.userData.personIds as number[]).indexOf(subPerson.id);
     expect(subSlot).toBeGreaterThanOrEqual(0);
     pMesh.getMatrixAt(subSlot, tmpM);
-    // Locate the centroid of an actual front-facing bottom shoe triangle (y ~0.85 m, ~2 cm above paving,
-    // ~25 cm beneath +1.10 m Acqua Alta floodwater!) so the camera ray strikes the shoe cleanly without hitting the shin.
+    // Locate the LOWEST outward-facing bottom shoe triangle (y ~0.84 m, ~2 cm above paving,
+    // ~26 cm beneath +1.10 m Acqua Alta floodwater!) so shoeLeadM sits strictly inside (0.008, 0.045) m.
     let shoeAim: THREE.Vector3 | null = null;
     let shoeNorm: THREE.Vector3 | null = null;
     for (let t = 0; t < triCount; t += 1) {
@@ -2074,27 +2240,37 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const c = new THREE.Vector3(posAttr.getX(i2), posAttr.getY(i2), posAttr.getZ(i2)).applyMatrix4(tmpM);
       const n = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a)).normalize();
       if (n.x > 0.3 || Math.abs(n.z) > 0.5) {
-        const cent = a.clone().add(b).add(c).multiplyScalar(1 / 3);
-        if (cent.y < 1.02) {
+        // Pick a point strictly inside the shoe triangle near its lowest sole edge (~2 cm above paving)
+        // so ray lead over stone sits cleanly inside (0.008, 0.040) m, strictly distinguishing 5 mm vs 50 mm epsilon!
+        const lowV = a.y <= b.y && a.y <= c.y ? a : b.y <= c.y ? b : c;
+        const cent = a.clone().add(b).add(c).multiplyScalar(1 / 3).lerp(lowV, 0.35);
+        if (cent.y < 1.02 && (!shoeAim || cent.y < shoeAim.y)) {
           shoeAim = cent;
           shoeNorm = n;
-          break;
         }
       }
     }
     expect(shoeAim, 'decoded person model has outward shoe triangle').not.toBeNull();
-    // Outward-facing downward angle hitting the shoe strictly below y = 1.02 m (never intersecting the torso above +1.10 m!)
-    pickCam.position.copy(shoeAim!).addScaledVector(shoeNorm!, 2.4).add(new THREE.Vector3(0, 1.2, 0));
+    // Steep downward angle hitting the bottom sole triangle so shoe leads stone paving by strictly 0.008–0.04 m
+    // (directly distinguishing 5 mm lead epsilon from the old 50 mm tolerance while still staying below +1.10 m floodwater!)
+    pickCam.position.copy(shoeAim!).addScaledVector(shoeNorm!, 0.25).add(new THREE.Vector3(0, 4.2, 0));
     pickCam.lookAt(shoeAim!);
     pickCam.updateMatrixWorld(true);
     const ndcShoe = shoeAim!.clone().project(pickCam);
     const sxShoe = (ndcShoe.x * 0.5 + 0.5) * 2560;
     const syShoe = (-ndcShoe.y * 0.5 + 0.5) * 1440;
-    // Dry tide (0.35 m): visible shoe ~2 cm in front of stone paving picks cleanly (5 mm lead epsilon)!
     waterMeshObj.position.y = 0.35;
     waterMeshObj.updateMatrixWorld(true);
+    rcStatic.setFromCamera(new THREE.Vector2(ndcShoe.x, ndcShoe.y), pickCam);
+    const shoeRayHits = rcStatic.intersectObject(pMesh, false);
+    const paveRayHits = rcStatic.intersectObjects(pickWorld.occluders, true);
+    expect(shoeRayHits.length).toBeGreaterThan(0);
+    expect(paveRayHits.length).toBeGreaterThan(0);
+    const shoeLeadM = paveRayHits[0].distance - shoeRayHits[0].distance;
+    expect(shoeLeadM, 'dry-shoe fixture lead sits strictly inside (0.008, 0.045) m so 50 mm epsilon fails').toBeGreaterThan(0.008);
+    expect(shoeLeadM, 'dry-shoe fixture lead sits strictly inside (0.008, 0.045) m so 50 mm epsilon fails').toBeLessThan(0.045);
     const dryPick = pickEntity(sim, pickCam, sxShoe, syShoe, 2560, 1440, pickWorld.occluders, vesselLayer.group, peopleLayer.group);
-    expect(dryPick?.kind, 'visible shoe near paving picks cleanly at 5 mm lead epsilon (Round 11)').toBe('person');
+    expect(dryPick?.kind, 'visible shoe leading paving by < 4.5 cm picks cleanly at 5 mm lead epsilon (Round 12)').toBe('person');
     expect(dryPick?.id).toBe(subPerson.id);
     // Flooded Acqua Alta tide (+1.10 m): submerged shoe beneath opaque floodwater MUST be occluded!
     waterMeshObj.position.y = 1.10;
@@ -2103,6 +2279,37 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       pickEntity(sim, pickCam, sxShoe, syShoe, 2560, 1440, pickWorld.occluders, vesselLayer.group, peopleLayer.group),
       'submerged shoe beneath opaque floodwater is occluded (Round 11)',
     ).toBeNull();
+    waterMeshObj.position.y = 0.35;
+    waterMeshObj.updateMatrixWorld(true);
+
+    // Round 12 Finding 4: Open-water vessel click in Salute preset (1126, 332) where a submerged embankment sits
+    // behind opaque water MUST select ACTV 2-03 (vessel 13), while an exposed above-water embankment still returns null!
+    const salSim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - 720 });
+    salSim.warmUp(719);
+    const salVLayer = new VesselLayer(models);
+    const salPLayer = new PeopleLayer(models, layout);
+    salPLayer.update(salSim.people.people, 0, salSim.tide.passerelleDeployed, 1);
+    salVLayer.capturePrev(salSim.marine.vessels);
+    salPLayer.capturePrev();
+    salSim.step();
+    salVLayer.update(salSim.marine.vessels, salSim.tide.lagoonLevelM, 0, 0.5, 0, 0, undefined, 0.5);
+    salPLayer.update(salSim.people.people, 0.5, salSim.tide.passerelleDeployed, 0.5);
+    waterMeshObj.position.y = salSim.tide.lagoonLevelM;
+    waterMeshObj.updateMatrixWorld(true);
+    const salView = presetById('salute').view;
+    const salCam = new THREE.PerspectiveCamera(42, 1920 / 1080, 3.0, 20_000);
+    const salTilt = (salView.tilt * Math.PI) / 180;
+    const salBear = (salView.bearing * Math.PI) / 180;
+    const salH = salView.distance * Math.cos(salTilt);
+    const salZ = salView.distance * Math.sin(salTilt);
+    salCam.position.set(salView.x - Math.sin(salBear) * salH, Math.max(3, (salView.h ?? 0) + salZ), -(salView.y - Math.cos(salBear) * salH));
+    salCam.lookAt(salView.x, salView.h ?? 0, -salView.y);
+    salCam.updateMatrixWorld(true);
+    const salPick = pickEntity(salSim, salCam, 1126, 332, 1920, 1080, pickWorld.occluders, salVLayer.group, salPLayer.group);
+    expect(salPick, 'open-water Salute click (1126, 332) selects ACTV 2-03 despite submerged embankment behind water (Round 12)').toEqual({
+      kind: 'vessel',
+      id: 13,
+    });
     waterMeshObj.position.y = 0.35;
     waterMeshObj.updateMatrixWorld(true);
 
