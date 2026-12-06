@@ -1640,7 +1640,7 @@ export class PeopleLayer {
       let drawGaitScale = entry.gaitScale;
 
       const stepDist = entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
-      const canInterp = entry.hasPrev && clampedAlpha < 0.9999 && stepDist > 0.005 && stepDist <= 4.5;
+      const canInterp = entry.hasPrev && clampedAlpha < 1 && stepDist > 0.005 && stepDist <= 4.5;
       if (canInterp) {
         const ix = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
         const iy = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;

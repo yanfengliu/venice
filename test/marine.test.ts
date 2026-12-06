@@ -1066,7 +1066,6 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       }
       curSpdSim.step();
       const [cx, cy] = curSpdSim.tide.currentVector();
-      const curMag = Math.hypot(cx, cy);
       const tickShelter = (curSpdSim.marine as unknown as { tickShelter: Float64Array }).tickShelter;
       const tickWidth = (curSpdSim.marine as unknown as { tickEdgeWidth: Float64Array }).tickEdgeWidth;
       for (let i = 0; i < curSpdSim.marine.vessels.length; i += 1) {
@@ -1080,7 +1079,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
           continue;
         }
         const shelter = tickShelter[i];
-        const curTrack = curMag > 0.01 ? ((cx * dx + cy * dy) / d) * shelter : 0;
+        const curTrack = ((cx * dx + cy * dy) / d) * shelter;
         const spec = specFor(v.kind);
         const expW = Math.min(spec.maxSpeedMs, Math.max(0, d - curTrack));
         if (preDockOrMerge[i] && Math.abs(curTrack) > 0.01) tidalDockMergeCount += 1;

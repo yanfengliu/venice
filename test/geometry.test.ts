@@ -1998,6 +1998,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
               : [
                   [0.249999, 0.250001],
                   [0.499999, 0.500001],
+                  [0.999899, 0.999901],
                 ];
       for (const [a0, a1] of microPairs) {
         appOpenPl.update(appOpenSim.people.people, sec + a0, appOpenSim.tide.passerelleDeployed, a0);

@@ -7014,8 +7014,7 @@ export class MarineSim {
       v.groundSpeedMs = dt > 0 ? moved / dt : 0;
       const shelter = this.tickShelter[i];
       const curHead = curMag > 0.01 ? (currentVec[0] * Math.cos(v.heading) + currentVec[1] * Math.sin(v.heading)) * shelter : 0;
-      const curTrack =
-        moved > 1e-6 && curMag > 0.01 ? ((currentVec[0] * dx + currentVec[1] * dy) / moved) * shelter : curHead;
+      const curTrack = moved > 1e-6 ? ((currentVec[0] * dx + currentVec[1] * dy) / moved) * shelter : 0;
       if (v.groundSpeedMs < 0.05) {
         const clampedStill = Math.min(v.waterSpeedMs, Math.abs(curHead));
         this.internalWaterSpeed[i] = clampedStill;
