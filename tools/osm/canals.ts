@@ -1154,20 +1154,20 @@ export function buildCanals(
     }
   }
 
-  const nearestCanalNode = (pt: Vec2, preferWide = false): number => {
-    const wideNodes = new Set<number>();
-    if (preferWide) {
-      for (const e of keptEdges) {
-        if (e.kind === 'grand' || e.kind === 'giudecca' || e.kind === 'main' || e.kind === 'lagoon') {
-          wideNodes.add(e.a);
-          wideNodes.add(e.b);
-        }
+  const nearestCanalNode = (pt: Vec2, preferWide = false, minExitClearance = 0): number => {
+    const eligibleNodes = new Set<number>();
+    for (const e of keptEdges) {
+      if (minExitClearance > 0 && e.clearance < minExitClearance) continue;
+      if (preferWide && !(e.kind === 'grand' || e.kind === 'giudecca' || e.kind === 'main' || e.kind === 'lagoon')) {
+        continue;
       }
+      eligibleNodes.add(e.a);
+      eligibleNodes.add(e.b);
     }
     let best = 0;
     let bestD = Infinity;
     for (const n of keptNodes) {
-      if (preferWide && wideNodes.size && !wideNodes.has(n.id)) continue;
+      if ((preferWide || minExitClearance > 0) && eligibleNodes.size && !eligibleNodes.has(n.id)) continue;
       const d = Math.hypot(n.x - pt[0], n.y - pt[1]);
       if (d < bestD) {
         bestD = d;
@@ -1505,7 +1505,9 @@ export function buildCanals(
   ];
 
   const stazi: Stazio[] = staziSpecs.map((s) => {
-    const canalNode = nearestCanalNode(s.pt, false);
+    // Require wide navigable basin + >= 2.35 m exit bridge clearance for gondola stazi so all moored gondolas
+    // have verified open-basin single-row berth slots and unobstructed exits at all normal tides (F0)
+    const canalNode = nearestCanalNode(s.pt, s.kind === 'gondola', s.kind === 'gondola' ? 2.35 : 0);
     const pairCanalNode = s.pairPt ? nearestCanalNode(s.pairPt, true) : undefined;
     const cn = keptNodes[canalNode];
     // Place every stazio marker strictly in open water beside its canalNode (<= 14 m, clear of buildings, F0/F32)
@@ -1557,6 +1559,39 @@ export function buildCanals(
   });
 
   // ---- Iconic Venetian Bricole (oak lagoon channel markers) & Pali da Casada --------------
+  // Strictly keep every channel marker & mooring pole in open water AND outside all navigable canal
+  // travel lanes, berths, piers, wharves, stazi and bridges so 0 vessels ever collide with poles (F0)!
+  const isPoleClear = (px: number, py: number, poleRadius: number): boolean => {
+    if (!isOpenWater(px, py, poleRadius + 0.6)) return false;
+    for (const p of piers) if (Math.hypot(px - p.x, py - p.y) < 34) return false;
+    for (const w of wharves) if (Math.hypot(px - w.x, py - w.y) < 36) return false;
+    for (const st of stazi) if (Math.hypot(px - st.x, py - st.y) < 26) return false;
+    for (const br of streets.bridges) {
+      const bdx = br.x1 - br.x0;
+      const bdy = br.y1 - br.y0;
+      const bl2 = bdx * bdx + bdy * bdy;
+      const u = bl2 > 0 ? Math.max(0, Math.min(1, ((px - br.x0) * bdx + (py - br.y0) * bdy) / bl2)) : 0;
+      if (Math.hypot(px - (br.x0 + bdx * u), py - (br.y0 + bdy * u)) < br.width * 0.5 + 6) return false;
+    }
+    for (const e of keptEdges) {
+      const off = e.kind === 'rio' || e.width < 18.5 ? 0 : Math.min(8.5, e.width * 0.5 * CONFIG.marine.laneOffsetFraction);
+      // Reserve full fairway + widest vessel half-length sweep clearance around every canal edge
+      const pad = Math.max(off + 14.5, e.width * 0.5 + 4.5, 16.5) + poleRadius;
+      for (let k = 0; k < e.pts.length - 2; k += 2) {
+        const x0 = e.pts[k];
+        const y0 = e.pts[k + 1];
+        const x1 = e.pts[k + 2];
+        const y1 = e.pts[k + 3];
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const l2 = dx * dx + dy * dy;
+        const u = l2 > 0 ? Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / l2)) : 0;
+        if (Math.hypot(px - (x0 + dx * u), py - (y0 + dy * u)) < pad) return false;
+      }
+    }
+    return true;
+  };
+
   const bricole: number[] = [];
   for (let i = 1; i < giudeccaSpine.length; i += 1) {
     const a = giudeccaSpine[i - 1];
@@ -1569,7 +1604,11 @@ export function buildCanals(
       const t = (s + 0.5) / steps;
       const cx = a[0] + (b[0] - a[0]) * t;
       const cy = a[1] + (b[1] - a[1]) * t;
-      bricole.push(round1(cx + nx * 62), round1(cy + ny * 62), round1(cx - nx * 62), round1(cy - ny * 62));
+      for (const side of [62, -62]) {
+        const bx = round1(cx + nx * side);
+        const by = round1(cy + ny * side);
+        if (isPoleClear(bx, by, 1.0)) bricole.push(bx, by);
+      }
     }
   }
   // Lagoon channels north & east
@@ -1584,11 +1623,13 @@ export function buildCanals(
       const t = (s + 0.5) / steps;
       const cx = a[0] + (b[0] - a[0]) * t;
       const cy = a[1] + (b[1] - a[1]) * t;
-      bricole.push(round1(cx + nx * 36), round1(cy + ny * 36));
+      const bx = round1(cx + nx * 36);
+      const by = round1(cy + ny * 36);
+      if (isPoleClear(bx, by, 1.0)) bricole.push(bx, by);
     }
   }
 
-  // Painted mooring poles along both edges of the Grand Canal
+  // Painted mooring poles hugging both embankments of the Grand Canal (strictly clear of travel lanes & berths!)
   const mooringPoles: number[] = [];
   for (let i = 1; i < grandCanalSpine.length - 3; i += 1) {
     const a = grandCanalSpine[i - 1];
@@ -1601,7 +1642,15 @@ export function buildCanals(
       const t = (k + 0.5) / count;
       const cx = a[0] + (b[0] - a[0]) * t;
       const cy = a[1] + (b[1] - a[1]) * t;
-      mooringPoles.push(round1(cx + nx * 19), round1(cy + ny * 19), round1(cx - nx * 19), round1(cy - ny * 19));
+      for (const side of [1, -1]) {
+        // Place pole ~1.6 m off the stone embankment where open water meets quay (never out in the lane!)
+        const dBank = rayWaterDist(cx, cy, nx * side, ny * side, 48, 0.5);
+        if (dBank < 18 || dBank >= 47.5) continue;
+        const off = dBank - 1.6;
+        const px = round1(cx + nx * side * off);
+        const py = round1(cy + ny * side * off);
+        if (isPoleClear(px, py, 0.4)) mooringPoles.push(px, py);
+      }
     }
   }
 

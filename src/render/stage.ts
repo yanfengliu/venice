@@ -257,7 +257,7 @@ export class Stage {
     tmpCaigoAdd.set(0.45, 0.49, 0.52).multiplyScalar(this.haze * this.day * 0.42);
     u.skyAdd.value.copy(tmpNightZenith).add(tmpCaigoAdd);
 
-    // Directional sun / moon light — refresh shadow map when camera/sun moves or every 3rd frame (20 Hz dynamic boat shadows)
+    // Directional sun / moon light — refresh shadow map immediately on camera/sun movement, or every 20th frame (3 Hz) when stationary
     const sunSpan = THREE.MathUtils.clamp(distance * 1.15, 240, 2100);
     const spanChanged = !(Math.abs(sunSpan - this.lastShadowSpan) < 2.0);
     if (spanChanged) {

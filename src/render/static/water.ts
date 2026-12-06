@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import type { TideSim } from '../../sim/water/tide.ts';
 
-export const MAX_WAKES = 48;
+export const MAX_WAKES = 84;
 
 export interface WakeEmitter {
   x: number;
@@ -152,7 +152,7 @@ const FRAG = /* glsl */ `
       float f5 = 0.96;
       vec2 p5 = (R4 * p) * f5 - driftA * t * 1.15 + vec2(t * 0.78, t * 0.54);
       vec3 n5 = noise2D(p5);
-      float w5 = smoothstep(900.0, 620.0, camDist);
+      float w5 = 1.0 - smoothstep(620.0, 900.0, camDist);
       float a5 = (0.11 * w5) / (1.0 + camDist * f5 * 0.0055);
       grad += (transpose(R4) * n5.yz) * (f5 * a5);
       hSum += n5.x * (0.08 * w5);
@@ -162,7 +162,7 @@ const FRAG = /* glsl */ `
         float f6 = 2.35;
         vec2 p6 = (R5 * p) * f6 + driftB * t * 1.85 + vec2(-t * 1.12, -t * 0.89);
         vec3 n6 = noise2D(p6);
-        float w6 = smoothstep(320.0, 210.0, camDist);
+        float w6 = 1.0 - smoothstep(210.0, 320.0, camDist);
         float a6 = (0.065 * w6) / (1.0 + camDist * f6 * 0.0085);
         grad += (transpose(R5) * n6.yz) * (f6 * a6);
         foamBase = mix(foamBase, n6.x, 0.35 * w6);
@@ -213,9 +213,11 @@ const FRAG = /* glsl */ `
           // Diverging Kelvin V-arms at half-angle arctan(0.355) ~= 19.5 deg, perturbed organically
           float armWobble = (foamNoise - 0.5) * (0.4 + along * 0.04);
           float armOffset = 1.15 + max(0.0, along) * 0.355 + armWobble;
-          float armBand = exp(-pow((across - armOffset) / max(1.05, 0.85 + along * 0.05), 2.0));
+          float dArm = (across - armOffset) / max(1.05, 0.85 + along * 0.05);
+          float armBand = exp(-dArm * dArm);
           // Turbulent frothy propeller wash astern broken into lacy bubbles
-          float sternWash = exp(-pow(across / max(1.3, wk.z * 0.15), 2.0)) * exp(-max(0.0, along) / max(4.2, wk.z * 0.95));
+          float dWash = across / max(1.3, wk.z * 0.15);
+          float sternWash = exp(-dWash * dWash) * exp(-max(0.0, along) / max(4.2, wk.z * 0.95));
           float lacyBreak = smoothstep(0.22, 0.78, foamNoise * 0.78 + decay * 0.45);
           float pattern = (armBand * 0.82 + sternWash * 0.74) * decay * wk.w;
           foam += pattern * (0.38 + 0.52 * lacyBreak);

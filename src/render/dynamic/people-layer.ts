@@ -37,10 +37,12 @@ interface CachedPose {
   rx: number;
   ry: number;
   rz: number;
+  shZ: number;
   cx: number;
   cy: number;
   cz: number;
   ch: number;
+  cPitch: number;
   seenTick: number;
 }
 
@@ -108,6 +110,7 @@ interface BridgeRect {
   halfW: number;
   baseZ: number;
   arch: number;
+  segs: number;
   minX: number;
   maxX: number;
   minY: number;
@@ -148,7 +151,9 @@ function contactShadowTexture(): THREE.DataTexture {
 const mat4 = new THREE.Matrix4();
 const pos = new THREE.Vector3();
 const quat = new THREE.Quaternion();
+const pitchQuat = new THREE.Quaternion();
 const yAxis = new THREE.Vector3(0, 1, 0);
+const xAxis = new THREE.Vector3(1, 0, 0);
 const scale = new THREE.Vector3(1, 1, 1);
 const col = new THREE.Color();
 
@@ -167,9 +172,12 @@ export class PeopleLayer {
   private readonly passerellaSegs: [number, number, number, number][] = [];
   /** Exact deduplicated local-space XYZ triples `[lx0, minLy0, lz0, ...]` of every low shoe & wheel vertex (F32). */
   private readonly shoeVerts: number[] = [];
+  private readonly soleVerts: number[] = [];
   private readonly cartVerts: number[] = [];
+  private readonly wheelVerts: number[] = [];
   /** Exact pose cache keyed by person id so stationary/same-tick frames skip polygon queries (R22). */
   private readonly poseCache = new Map<number, CachedPose>();
+  private lastPasserelleDeployed = false;
   private frameTick = 0;
 
   constructor(models: Models, layout?: Layout) {
@@ -227,6 +235,13 @@ export class PeopleLayer {
         if (len < 1) continue;
         const halfW = br.width * 0.5;
         const baseZ = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
+        // Exact rendered segment count matching src/render/static/bridges.ts:323-328 (F32)
+        const segs =
+          br.style === 'rialto'
+            ? 16
+            : br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione'
+              ? 12
+              : 6;
         addBoxToGrid(this.bridgeGrid, {
           x0: br.x0,
           y0: br.y0,
@@ -236,22 +251,29 @@ export class PeopleLayer {
           halfW,
           baseZ,
           arch: br.arch,
+          segs,
           minX: Math.min(br.x0, br.x1) - halfW,
           maxX: Math.max(br.x0, br.x1) + halfW,
           minY: Math.min(br.y0, br.y1) - halfW,
           maxY: Math.max(br.y0, br.y1) + halfW,
         });
       }
-      const sn = layout.streets.nodes;
-      for (const e of layout.streets.edges) {
-        if (!e.passerella) continue;
-        this.passerellaSegs.push([sn[e.a * 3], sn[e.a * 3 + 1], sn[e.b * 3], sn[e.b * 3 + 1]]);
+      // Exact rendered Acqua Alta timber passerelle polylines matching src/render/static/ground.ts:327 (1.85 m wide, +1.48 m deck)
+      for (const line of layout.land.passerelle) {
+        for (let k = 0; k < line.length - 2; k += 2) {
+          this.passerellaSegs.push([line[k], line[k + 1], line[k + 2], line[k + 3]]);
+        }
       }
     }
     const personModel = models.get('venice-person');
     if (personModel) {
       const pPos = personModel.geometry.getAttribute('position');
       if (pPos && pPos.count > 0) {
+        let minSoleY = Infinity;
+        for (let i = 0; i < pPos.count; i += 1) {
+          const vy = pPos.getY(i);
+          if (vy < minSoleY) minSoleY = vy;
+        }
         const minYByXZ = new Map<string, [number, number, number]>();
         const yCap = personModel.info.box[1] + 0.4;
         for (let i = 0; i < pPos.count; i += 1) {
@@ -263,7 +285,10 @@ export class PeopleLayer {
           const prev = minYByXZ.get(k);
           if (!prev || vy < prev[1]) minYByXZ.set(k, [vx, vy, vz]);
         }
-        for (const [vx, vy, vz] of minYByXZ.values()) this.shoeVerts.push(vx, vy, vz);
+        for (const [vx, vy, vz] of minYByXZ.values()) {
+          this.shoeVerts.push(vx, vy, vz);
+          if (vy <= minSoleY + 0.04) this.soleVerts.push(vx, vy, vz);
+        }
       }
       const mesh = new THREE.InstancedMesh(personModel.geometry, paintedSlotMaterial(2), this.maxPeople);
       mesh.name = 'venice-crowd';
@@ -302,6 +327,11 @@ export class PeopleLayer {
     if (cartModel) {
       const cPos = cartModel.geometry.getAttribute('position');
       if (cPos && cPos.count > 0) {
+        let minWheelY = Infinity;
+        for (let i = 0; i < cPos.count; i += 1) {
+          const vy = cPos.getY(i);
+          if (vy < minWheelY) minWheelY = vy;
+        }
         const minYByXZ = new Map<string, [number, number, number]>();
         const yCap = cartModel.info.box[1] + 0.45;
         for (let i = 0; i < cPos.count; i += 1) {
@@ -313,7 +343,10 @@ export class PeopleLayer {
           const prev = minYByXZ.get(k);
           if (!prev || vy < prev[1]) minYByXZ.set(k, [vx, vy, vz]);
         }
-        for (const [vx, vy, vz] of minYByXZ.values()) this.cartVerts.push(vx, vy, vz);
+        for (const [vx, vy, vz] of minYByXZ.values()) {
+          this.cartVerts.push(vx, vy, vz);
+          if (vy <= minWheelY + 0.04) this.wheelVerts.push(vx, vy, vz);
+        }
       }
       const mesh = new THREE.InstancedMesh(cartModel.geometry, flatModelMaterial(), this.maxCarts);
       mesh.name = 'venice-handcarts';
@@ -387,40 +420,65 @@ export class PeopleLayer {
     return true;
   }
 
+  /** Exact rendered walkable elevation at `(x, y)`: piecewise-linear bridge deck -> deployed passerella -> stone (F32). */
+  private surfaceAt(x: number, y: number, passerelleDeployed: boolean): number {
+    const d = this.deckZAt(x, y);
+    if (d > -Infinity) return d;
+    if (passerelleDeployed && this.isOnPasserella(x, y)) return 1.48;
+    return elevationAt(x, y);
+  }
+
   /** Verify center AND every single decoded low shoe/wheel vertex sits strictly on solid stone or a rendered bridge deck
-   *  with vertically coherent support (never letting a grazing toe lift an off-bridge walker onto a high bridge deck, F32). */
+   *  with tight vertical coherence across all low vertices (<= maxSpread m, never straddling a bridge-end cliff, F32). */
   private isModelSupported(
     rx: number,
     ry: number,
     heading: number,
     s: number,
     verts: readonly number[],
+    contactVerts: readonly number[],
+    passerelleDeployed: boolean,
+    maxSpread = 0.11,
+    pitch = 0,
   ): boolean {
     if (!this.hasSupportIndex) return true;
     if (!this.isSupportedPoint(rx, ry)) return false;
-    const centerDeck = this.deckZAt(rx, ry);
-    const groundZ = centerDeck === -Infinity ? elevationAt(rx, ry) : centerDeck;
     const theta = heading + Math.PI / 2;
     const cT = Math.cos(theta);
     const sT = Math.sin(theta);
-    // Matches Three.js setFromAxisAngle(Y, theta) mapped from (wx, y, -wy):
-    // worldX = rx + (lx*cos(theta) + lz*sin(theta))*s, worldY = ry + (lx*sin(theta) - lz*cos(theta))*s
+    const cP = Math.cos(pitch);
+    const sP = Math.sin(pitch);
+    // 1. Verify EVERY low model vertex sits horizontally on solid stone or bridge deck
     for (let i = 0; i < verts.length; i += 3) {
-      const lx = verts[i] * s;
-      const ly = verts[i + 1] * s;
-      const lz = verts[i + 2] * s;
-      const vx = rx + lx * cT + lz * sT;
-      const vy = ry + lx * sT - lz * cT;
+      const lx0 = verts[i] * s;
+      const ly0 = verts[i + 1] * s;
+      const lz0 = verts[i + 2] * s;
+      const lz = ly0 * sP + lz0 * cP;
+      const vx = rx + lx0 * cT + lz * sT;
+      const vy = ry + lx0 * sT - lz * cT;
       if (!this.isSupportedPoint(vx, vy)) return false;
-      if (centerDeck === -Infinity) {
-        const vd = this.deckZAt(vx, vy);
-        if (vd > -Infinity && vd - ly > groundZ + 0.15) return false;
-      }
     }
-    return true;
+    // 2. Verify vertical coherence strictly across bottom-most sole/wheel contact vertices (never mixing shins/handles!)
+    const check = contactVerts.length > 0 ? contactVerts : verts;
+    let minReq = Infinity;
+    let maxReq = -Infinity;
+    for (let i = 0; i < check.length; i += 3) {
+      const lx0 = check[i] * s;
+      const ly0 = check[i + 1] * s;
+      const lz0 = check[i + 2] * s;
+      const ly = ly0 * cP - lz0 * sP;
+      const lz = ly0 * sP + lz0 * cP;
+      const vx = rx + lx0 * cT + lz * sT;
+      const vy = ry + lx0 * sT - lz * cT;
+      const surf = this.surfaceAt(vx, vy, passerelleDeployed);
+      const req = surf - ly;
+      if (req < minReq) minReq = req;
+      if (req > maxReq) maxReq = req;
+    }
+    return maxReq - minReq <= maxSpread;
   }
 
-  /** Exact rendered bridge deck top elevation at `(x, y)`, or `-Infinity` if outside all bridge decks (F32). */
+  /** Exact piecewise-linear rendered bridge deck top elevation at `(x, y)` matching bridges.ts triangles (F32). */
   private deckZAt(x: number, y: number): number {
     if (!this.hasSupportIndex) return -Infinity;
     const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
@@ -429,13 +487,18 @@ export class PeopleLayer {
     let best = -Infinity;
     for (let i = 0; i < bList.length; i += 1) {
       const br = bList[i];
-      if (x < br.minX - 0.001 || x > br.maxX + 0.001 || y < br.minY - 0.001 || y > br.maxY + 0.001) continue;
+      if (x < br.minX || x > br.maxX || y < br.minY || y > br.maxY) continue;
       const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
-      if (proj < -0.001 || proj > br.len + 0.001) continue;
+      if (proj < 0 || proj > br.len) continue;
       const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
-      if (perp <= br.halfW + 0.001) {
+      if (perp <= br.halfW) {
         const u = Math.max(0, Math.min(1, proj / br.len));
-        const z = br.baseZ + 0.25 + bridgeArchOffset(u, br.arch);
+        const segF = u * br.segs;
+        const i0 = Math.min(br.segs - 1, Math.floor(segF));
+        const frac = segF - i0;
+        const z0 = br.baseZ + 0.25 + bridgeArchOffset(i0 / br.segs, br.arch);
+        const z1 = br.baseZ + 0.25 + bridgeArchOffset((i0 + 1) / br.segs, br.arch);
+        const z = z0 + (z1 - z0) * frac;
         if (z > best) best = z;
       }
     }
@@ -451,13 +514,14 @@ export class PeopleLayer {
       const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
       const px = ax + dx * t - x;
       const py = ay + dy * t - y;
-      if (px * px + py * py <= 2.4 * 2.4) return true;
+      // Rendered passerelle ribbon is 1.85 m wide (half-width 0.925 m)
+      if (px * px + py * py <= 1.05 * 1.05) return true;
     }
     return false;
   }
 
-  /** Compute vertical support height across center and ALL low shoe/wheel vertices so laterally shifted people
-   *  and pushed handcarts ALWAYS rest strictly on top of rendered bridge decks or bare stone without floating (F32). */
+  /** Compute exact non-penetrating base elevation across ALL decoded low shoe/wheel vertices on the rendered
+   *  piecewise-linear bridge deck, deployed Acqua Alta passerella, or bare stone (F32). */
   private surfaceZForModel(
     wx: number,
     wy: number,
@@ -465,37 +529,48 @@ export class PeopleLayer {
     s: number,
     verts: readonly number[],
     fallbackZ: number,
+    passerelleDeployed: boolean,
+    pitch = 0,
   ): number {
     if (!this.hasSupportIndex) return fallbackZ;
-    const centerDeck = this.deckZAt(wx, wy);
-    let bestDeck = -Infinity;
+    let bestBase = -Infinity;
     const theta = heading + Math.PI / 2;
     const cT = Math.cos(theta);
     const sT = Math.sin(theta);
+    const cP = Math.cos(pitch);
+    const sP = Math.sin(pitch);
     for (let i = 0; i < verts.length; i += 3) {
-      const lx = verts[i] * s;
-      const ly = verts[i + 1] * s;
-      const lz = verts[i + 2] * s;
-      const d = this.deckZAt(wx + lx * cT + lz * sT, wy + lx * sT - lz * cT);
-      if (d > -Infinity) {
-        const reqBase = d - ly;
-        if (reqBase > bestDeck) bestDeck = reqBase;
-      }
+      const lx0 = verts[i] * s;
+      const ly0 = verts[i + 1] * s;
+      const lz0 = verts[i + 2] * s;
+      const ly = ly0 * cP - lz0 * sP;
+      const lz = ly0 * sP + lz0 * cP;
+      const vx = wx + lx0 * cT + lz * sT;
+      const vy = wy + lx0 * sT - lz * cT;
+      const reqBase = this.surfaceAt(vx, vy, passerelleDeployed) - ly;
+      if (reqBase > bestBase) bestBase = reqBase;
     }
-    if (bestDeck > -Infinity) {
-      // Exact minimum non-penetrating elevation: lowest touching wheel/sole rests flush on the deck while
-      // never sinking below bare pavement beneath the model origin when straddling a bridge approach (F32).
-      return Math.max(bestDeck, elevationAt(wx, wy));
-    }
-    if (centerDeck > -Infinity) return centerDeck;
-    // Preserve Acqua Alta timber passerella height (+1.48 m) ONLY when actually over a passerella plank
-    if (Math.abs(fallbackZ - 1.48) < 0.05 && this.isOnPasserella(wx, wy)) return fallbackZ;
-    // Otherwise seat directly on bare stone pavement so carts/walkers never inherit a bridge ramp elevation and float!
-    return elevationAt(wx, wy);
+    return bestBase > -Infinity ? bestBase : this.surfaceAt(wx, wy, passerelleDeployed);
   }
 
-  update(people: readonly Person[], animSeconds: number): void {
+  /** Estimate longitudinal slope pitch (rad) so a pushed handcart hugs sloped Venetian bridge decks cleanly (F32). */
+  private cartPitchAt(cx: number, cy: number, heading: number, passerelleDeployed: boolean): number {
+    const fdx = Math.cos(heading) * 0.55;
+    const fdy = Math.sin(heading) * 0.55;
+    const zF = this.surfaceAt(cx + fdx, cy + fdy, passerelleDeployed);
+    const zB = this.surfaceAt(cx - fdx, cy - fdy, passerelleDeployed);
+    const dz = zF - zB;
+    if (Math.abs(dz) < 0.015) return 0;
+    // In local space after Y rotation by heading + pi/2, +Z is forward (+cos h, +sin h); X rotation lifts +Z when pitch < 0!
+    return Math.max(-0.58, Math.min(0.58, -Math.atan2(dz, 1.1)));
+  }
+
+  update(people: readonly Person[], animSeconds: number, passerelleDeployed = false): void {
     if (!this.peopleMesh) return;
+    if (passerelleDeployed !== this.lastPasserelleDeployed) {
+      this.poseCache.clear();
+      this.lastPasserelleDeployed = passerelleDeployed;
+    }
     this.frameTick += 1;
     const tick = this.frameTick;
     let pCount = 0;
@@ -518,10 +593,12 @@ export class PeopleLayer {
       let rx = p.x;
       let ry = p.y;
       let rz = p.z;
+      let shZ = p.z;
       let cx = 0;
       let cy = 0;
       let cz = p.z;
       let ch = p.heading;
+      let cPitch = 0;
 
       const cached = this.poseCache.get(p.id);
       if (
@@ -537,84 +614,109 @@ export class PeopleLayer {
         rx = cached.rx;
         ry = cached.ry;
         rz = cached.rz;
+        shZ = cached.shZ;
         cx = cached.cx;
         cy = cached.cy;
         cz = cached.cz;
         ch = cached.ch;
+        cPitch = cached.cPitch;
         cached.seenTick = tick;
       } else {
         // Subtle lateral jitter so walking crowds spread across calle width, strictly clamped onto solid stone / bridges
-        // so neither the rendered center nor ANY decoded shoe-sole vertex EVER hangs over open canal water (F32)!
+        // so neither the rendered center nor ANY decoded shoe-sole vertex EVER hangs over water or straddles a step cliff (F32)!
         let supported = !this.hasSupportIndex;
         if (moving) {
           const laneOff = ((p.id % 5) - 2) * 0.42;
           const candX = p.x + Math.sin(p.heading) * laneOff;
           const candY = p.y - Math.cos(p.heading) * laneOff;
-          if (this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts)) {
+          if (this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10)) {
             rx = candX;
             ry = candY;
             supported = true;
           }
         }
-        if (!supported && !this.isModelSupported(rx, ry, p.heading, s, this.shoeVerts)) {
-          // Nudge rim-edge riders/walkers smoothly inland onto solid stone until EVERY decoded shoe vertex clears water
-          outer: for (const r of [0.18, 0.35, 0.55, 0.8, 1.1, 1.45, 1.85, 2.35, 2.9, 3.6]) {
-            for (let a = 0; a < 16; a += 1) {
-              const ang = (a / 16) * Math.PI * 2;
-              const nx = p.x + Math.cos(ang) * r;
-              const ny = p.y + Math.sin(ang) * r;
-              if (this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts)) {
-                rx = nx;
-                ry = ny;
-                break outer;
+        if (!supported && !this.isModelSupported(rx, ry, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10)) {
+          // Nudge bridge-end/rim-edge walkers smoothly onto level stone or coherent deck until ALL soles sit flush (<= 0.10 m spread)
+          outer: for (const spread of [0.10, 0.16]) {
+            for (const r of [0.18, 0.35, 0.55, 0.8, 1.1, 1.45, 1.85, 2.35, 2.9, 3.6]) {
+              for (let a = 0; a < 16; a += 1) {
+                const ang = (a / 16) * Math.PI * 2;
+                const nx = p.x + Math.cos(ang) * r;
+                const ny = p.y + Math.sin(ang) * r;
+                if (this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, spread)) {
+                  rx = nx;
+                  ry = ny;
+                  break outer;
+                }
               }
             }
           }
         }
-        rz = this.surfaceZForModel(rx, ry, p.heading, s, this.shoeVerts, p.z);
+        rz = this.surfaceZForModel(rx, ry, p.heading, s, this.shoeVerts, p.z, passerelleDeployed);
+        shZ = this.surfaceAt(rx, ry, passerelleDeployed);
         cz = rz;
         if (wantsCart) {
           const cs = 1.2;
           cx = rx + Math.cos(p.heading) * 1.15;
           cy = ry + Math.sin(p.heading) * 1.15;
           ch = p.heading;
-          if (this.hasSupportIndex && !this.isModelSupported(cx, cy, ch, cs, this.cartVerts)) {
+          cPitch = 0;
+          const tryCartPose = (tx: number, ty: number, th: number, spread: number): { ok: boolean; pitch: number } => {
+            if (this.isModelSupported(tx, ty, th, cs, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, 0)) {
+              return { ok: true, pitch: 0 };
+            }
+            const pt = this.cartPitchAt(tx, ty, th, passerelleDeployed);
+            if (Math.abs(pt) > 0.01 && this.isModelSupported(tx, ty, th, cs, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, pt)) {
+              return { ok: true, pitch: pt };
+            }
+            return { ok: false, pitch: 0 };
+          };
+          const initTry = this.hasSupportIndex ? tryCartPose(cx, cy, ch, 0.10) : { ok: true, pitch: 0 };
+          if (initTry.ok) {
+            cPitch = initTry.pitch;
+          } else {
             let placed = false;
             const headCands = [p.heading, p.heading + Math.PI * 0.5, p.heading + Math.PI * 0.25, p.heading - Math.PI * 0.25];
-            for (const ahead of [0.85, 0.55, 0.25, 0, -0.55]) {
-              const tx = rx + Math.cos(p.heading) * ahead;
-              const ty = ry + Math.sin(p.heading) * ahead;
-              for (const hCand of headCands) {
-                if (this.isModelSupported(tx, ty, hCand, cs, this.cartVerts)) {
-                  cx = tx;
-                  cy = ty;
-                  ch = hCand;
-                  placed = true;
-                  break;
+            for (const spread of [0.10, 0.16]) {
+              for (const ahead of [1.45, 0.85, 1.85, 0.55, 0.25, 0, -0.55, -1.15]) {
+                const tx = rx + Math.cos(p.heading) * ahead;
+                const ty = ry + Math.sin(p.heading) * ahead;
+                for (const hCand of headCands) {
+                  const res = tryCartPose(tx, ty, hCand, spread);
+                  if (res.ok) {
+                    cx = tx;
+                    cy = ty;
+                    ch = hCand;
+                    cPitch = res.pitch;
+                    placed = true;
+                    break;
+                  }
                 }
+                if (placed) break;
               }
               if (placed) break;
-            }
-            if (!placed) {
-              cartSearch: for (const r of [0.3, 0.6, 0.95, 1.35, 1.85, 2.45, 3.2]) {
+              cartSearch: for (const r of [0.35, 0.75, 1.2, 1.75, 2.35, 3.1, 4.0]) {
                 for (let a = 0; a < 16; a += 1) {
                   const ang = (a / 16) * Math.PI * 2;
                   const tx = rx + Math.cos(ang) * r;
                   const ty = ry + Math.sin(ang) * r;
                   for (const hCand of headCands) {
-                    if (this.isModelSupported(tx, ty, hCand, cs, this.cartVerts)) {
+                    const res = tryCartPose(tx, ty, hCand, spread);
+                    if (res.ok) {
                       cx = tx;
                       cy = ty;
                       ch = hCand;
+                      cPitch = res.pitch;
                       placed = true;
                       break cartSearch;
                     }
                   }
                 }
               }
+              if (placed) break;
             }
           }
-          cz = this.surfaceZForModel(cx, cy, ch, cs, this.cartVerts, rz);
+          cz = this.surfaceZForModel(cx, cy, ch, cs, this.cartVerts, rz, passerelleDeployed, cPitch);
         }
         if (cached) {
           cached.px = p.x;
@@ -627,10 +729,12 @@ export class PeopleLayer {
           cached.rx = rx;
           cached.ry = ry;
           cached.rz = rz;
+          cached.shZ = shZ;
           cached.cx = cx;
           cached.cy = cy;
           cached.cz = cz;
           cached.ch = ch;
+          cached.cPitch = cPitch;
           cached.seenTick = tick;
         } else {
           this.poseCache.set(p.id, {
@@ -644,10 +748,12 @@ export class PeopleLayer {
             rx,
             ry,
             rz,
+            shZ,
             cx,
             cy,
             cz,
             ch,
+            cPitch,
             seenTick: tick,
           });
         }
@@ -664,7 +770,7 @@ export class PeopleLayer {
       if (this.shadowMesh) {
         scale.set(s, 1, s);
         quat.identity();
-        pos.set(rx, rz + 0.032, -ry);
+        pos.set(rx, shZ + 0.028, -ry);
         mat4.compose(pos, quat, scale);
         this.shadowMesh.setMatrixAt(pCount, mat4);
       }
@@ -676,6 +782,10 @@ export class PeopleLayer {
         const cs = 1.2;
         scale.set(cs, cs, cs);
         quat.setFromAxisAngle(yAxis, ch + Math.PI / 2);
+        if (Math.abs(cPitch) > 0.001) {
+          pitchQuat.setFromAxisAngle(xAxis, cPitch);
+          quat.multiply(pitchQuat);
+        }
         pos.set(cx, cz, -cy);
         mat4.compose(pos, quat, scale);
         this.cartMesh.setMatrixAt(cCount, mat4);

@@ -152,8 +152,8 @@ function addArchedSpan(
     }
   }
 
-  // Bespoke Ponte di Rialto: twin colonnaded Istrian marble shop arcades with recessed arched
-  // bays, pitched terracotta-tiled arcade roofs, and iconic central double-arch triumphal pediment!
+  // Bespoke Ponte di Rialto: twin inclined colonnaded Istrian marble shop arcades seated solidly on the
+  // bridge arch at every column, sloped pitched terracotta arcade roofs, and central triumphal pediment!
   if (br.style === 'rialto') {
     const marble = rgb(0xeee7d9);
     const marbleShade = rgb(0xdad1c1);
@@ -163,48 +163,100 @@ function addArchedSpan(
     const mx = (br.x0 + br.x1) / 2;
     const my = (br.y0 + br.y1) / 2;
     const peakZ = baseZ + 0.25 + br.arch;
-    // Two parallel colonnaded shop rows along the inclined ramps
+    // Exact piecewise-linear bridge deck elevation matching the 16 rendered bridge segments above
+    const deckZAt = (t: number): number => {
+      const clamped = Math.max(0, Math.min(1, t));
+      const f = clamped * segments;
+      const i0 = Math.min(segments - 1, Math.floor(f));
+      const a = f - i0;
+      return archAt(i0 / segments) * (1 - a) + archAt((i0 + 1) / segments) * a;
+    };
+    const emitSlopedPrism = (
+      target: MeshBuilder,
+      tA: number,
+      tB: number,
+      ox: number,
+      oy: number,
+      halfW: number,
+      zBotA: number,
+      zTopA: number,
+      zBotB: number,
+      zTopB: number,
+      sideCol: RGB,
+      topCol: RGB,
+    ): void => {
+      const ax = br.x0 + dx * tA + ox;
+      const ay = br.y0 + dy * tA + oy;
+      const bx = br.x0 + dx * tB + ox;
+      const by = br.y0 + dy * tB + oy;
+      const lx = nx * halfW;
+      const ly = ny * halfW;
+      const wLen = Math.abs(tB - tA) * len;
+      // -n side face (outward normal -n)
+      target.quad(ax - lx, ay - ly, zBotA, bx - lx, by - ly, zBotB, bx - lx, by - ly, zTopB, ax - lx, ay - ly, zTopA, sideCol, 0, 0, wLen * 0.25, 1);
+      // +n side face (outward normal +n)
+      target.quad(bx + lx, by + ly, zBotB, ax + lx, ay + ly, zBotA, ax + lx, ay + ly, zTopA, bx + lx, by + ly, zTopB, sideCol, 0, 0, wLen * 0.25, 1);
+      // Top cap (+Z normal)
+      target.quad(ax - lx, ay - ly, zTopA, bx - lx, by - ly, zTopB, bx + lx, by + ly, zTopB, ax + lx, ay + ly, zTopA, topCol, 0, 0, wLen * 0.25, halfW * 0.5);
+      // End caps
+      target.quad(ax + lx, ay + ly, zBotA, ax - lx, ay - ly, zBotA, ax - lx, ay - ly, zTopA, ax + lx, ay + ly, zTopA, sideCol, 0, 0, halfW * 0.5, 1);
+      target.quad(bx - lx, by - ly, zBotB, bx + lx, by + ly, zBotB, bx + lx, by + ly, zTopB, bx - lx, by - ly, zTopB, sideCol, 0, 0, halfW * 0.5, 1);
+    };
+
+    // Two parallel colonnaded shop rows following the inclined stone ramps cleanly into the bridge deck
     for (const side of [-1, 1]) {
       const ox = nx * side * 3.8;
       const oy = ny * side * 3.8;
       for (let k = 0; k < 2; k += 1) {
-        const t = k === 0 ? 0.26 : 0.74;
-        const sx = br.x0 + dx * t + ox;
-        const sy = br.y0 + dy * t + oy;
-        const sz = archAt(t);
-        const wingL = len * 0.34;
-        // Recessed dark shop interior core framed by carved marble cornice & piers
-        builder.box(sx, sy, sz, sz + 3.8, wingL * 0.94, 2.35, heading, archDark, marbleShade);
-        // 7 carved Istrian marble arcade piers flanking the 6 vaulted shop openings
+        const tA = k === 0 ? 0.095 : 0.575;
+        const tB = k === 0 ? 0.425 : 0.905;
+        const zA = deckZAt(tA);
+        const zB = deckZAt(tB);
+        const wingL = (tB - tA) * len;
+        // Sloped recessed dark shop interior core seated 0.30 m into bridge deck
+        emitSlopedPrism(builder, tA, tB, ox, oy, 1.15, zA - 0.30, zA + 3.80, zB - 0.30, zB + 3.80, archDark, marbleShade);
+        // 7 carved Istrian marble arcade piers flanking the 6 vaulted shop openings — EVERY column base seated solidly at its own deckZAt(tp)!
         for (let p = 0; p <= 6; p += 1) {
-          const frac = (p / 6 - 0.5) * wingL * 0.96;
-          const px = sx + ux * frac;
-          const py = sy + uy * frac;
-          builder.box(px, py, sz, sz + 3.9, 0.62, 2.82, heading, marble, marble);
+          const frac = p / 6;
+          const tp = tA + frac * (tB - tA);
+          const px = br.x0 + dx * tp + ox;
+          const py = br.y0 + dy * tp + oy;
+          const colBaseZ = Math.min(deckZAt(tp - 0.35 / len), deckZAt(tp + 0.35 / len)) - 0.30;
+          const colTopZ = (zA + (zB - zA) * frac) + 3.92;
+          builder.box(px, py, colBaseZ, colTopZ, 0.62, 2.82, heading, marble, marble);
         }
-        // Continuous carved marble entablature cornice band above the arches
-        builder.box(sx, sy, sz + 3.7, sz + 4.45, wingL * 1.02, 2.95, heading, marble, marbleShade);
-        // Pitched Venetian terracotta tiled roof over each shop wing!
-        const cH = Math.cos(heading);
-        const sH = Math.sin(heading);
-        const rPt = (lx: number, ly: number): [number, number] => [sx + lx * cH - ly * sH, sy + lx * sH + ly * cH];
-        const rHL = wingL * 0.52;
+        // Continuous sloped carved marble entablature cornice band above the inclined arcade arches
+        emitSlopedPrism(builder, tA - 0.008, tB + 0.008, ox, oy, 1.48, zA + 3.70, zA + 4.45, zB + 3.70, zB + 4.45, marble, marbleShade);
+        // Sloped pitched Venetian terracotta tiled roof over each shop wing (outward normals!)
+        const tRa = tA - 0.012;
+        const tRb = tB + 0.012;
+        const eaveZa = zA + 4.42;
+        const eaveZb = zB + 4.42;
+        const ridgeZa = zA + 5.55;
+        const ridgeZb = zB + 5.55;
         const rHW = 1.62;
-        const eaveZ = sz + 4.42;
-        const ridgeZ = sz + 5.55;
-        const [a0x, a0y] = rPt(-rHL, -rHW);
-        const [a1x, a1y] = rPt(rHL, -rHW);
-        const [b0x, b0y] = rPt(-rHL, rHW);
-        const [b1x, b1y] = rPt(rHL, rHW);
-        const [r0x, r0y] = rPt(-rHL, 0);
-        const [r1x, r1y] = rPt(rHL, 0);
-        tileBuilder.quad(a0x, a0y, eaveZ, a1x, a1y, eaveZ, r1x, r1y, ridgeZ, r0x, r0y, ridgeZ, roofTile, 0, 0, wingL * 0.24, 0.55);
-        tileBuilder.quad(b1x, b1y, eaveZ, b0x, b0y, eaveZ, r0x, r0y, ridgeZ, r1x, r1y, ridgeZ, tint(roofTile, 0.94), 0, 0, wingL * 0.24, 0.55);
+        const a0x = br.x0 + dx * tRa + ox - nx * rHW;
+        const a0y = br.y0 + dy * tRa + oy - ny * rHW;
+        const a1x = br.x0 + dx * tRb + ox - nx * rHW;
+        const a1y = br.y0 + dy * tRb + oy - ny * rHW;
+        const b0x = br.x0 + dx * tRa + ox + nx * rHW;
+        const b0y = br.y0 + dy * tRa + oy + ny * rHW;
+        const b1x = br.x0 + dx * tRb + ox + nx * rHW;
+        const b1y = br.y0 + dy * tRb + oy + ny * rHW;
+        const r0x = br.x0 + dx * tRa + ox;
+        const r0y = br.y0 + dy * tRa + oy;
+        const r1x = br.x0 + dx * tRb + ox;
+        const r1y = br.y0 + dy * tRb + oy;
+        tileBuilder.quad(a0x, a0y, eaveZa, a1x, a1y, eaveZb, r1x, r1y, ridgeZb, r0x, r0y, ridgeZa, roofTile, 0, 0, wingL * 0.24, 0.55);
+        tileBuilder.quad(b1x, b1y, eaveZb, b0x, b0y, eaveZa, r0x, r0y, ridgeZa, r1x, r1y, ridgeZb, tint(roofTile, 0.94), 0, 0, wingL * 0.24, 0.55);
       }
-      // Central iconic triumphal portico at crown: dark central arch + twin marble piers + triangular pediment!
-      builder.box(mx + ox, my + oy, peakZ, peakZ + 5.8, 6.2, 2.55, heading, archDark, marbleShade);
+      // Central iconic triumphal portico at crown: seated cleanly down into crown deck!
+      const crownBaseZ = Math.min(deckZAt(0.43), deckZAt(0.57)) - 0.30;
+      builder.box(mx + ox, my + oy, crownBaseZ, peakZ + 5.8, 6.2, 2.55, heading, archDark, marbleShade);
       for (const pOff of [-3.2, 3.2]) {
-        builder.box(mx + ox + ux * pOff, my + oy + uy * pOff, peakZ, peakZ + 6.3, 1.35, 3.3, heading, marble, marble);
+        const tp = 0.5 + pOff / len;
+        const pBase = Math.min(deckZAt(tp - 0.7 / len), deckZAt(tp + 0.7 / len)) - 0.30;
+        builder.box(mx + ox + ux * pOff, my + oy + uy * pOff, pBase, peakZ + 6.3, 1.35, 3.3, heading, marble, marble);
       }
       builder.box(mx + ox, my + oy, peakZ + 5.5, peakZ + 6.55, 8.2, 3.5, heading, marble, marble);
       // Classical pediment gable & terracotta crown roof

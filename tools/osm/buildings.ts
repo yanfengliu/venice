@@ -280,10 +280,14 @@ export function buildBuildings(
     else east.push(entry);
   };
 
-  for (const w of osm.taggedWays('building')) {
-    if (!w.tags || w.tags.building === 'no' || w.tags.building === 'roof') continue;
-    const ring = osm.wayRing(w);
-    if (ring) pushPoly(ring, w.tags);
+  // Collect all way IDs that already participate as outer/inner members of a tagged building multipolygon
+  // relation so we NEVER emit a duplicate solid building polygon on top of a relation's open courtyard (F21)!
+  const relMemberWayIds = new Set<number>();
+  for (const r of osm.taggedRelations('building')) {
+    if (!r.tags || r.tags.building === 'no') continue;
+    for (const m of r.members) {
+      if (m.type === 'way') relMemberWayIds.add(m.ref);
+    }
   }
 
   for (const r of osm.taggedRelations('building')) {
@@ -292,6 +296,62 @@ export function buildBuildings(
       pushPoly(poly.outer, r.tags, poly.holes);
     }
   }
+
+  for (const w of osm.taggedWays('building')) {
+    if (!w.tags || w.tags.building === 'no' || w.tags.building === 'roof') continue;
+    if (relMemberWayIds.has(w.id)) continue;
+    const ring = osm.wayRing(w);
+    if (ring) pushPoly(ring, w.tags);
+  }
+
+  // Deduplicate any remaining standalone solid (hole-less) building polygon that completely covers
+  // another building's preserved courtyard hole (e.g. separately-mapped outer way duplicating a relation, F21)
+  const dropDuplicateOverCourtyard = (list: BuildingData[], allOwners: BuildingData[]): BuildingData[] => {
+    const holeOwners = allOwners.filter((o) => o.holes && o.holes.length > 0);
+    return list.filter((b) => {
+      if (b.holes && b.holes.length > 0) return true;
+      if (b.landmark) return true;
+      let bArea = 0;
+      for (let i = 0, j = b.poly.length - 2; i < b.poly.length; j = i, i += 2) {
+        bArea += b.poly[j] * b.poly[i + 1] - b.poly[i] * b.poly[j + 1];
+      }
+      bArea = Math.abs(bArea) * 0.5;
+      for (const o of holeOwners) {
+        if (o === b) continue;
+        for (const h of o.holes!) {
+          let hArea = 0;
+          let hx = 0;
+          let hy = 0;
+          for (let i = 0, j = h.length - 2; i < h.length; j = i, i += 2) {
+            hArea += h[j] * h[i + 1] - h[i] * h[j + 1];
+            hx += h[i];
+            hy += h[i + 1];
+          }
+          hArea = Math.abs(hArea) * 0.5;
+          hx /= h.length / 2;
+          hy /= h.length / 2;
+          // If a solid building contains the courtyard's centroid AND is larger than the courtyard itself
+          // (so it is NOT a small inner courtyard annex/pavilion), it is a duplicate outer footprint covering the courtyard!
+          if (bArea > hArea * 0.95 && pointInFlatRing(hx, hy, b.poly)) {
+            let coveredVerts = 0;
+            const hn = h.length / 2;
+            for (let k = 0; k < h.length; k += 2) {
+              if (pointInFlatRing(h[k], h[k + 1], b.poly)) coveredVerts += 1;
+            }
+            if (coveredVerts >= Math.ceil(hn * 0.6)) return false;
+          }
+        }
+      }
+      return true;
+    });
+  };
+  const combinedPre = [...west, ...east];
+  const keptWest = dropDuplicateOverCourtyard(west, combinedPre);
+  const keptEast = dropDuplicateOverCourtyard(east, combinedPre);
+  west.length = 0;
+  west.push(...keptWest);
+  east.length = 0;
+  east.push(...keptEast);
 
   // Guarantee Campanile di San Marco exists explicitly (sometimes mapped only as building:part or tower)
   if (!seenLandmarks.has('campanile-san-marco')) {

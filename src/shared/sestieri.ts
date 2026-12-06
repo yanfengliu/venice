@@ -87,8 +87,16 @@ export function elevationAt(x: number, y: number): number {
   const dRail = Math.hypot(x - SANTA_LUCIA_XY[0], y - SANTA_LUCIA_XY[1]);
 
   let elev = 1.22;
-  // Piazza San Marco bowl: real Venetian minimum around +0.82 m ZMPS
-  if (dSanMarco < 260) {
+  // Piazza San Marco bowl: real Venetian flat low basin (~0.81-0.83 m ZMPS across the entire Piazza floor
+  // from Ala Napoleonica to Basilica & Piazzetta) so Acqua Alta floods the whole piazza & marble grid below +0.85 m (F14)
+  const smPiazza = p(45.43416, 12.3379);
+  const smU = (x - smPiazza[0]) * Math.cos(0.07) + (y - smPiazza[1]) * Math.sin(0.07);
+  const smV = -(x - smPiazza[0]) * Math.sin(0.07) + (y - smPiazza[1]) * Math.cos(0.07);
+  const dPiazzaFloor = Math.hypot(Math.max(0, Math.abs(smU) - 66), Math.max(0, Math.abs(smV) - 28));
+  if (dPiazzaFloor < 210) {
+    const t = 1 - dPiazzaFloor / 210;
+    elev -= 0.41 * t * t;
+  } else if (dSanMarco < 260) {
     const t = 1 - dSanMarco / 260;
     elev -= 0.40 * t * t;
   }

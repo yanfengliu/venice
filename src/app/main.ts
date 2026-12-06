@@ -377,7 +377,7 @@ async function start(): Promise<void> {
     stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, dt);
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
     const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera);
-    peopleLayer.update(sim.people.people, animSeconds);
+    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed);
     streetLife.update(sim.tide.lagoonLevelM);
     birdsLayer.update(animSeconds, stage.day);
     world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);

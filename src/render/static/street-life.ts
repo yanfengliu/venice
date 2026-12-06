@@ -1,31 +1,20 @@
 // Venetian outdoor street life: bustling Piazza San Marco (Caffè Florian & Caffè Quadri) and
 // Campo café terraces, vibrant Rialto Mercato (Erberia, Riva del Vin & Pescheria) striped awning
-// stalls, ambient seated café patrons & market shoppers, and Italian passenger trains at Santa Lucia.
+// stalls, and Italian passenger trains aligned cleanly on Santa Lucia platform tracks.
+// (All visible pedestrians are live, simulated, individually selectable PeopleLayer agents — F22.)
 
 import * as THREE from 'three';
 import { pointInFlatRing, project } from '../../shared/geo.ts';
 import type { Layout } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import { MeshBuilder, rgb } from '../builder.ts';
-import { flatModelMaterial, paintedSlotMaterial, type Models } from '../models/library.ts';
+import { flatModelMaterial, type Models } from '../models/library.ts';
 
 const mat4 = new THREE.Matrix4();
 const pos = new THREE.Vector3();
 const quat = new THREE.Quaternion();
 const yAxis = new THREE.Vector3(0, 1, 0);
 const scale = new THREE.Vector3(1, 1, 1);
-const tmpCol = new THREE.Color();
-
-const AMBIENT_OUTFITS = [
-  0x243447, 0xf2eadf, 0xc85a3a, 0x385e46, 0xd8a138, 0x7c333f, 0x3b6c8c, 0x5c4738,
-  0xe4d4bd, 0x2f4f5c, 0xb84a45, 0x4b6e58, 0xc97b52, 0x344459, 0x8a6d52, 0xdfb868,
-];
-
-function hash1(n: number): number {
-  let h = Math.imul(n | 0, 2654435761);
-  h = Math.imul(h ^ (h >>> 15), 2246822519);
-  return ((h ^ (h >>> 13)) >>> 0) / 4294967296;
-}
 
 interface PolyBBox {
   x0: number;
@@ -72,10 +61,8 @@ export function buildStreetLife(layout: Layout, models: Models): StreetLifeWorld
   const places = layout.places;
   const group = new THREE.Group();
   group.name = 'venice-street-life';
-  const ambientPeople: { x: number; y: number; rot: number; outfit: number }[] = [];
-  let ambientMesh: THREE.InstancedMesh | null = null;
 
-  // Precompute AABBs once so dry open-ground checks run in < 12 ms total instead of 5 seconds (R22)
+  // Precompute AABBs once so exact full-model footprint checks run in < 15 ms total (R22)
   const islandBoxes = layout.land.islands.map((isl) => makeBBox(isl.poly.outer, isl.poly.holes));
   const cutoutBoxes = layout.land.canalCutouts.map((c) => makeBBox(c.outer, c.holes));
   const bldgBoxes = layout.buildings.map((b) => makeBBox(b.poly, b.holes));
@@ -97,6 +84,33 @@ export function buildStreetLife(layout: Layout, models: Models): StreetLifeWorld
     }
     return true;
   };
+
+  /** Verify EVERY single transformed vertex (plus 0.15 m façade margin) of an instanced prop sits strictly on dry open ground! */
+  const modelVerticesClear = (geom: THREE.BufferGeometry, wx: number, wy: number, rotY: number, sc: number): boolean => {
+    if (!isDryPoint(wx, wy)) return false;
+    const pAttr = geom.getAttribute('position');
+    if (!pAttr) return true;
+    const cR = Math.cos(rotY);
+    const sR = Math.sin(rotY);
+    for (let i = 0; i < pAttr.count; i += 1) {
+      const lx = pAttr.getX(i) * sc;
+      const lz = pAttr.getZ(i) * sc;
+      // Three.js Y-rotation: worldX = wx + lx*cos(r) + lz*sin(r), worldZ = -wy + (-lx*sin(r) + lz*cos(r))
+      // Map y = -worldZ = wy + lx*sin(r) - lz*cos(r)
+      const vx = wx + lx * cR + lz * sR;
+      const vy = wy + lx * sR - lz * cR;
+      if (!isDryPoint(vx, vy)) return false;
+      // Add subtle outward radial safety pad so awning eaves never graze façade walls
+      const rLen = Math.hypot(vx - wx, vy - wy);
+      if (rLen > 0.2) {
+        const px = vx + ((vx - wx) / rLen) * 0.18;
+        const py = vy + ((vy - wy) / rLen) * 0.18;
+        if (!isDryPoint(px, py)) return false;
+      }
+    }
+    return true;
+  };
+
   const isDryOpenGround = (x: number, y: number, pad = 0): boolean => {
     if (!isDryPoint(x, y)) return false;
     if (pad > 0) {
@@ -127,26 +141,19 @@ export function buildStreetLife(layout: Layout, models: Models): StreetLifeWorld
         rawSpots.push({ x: c.x + Math.cos(a) * c.radius * 0.45, y: c.y + Math.sin(a) * c.radius * 0.45, rot: a });
       }
     }
-    const spots = rawSpots.filter((s) => isDryOpenGround(s.x, s.y, 1.3));
+    const cafeScale = 1.14;
+    const spots = rawSpots.filter((s) => modelVerticesClear(cafeModel.geometry, s.x, s.y, s.rot, cafeScale));
     const mesh = new THREE.InstancedMesh(cafeModel.geometry, flatModelMaterial(0.76, 0.04), Math.max(1, spots.length));
     mesh.name = 'venice-campo-cafes';
     mesh.castShadow = false;
     mesh.receiveShadow = true;
     mesh.renderOrder = 6;
+    scale.set(cafeScale, cafeScale, cafeScale);
     spots.forEach((s, i) => {
       quat.setFromAxisAngle(yAxis, s.rot);
       pos.set(s.x, elevationAt(s.x, s.y), -s.y);
-      scale.set(1.14, 1.14, 1.14);
       mat4.compose(pos, quat, scale);
       mesh.setMatrixAt(i, mat4);
-      for (let p = 0; p < 2; p += 1) {
-        const ang = s.rot + p * Math.PI + (hash1(i * 17 + p) - 0.5) * 0.8;
-        const px = s.x + Math.cos(ang) * 1.45;
-        const py = s.y + Math.sin(ang) * 1.45;
-        if (isDryOpenGround(px, py, 0.5)) {
-          ambientPeople.push({ x: px, y: py, rot: ang + Math.PI, outfit: (i * 3 + p * 5) % AMBIENT_OUTFITS.length });
-        }
-      }
     });
     mesh.count = spots.length;
     mesh.instanceMatrix.needsUpdate = true;
@@ -157,6 +164,7 @@ export function buildStreetLife(layout: Layout, models: Models): StreetLifeWorld
   const stallModel = models.get('venice-market-stall');
   if (stallModel) {
     const rawStalls: { x: number; y: number; rot: number }[] = [];
+    const stallScale = 1.20;
     // Open sunlit Erberia quay directly beside Rialto Mercato pontoon + Riva del Vin + Pescheria + San Giacometto
     const marketZones: [number, number, number, number, number][] = [
       [242, 152, 24, 0.54, 10], // Foreground sunlit Erberia waterfront quay right beside Rialto Mercato pontoon!
@@ -171,7 +179,7 @@ export function buildStreetLife(layout: Layout, models: Models): StreetLifeWorld
         for (let dy = -span; dy <= span && placed < maxCnt; dy += 5.0) {
           const sx = mx + dx;
           const sy = my + dy;
-          if (!isDryOpenGround(sx, sy, 1.8)) continue;
+          if (!modelVerticesClear(stallModel.geometry, sx, sy, rot, stallScale)) continue;
           if (rawStalls.some((p) => Math.hypot(p.x - sx, p.y - sy) < 4.6)) continue;
           rawStalls.push({ x: sx, y: sy, rot });
           placed += 1;
@@ -182,75 +190,31 @@ export function buildStreetLife(layout: Layout, models: Models): StreetLifeWorld
       const c = places.campi.find((cp) => cp.id === cid);
       if (c) {
         for (const off of [-6, 0, 6]) {
-          if (isDryOpenGround(c.x + off, c.y + 4, 1.8)) {
+          if (modelVerticesClear(stallModel.geometry, c.x + off, c.y + 4, 0.2, stallScale)) {
             rawStalls.push({ x: c.x + off, y: c.y + 4, rot: 0.2 });
           }
         }
       }
     }
-    const stalls = rawStalls.filter((s) => isDryOpenGround(s.x, s.y, 1.5));
+    const stalls = rawStalls;
     const mesh = new THREE.InstancedMesh(stallModel.geometry, flatModelMaterial(0.80, 0.04), Math.max(1, stalls.length));
     mesh.name = 'venice-market-stalls';
     mesh.castShadow = false;
     mesh.receiveShadow = true;
     mesh.renderOrder = 6;
-    scale.set(1.20, 1.20, 1.20);
+    scale.set(stallScale, stallScale, stallScale);
     stalls.forEach((s, i) => {
       quat.setFromAxisAngle(yAxis, s.rot);
       pos.set(s.x, elevationAt(s.x, s.y), -s.y);
       mat4.compose(pos, quat, scale);
       mesh.setMatrixAt(i, mat4);
-      for (let k = 0; k < 3; k += 1) {
-        const ang = s.rot + (k === 0 ? -Math.PI * 0.5 : Math.PI * 0.5 + (k - 1.5) * 0.7);
-        const dist = k === 0 ? 1.55 : 2.4;
-        const px = s.x + Math.cos(ang) * dist;
-        const py = s.y + Math.sin(ang) * dist;
-        if (isDryOpenGround(px, py, 0.55)) {
-          ambientPeople.push({
-            x: px,
-            y: py,
-            rot: k === 0 ? s.rot + Math.PI * 0.5 : s.rot - Math.PI * 0.5,
-            outfit: k === 0 ? 12 : (i * 5 + k * 7) % AMBIENT_OUTFITS.length,
-          });
-        }
-      }
     });
     mesh.count = stalls.length;
     mesh.instanceMatrix.needsUpdate = true;
     group.add(mesh);
   }
 
-  // ---- 3. Ambient Piazza San Marco & Piazzetta Strolling / Gathering Visitors -------------
-  const [smX, smY] = project(45.43415, 12.33815);
-  for (let i = 0; i < 70; i += 1) {
-    const px = smX + (hash1(i * 41 + 3) - 0.45) * 115;
-    const py = smY + (hash1(i * 67 + 9) - 0.50) * 58;
-    if (!isDryOpenGround(px, py, 0.8)) continue;
-    ambientPeople.push({ x: px, y: py, rot: hash1(i * 89) * Math.PI * 2, outfit: i % AMBIENT_OUTFITS.length });
-  }
-  const personModel = models.get('venice-person');
-  if (personModel && ambientPeople.length > 0) {
-    const mesh = new THREE.InstancedMesh(personModel.geometry, paintedSlotMaterial(2), ambientPeople.length);
-    mesh.name = 'venice-ambient-visitors';
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    mesh.renderOrder = 6;
-    scale.set(1.16, 1.16, 1.16);
-    ambientPeople.forEach((ap, i) => {
-      quat.setFromAxisAngle(yAxis, ap.rot);
-      pos.set(ap.x, elevationAt(ap.x, ap.y), -ap.y);
-      mat4.compose(pos, quat, scale);
-      mesh.setMatrixAt(i, mat4);
-      mesh.setColorAt(i, tmpCol.setHex(AMBIENT_OUTFITS[ap.outfit % AMBIENT_OUTFITS.length]));
-    });
-    mesh.count = ambientPeople.length;
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    ambientMesh = mesh;
-    group.add(mesh);
-  }
-
-  // ---- 4. Italian Frecciarossa & Regionale Passenger Trains at Venezia Santa Lucia --------
+  // ---- 3. Italian Frecciarossa & Regionale Passenger Trains on Venezia Santa Lucia Tracks -
   const trainBuilder = new MeshBuilder();
   const frecciaRed = rgb(0xc2222c);
   const frecciaSilver = rgb(0xe4e8ec);
@@ -268,21 +232,22 @@ export function buildStreetLife(layout: Layout, models: Models): StreetLifeWorld
       const bx = r[k + 2];
       const by = r[k + 3];
       const segL = Math.hypot(bx - ax, by - ay);
-      if (segL < 45) continue;
-      // Sample along open-air Santa Lucia platform tracks right inside the visible terminal yard
+      // Require full 3-coach length (51.2 m) strictly inside this straight rail segment so ZERO train noses leave the track!
+      if (segL < 54) continue;
       const ux = (bx - ax) / segL;
       const uy = (by - ay) / segL;
-      for (const frac of [0.22, 0.45, 0.68]) {
+      const halfTrain = 25.8;
+      for (const distAlong of [halfTrain + 2, segL * 0.5, segL - halfTrain - 2]) {
         if (placedTrains.length >= 6) break;
-        const mx = ax + (bx - ax) * frac;
-        const my = ay + (by - ay) * frac;
+        if (distAlong < halfTrain || distAlong > segL - halfTrain) continue;
+        const mx = ax + ux * distAlong;
+        const my = ay + uy * distAlong;
         if (mx < -1160 || mx > -915 || my < 325 || my > 530) continue;
         if (placedTrains.some((p) => Math.hypot(p.x - mx, p.y - my) < 11.5)) continue;
-        if (!isDryOpenGround(mx, my, 2.0)) continue;
-        // Verify all 3 articulated cars sit cleanly on open track outside terminal roofs
+        // Verify all 3 articulated cars sit cleanly on open track outside terminal roofs & buildings
         const heading = Math.atan2(by - ay, bx - ax);
         let allClear = true;
-        for (const off of [-17, 0, 17]) {
+        for (const off of [-25.2, -17, 0, 17, 25.2]) {
           if (!isDryOpenGround(mx + ux * off, my + uy * off, 1.8)) {
             allClear = false;
             break;
@@ -325,8 +290,8 @@ export function buildStreetLife(layout: Layout, models: Models): StreetLifeWorld
 
   return {
     group,
-    update(lagoonLevelM: number): void {
-      if (ambientMesh) ambientMesh.visible = lagoonLevelM < 0.86;
+    update(_lagoonLevelM: number): void {
+      // Static café furniture, Rialto market stalls and Santa Lucia trains stay anchored to their stone foundations
     },
   };
 }

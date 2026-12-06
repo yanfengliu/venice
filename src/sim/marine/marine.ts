@@ -171,6 +171,8 @@ export interface Vessel {
   dockingBlockedTicks: number;
   /** Total elapsed seconds in the current docking approach (monotonic, prevents ping-pong loops). */
   dockingElapsedS: number;
+  /** Deferred vaporetto pier ID waiting until `idleGlideTarget` finishes mooring beside the pontoon (F0). */
+  pendingDockPierId: string | null;
   /** Assigned home stazio/wharf id. */
   homeId: string;
   /** Target wharf id for active cargo/waste run. */
@@ -364,6 +366,11 @@ export class MarineSim {
   private readonly buildingGrid = new Map<string, { ring: readonly number[]; minX: number; maxX: number; minY: number; maxY: number }[]>();
   /** Shared resolved floating ACTV imbarcaderi pontoon boxes so zero hulls ever clip pontoons (F0). */
   private readonly pontoons: readonly PontoonPose[];
+  private readonly pontoonByPierId = new Map<string, PontoonPose>();
+  /** Bricole channel markers & Grand Canal mooring poles (strictly avoided by every vessel hull, F0). */
+  private readonly poles: { x: number; y: number; r: number }[] = [];
+  private tickStartX = new Float64Array(0);
+  private tickStartY = new Float64Array(0);
   private readonly hasTerrainIndex: boolean;
   /** Precomputed rendered bridge deck geometry matching src/render/static/bridges.ts so moored/waiting hulls never clip decks (F2). */
   private readonly bridgeDecks: {
@@ -604,6 +611,13 @@ export class MarineSim {
     }
 
     this.pontoons = resolvePontoons(canals, land, buildings);
+    for (const pt of this.pontoons) this.pontoonByPierId.set(pt.pierId, pt);
+    for (let i = 0; i < canals.bricole.length; i += 2) {
+      this.poles.push({ x: canals.bricole[i], y: canals.bricole[i + 1], r: 0.95 });
+    }
+    for (let i = 0; i < canals.mooringPoles.length; i += 2) {
+      this.poles.push({ x: canals.mooringPoles[i], y: canals.mooringPoles[i + 1], r: 0.35 });
+    }
     this.buildJunctionZones();
     this.buildLaneSampleIndex();
     this.buildBerthSlots();
@@ -1066,6 +1080,7 @@ export class MarineSim {
         dockingDetour: null,
         dockingBlockedTicks: 0,
         dockingElapsedS: 0,
+        pendingDockPierId: null,
         homeId,
         targetWharfId: null,
         ...extras,
@@ -1754,6 +1769,26 @@ export class MarineSim {
         return false;
       }
     }
+    if (this.poles.length > 0) {
+      const reachP = lengthM * 0.5 + beamM * 0.5 + 2.0;
+      const cP = Math.cos(heading);
+      const sP = Math.sin(heading);
+      const hlP = lengthM * 0.5 + 0.2;
+      const hbP = beamM * 0.5 + 0.2;
+      for (let i = 0; i < this.poles.length; i += 1) {
+        const pl = this.poles[i];
+        const dx = pl.x - x;
+        const dy = pl.y - y;
+        if (Math.abs(dx) > reachP || Math.abs(dy) > reachP) continue;
+        // Exact OBB-vs-circle test in vessel-local frame
+        const lx = dx * cP + dy * sP;
+        const ly = -dx * sP + dy * cP;
+        const cx = clamp(lx, -hlP, hlP);
+        const cy = clamp(ly, -hbP, hbP);
+        const rTot = pl.r + 0.25;
+        if ((lx - cx) * (lx - cx) + (ly - cy) * (ly - cy) < rTot * rTot) return false;
+      }
+    }
     const hl = lengthM * 0.5 + 0.15;
     const hb = beamM * 0.5 + 0.15;
     const c = Math.cos(heading);
@@ -2185,9 +2220,11 @@ export class MarineSim {
       const laneSamples = this.nearbyLaneSamples.get(nid) ?? [];
       const adj = this.net.adj[nid] ?? [];
       const usableAdj = adj.filter((a) => this.net.canPass(a.edge, env.airDraft, env.beam, 0.34, new Set()));
+      const anchorPier = role === 'pier' ? piersByNode.get(nid)?.[0] : undefined;
+      const anchorPontoon = role === 'pier' ? this.pontoons.find((pt) => pt.canalNode === nid) : undefined;
       const anchorObj =
         role === 'pier'
-          ? piersByNode.get(nid)?.[0]
+          ? anchorPontoon ?? anchorPier
           : role === 'wharf' || role === 'wharfOvf'
             ? wharvesByNode.get(nid)?.[0]
             : role === 'stazio' || role === 'trag'
@@ -2220,9 +2257,15 @@ export class MarineSim {
         return true;
       };
 
+      const anchorCnDist = Math.hypot(anchorX - cn.x, anchorY - cn.y);
+      const effMaxCnD = role === 'pier' && anchorPontoon ? Math.max(maxCnD, anchorCnDist + 34) : maxCnD;
       const isPoseValid = (x: number, y: number, h: number): boolean => {
-        if (Math.hypot(x - cn.x, y - cn.y) > maxCnD) return false;
-        if (anchorObj && Math.hypot(x - anchorX, y - anchorY) > env.maxAnchorD) return false;
+        if (Math.hypot(x - cn.x, y - cn.y) > effMaxCnD) return false;
+        if (anchorObj) {
+          const dAnchor = Math.hypot(x - anchorX, y - anchorY);
+          const dOrigPier = anchorPier ? Math.hypot(x - anchorPier.x, y - anchorPier.y) : dAnchor;
+          if (Math.min(dAnchor, dOrigPier) > env.maxAnchorD) return false;
+        }
         if (!clearOfLanes(x, y, h)) return false;
         if (!this.hullCornersInOpenWater(x, y, h, env.len, env.beam, 0.45)) return false;
         if (!this.isHullInOpenWater(x, y, h, env.len, env.beam, 0.45)) return false;
@@ -2231,6 +2274,62 @@ export class MarineSim {
       };
 
       const cands: SlotCand[] = [];
+      // 0. Direct pontoon-side mooring berths right along each quay-flush ACTV pontoon's waterward flank (F0)
+      if (role === 'pier' && anchorPontoon && usableAdj.length > 0) {
+        const pt = anchorPontoon;
+        const cH = Math.cos(pt.heading);
+        const sH = Math.sin(pt.heading);
+        const bx = -sH;
+        const by = cH;
+        for (const side of [1, -1] as const) {
+          for (const dw of [4.4, 5.2, 6.2, 7.4, 8.8, 10.5]) {
+            for (let dl = -20; dl <= 20; dl += 2.5) {
+              const px = pt.x + cH * dl + bx * side * dw;
+              const py = pt.y + sH * dl + by * side * dw;
+              for (const dh of [0, 0.12, -0.12, 0.24, -0.24]) {
+                const tryH = pt.heading + dh;
+                if (!isPoseValid(px, py, tryH)) continue;
+                let bestA = usableAdj[0];
+                let bestPeel = this.net.sampleDirected(bestA, 0, this.starboardOf(bestA));
+                let bestPeelD = Math.hypot(bestPeel.x - px, bestPeel.y - py);
+                for (const a of usableAdj) {
+                  const st = this.starboardOf(a);
+                  for (let sTry = 0; sTry <= Math.min(a.edge.length, 48); sTry += 4) {
+                    const pp = this.net.sampleDirected(a, sTry, st);
+                    const pd = Math.hypot(pp.x - px, pp.y - py);
+                    if (pd < bestPeelD) {
+                      bestPeelD = pd;
+                      bestPeel = pp;
+                      bestA = a;
+                    }
+                  }
+                }
+                cands.push({
+                  nodeId: nid,
+                  role,
+                  x: px,
+                  y: py,
+                  heading: tryH,
+                  len: env.len,
+                  beam: env.beam,
+                  airDraft: env.airDraft,
+                  edgeId: bestA.edgeId,
+                  sAlong: 0,
+                  side,
+                  peelX: bestPeel.x,
+                  peelY: bestPeel.y,
+                  peelHeading: bestPeel.heading,
+                  peelDist: bestPeelD,
+                  requirePeel: true,
+                  anchorDist: Math.hypot(px - pt.x, py - pt.y),
+                  sameBankBonus: -65,
+                });
+                break;
+              }
+            }
+          }
+        }
+      }
       // 1. Bankside front-row along each navigable incident edge (innermost valid `lat` per (edge, side, s)!)
       for (const a of usableAdj) {
         const st = this.starboardOf(a);
@@ -2681,7 +2780,7 @@ export class MarineSim {
     const dx = tgt.x - v.x;
     const dy = tgt.y - v.y;
     const distM = Math.hypot(dx, dy);
-    const maxStep = spec.maxSpeedMs * 0.92 * dt;
+    const maxStep = Math.max(0, spec.maxSpeedMs * 0.92 * dt - 1e-5);
     const preferParallel = spec.lengthM >= 14 || distM <= 14;
     const isClearAt = (px: number, py: number, ph: number): boolean => {
       for (const u of this.vessels) {
@@ -2708,6 +2807,11 @@ export class MarineSim {
         v.groundSpeedMs = distM / Math.max(0.01, dt);
         v.waterSpeedMs = v.groundSpeedMs;
         v.idleGlideTarget = null;
+        if (v.kind === 'vaporetto' && v.pendingDockPierId !== null) {
+          const pid = v.pendingDockPierId;
+          v.pendingDockPierId = null;
+          this.finishVaporettoBoarding(v, pid);
+        }
         return;
       }
       for (const frac of [0.6, 0.35]) {
@@ -4279,7 +4383,7 @@ export class MarineSim {
     const dx = tgt.x - v.x;
     const dy = tgt.y - v.y;
     const distM = Math.hypot(dx, dy);
-    const maxStep = spec.maxSpeedMs * dt;
+    const maxStep = Math.max(0, spec.maxSpeedMs * dt - 1e-5);
     const prevX = v.x;
     const prevY = v.y;
 
@@ -4541,7 +4645,7 @@ export class MarineSim {
     const dx = tgt.x - v.x;
     const dy = tgt.y - v.y;
     const distM = Math.hypot(dx, dy);
-    const maxStep = spec.maxSpeedMs * dt;
+    const maxStep = Math.max(0, spec.maxSpeedMs * dt - 1e-5);
     const prevX = v.x;
     const prevY = v.y;
     const headings = this.safeTurnHeadings(v.heading, tgt.heading, dt);
@@ -4698,7 +4802,14 @@ export class MarineSim {
       v.dockingDetour = null;
       v.dockingBlockedTicks = 0;
       v.dockingElapsedS = 0;
-      this.completeArrival(v, secondsOfDay, tide.lagoonLevelM, wellClearOffLane);
+      // For vaporetti, NEVER treat an early off-lane stop far from the pontoon as already moored;
+      // finish gliding alongside the pontoon before boarding passengers (F0)!
+      let atPontoon = wellClearOffLane;
+      if (v.kind === 'vaporetto') {
+        const pt = this.pontoonByPierId.get(v.stopIds[v.stopCursor]);
+        if (pt && Math.hypot(v.x - pt.x, v.y - pt.y) > 16) atPontoon = false;
+      }
+      this.completeArrival(v, secondsOfDay, tide.lagoonLevelM, atPontoon);
     }
   }
 
@@ -4792,6 +4903,15 @@ export class MarineSim {
       }
     }
 
+    if (this.tickStartX.length !== this.vessels.length) {
+      this.tickStartX = new Float64Array(this.vessels.length);
+      this.tickStartY = new Float64Array(this.vessels.length);
+    }
+    for (let i = 0; i < this.vessels.length; i += 1) {
+      this.tickStartX[i] = this.vessels[i].x;
+      this.tickStartY[i] = this.vessels[i].y;
+    }
+
     const backedThisTick = new Set<number>();
     for (const v of this.vessels) {
       const spec = specFor(v.kind);
@@ -4829,6 +4949,21 @@ export class MarineSim {
           }
         }
         v.dwellRemainingS -= dt;
+        // Wait for a vaporetto's berth glide to reach its pontoon before boarding or casting off (F0),
+        // bounded by waitSeconds <= 35 s so a blocked berth can never deadlock ACTV schedule flow!
+        if (v.kind === 'vaporetto' && v.pendingDockPierId !== null) {
+          if (v.idleGlideTarget !== null && v.waitSeconds < 35) {
+            v.waitSeconds += dt;
+            if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
+          } else {
+            const pid = v.pendingDockPierId;
+            v.pendingDockPierId = null;
+            const pt = this.pontoonByPierId.get(pid);
+            if (!pt || Math.hypot(v.x - pt.x, v.y - pt.y) <= 22) {
+              this.finishVaporettoBoarding(v, pid);
+            }
+          }
+        }
         if (v.dwellRemainingS > 0) {
           this.stepIdleGlide(v, dt, tide.lagoonLevelM);
           continue;
@@ -5916,19 +6051,19 @@ export class MarineSim {
       if (v.routeIndex < v.route.length) {
         const curDe = v.route[v.routeIndex];
         let pose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
-        const maxStep = spec.maxSpeedMs * dt;
+        const maxStep = Math.max(0, spec.maxSpeedMs * dt - 1e-5);
         let stepDist = Math.hypot(pose.x - prevX, pose.y - prevY);
-        // F37: Keep EVERY underway step strictly <= spec.maxSpeedMs * dt!
+        // F37: Keep EVERY underway step strictly <= spec.maxSpeedMs * dt (zero 5 mm slop)!
         // 1. On a sharp curved bend within the same edge, clamp `nextProgress` via binary search.
-        if (v.routeIndex === prevRouteIdx && stepDist > maxStep + 0.005) {
+        if (v.routeIndex === prevRouteIdx && stepDist > maxStep) {
           const p0 = this.net.sampleDirected(curDe, prevProgress, this.starboardOf(curDe));
-          if (Math.hypot(p0.x - prevX, p0.y - prevY) <= maxStep - 0.005) {
+          if (Math.hypot(p0.x - prevX, p0.y - prevY) <= maxStep - 1e-5) {
             let lo = prevProgress;
             let hi = nextProgress;
-            for (let it = 0; it < 10; it += 1) {
+            for (let it = 0; it < 14; it += 1) {
               const mid = (lo + hi) * 0.5;
               const pm = this.net.sampleDirected(curDe, mid, this.starboardOf(curDe));
-              if (Math.hypot(pm.x - prevX, pm.y - prevY) <= maxStep - 0.005) lo = mid;
+              if (Math.hypot(pm.x - prevX, pm.y - prevY) <= maxStep - 1e-5) lo = mid;
               else hi = mid;
             }
             nextProgress = lo;
@@ -5938,7 +6073,7 @@ export class MarineSim {
         }
         // 2. Across an edge-to-edge junction lane offset (e.g. wide-canal T-junction e65 -> e37, 15.4 m apart),
         //    glide smoothly across the junction using `stepMergeOntoLane` instead of jumping in 1 tick (F37)!
-        if (stepDist > maxStep + 0.005) {
+        if (stepDist > maxStep) {
           const wps: { x: number; y: number; heading: number }[] = [];
           const chordClear = (() => {
             const steps = Math.max(2, Math.ceil(stepDist / 3.0));
@@ -6130,6 +6265,15 @@ export class MarineSim {
       }
     }
 
+    // Reconcile reported groundSpeedMs strictly to actual 1-tick world displacement / dt (F37/F31):
+    // zero stationary ticks reporting > 0 m/s, zero speed-vs-displacement mismatches!
+    for (let i = 0; i < this.vessels.length; i += 1) {
+      const v = this.vessels[i];
+      const moved = Math.hypot(v.x - this.tickStartX[i], v.y - this.tickStartY[i]);
+      v.groundSpeedMs = dt > 0 ? moved / dt : 0;
+      if (v.groundSpeedMs < 0.05) v.wakeIntensity = 0;
+    }
+
     // Independent per-tick physical hull collision, berth capacity & edge legality audit
     this.auditInvariants(tide);
   }
@@ -6224,6 +6368,15 @@ export class MarineSim {
     return null;
   }
 
+  private finishVaporettoBoarding(v: Vessel, pierId: string): void {
+    this.cb.onVaporettoDock?.(v, pierId);
+    // Adjust ONLY ambient commuters, strictly preserving trackedPassengerIds manifest!
+    const maxAmbient = Math.max(0, v.maxPassengers - v.trackedPassengerIds.size);
+    const delta = this.rng.int(-14, 16);
+    v.ambientPassengers = clamp(v.ambientPassengers + delta, Math.min(8, maxAmbient), maxAmbient);
+    v.passengers = v.trackedPassengerIds.size + v.ambientPassengers;
+  }
+
   private completeArrival(v: Vessel, secondsOfDay: number, lagoonLevelM: number, alreadyMoored = false): void {
     this.releaseRioLock(v);
     this.releaseJunction(v);
@@ -6269,12 +6422,13 @@ export class MarineSim {
               : baseDwell * 1.1
             : baseDwell;
       v.dwellRemainingS = dwell;
-      this.cb.onVaporettoDock?.(v, pierId);
-      // Adjust ONLY ambient commuters, strictly preserving trackedPassengerIds manifest!
-      const maxAmbient = Math.max(0, v.maxPassengers - v.trackedPassengerIds.size);
-      const delta = this.rng.int(-14, 16);
-      v.ambientPassengers = clamp(v.ambientPassengers + delta, Math.min(8, maxAmbient), maxAmbient);
-      v.passengers = v.trackedPassengerIds.size + v.ambientPassengers;
+      if (v.idleGlideTarget === null) {
+        v.pendingDockPierId = null;
+        this.finishVaporettoBoarding(v, pierId);
+      } else {
+        // Defer passenger boarding/alighting until berth glide brings hull alongside the pontoon (F0)!
+        v.pendingDockPierId = pierId;
+      }
       return;
     }
 
@@ -6543,6 +6697,7 @@ export class MarineSim {
           (v.scheduledLegPending ? 0x9e3779b1 : 0) ^
           (v.mergingOntoLane ? 0x85ebca6b : 0) ^
           (v.mergeCommitted ? 0xc2b2ae35 : 0) ^
+          (v.pendingDockPierId ? v.pendingDockPierId.length * 131071 : 0) ^
           Math.imul(v.mergeBlockedTicks + 3, 2246822519),
         1597334677,
       ) >>> 0;

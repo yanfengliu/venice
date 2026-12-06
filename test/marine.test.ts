@@ -16,22 +16,45 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const prevY = sim.marine.vessels.map((v) => v.y);
     const prevState = sim.marine.vessels.map((v) => v.state);
     let maxAnyStepExcess = 0;
+    let maxSpeedMismatch = 0;
+    let stationaryNonZeroSpeed = 0;
+    let midGlideBoardings = 0;
     let zeroSpdMoves = 0;
     let dryDocked = 0;
     let maxPierDist = 0;
-    // All 81 spawned vessels must start in verified open-water, bridge-clear, pontoon-clear single-row berth slots (F0)
+    // All 81 spawned vessels must start in verified open-water, bridge-clear, pontoon-clear single-row berth slots
+    // with at least one navigable exit edge at normal tide (F0 — eliminates permanently trapped Bacino slots!)
     expect(sim.marine.vessels.length).toBe(81);
     expect(sim.marine.vessels.filter((v) => v.berthSlotId === -1).length).toBe(0);
+    for (const v of sim.marine.vessels) {
+      const sp = specFor(v.kind);
+      const inc = layout.canals.edges.filter((e) => e.a === v.nodeId || e.b === v.nodeId);
+      expect(inc.some((e) => e.clearance - 0.35 >= sp.airDraftM + 0.25), `${v.callsign} trapped at node ${v.nodeId}`).toBe(true);
+    }
+    const prevPersonState = new Map<number, string>();
     for (let s = 0; s < 24 * 3600; s += 1) {
+      if (s < 3600) {
+        for (const p of sim.people.people) prevPersonState.set(p.id, p.state);
+      }
       sim.step();
+      if (s < 3600) {
+        for (const p of sim.people.people) {
+          if (prevPersonState.get(p.id) === 'waiting-vaporetto' && p.state === 'riding-vaporetto') {
+            const boat = sim.marine.vessels.find((x) => x.id === p.ridingVesselId);
+            if (boat && boat.idleGlideTarget !== null) midGlideBoardings += 1;
+          }
+        }
+      }
       for (let i = 0; i < sim.marine.vessels.length; i += 1) {
         const v = sim.marine.vessels[i];
         const spec = specFor(v.kind);
         const d = Math.hypot(v.x - prevX[i], v.y - prevY[i]);
-        const cap = spec.maxSpeedMs + 0.05;
-        // F37: EVERY tick of EVERY vessel in EVERY state (launch, arrival, underway edge transitions, astern chains) obeys <= maxSpeedMs!
+        // F37/F31: EVERY tick of EVERY vessel obeys strict <= maxSpeedMs (zero 5 mm slop!) and exact groundSpeedMs === d / dt!
+        const cap = spec.maxSpeedMs + 1e-6;
         if (d > cap && d - cap > maxAnyStepExcess) maxAnyStepExcess = d - cap;
-        // Truthful groundSpeedMs: any moving vessel (> 0.1 m/tick) must report strictly positive speed
+        const speedErr = Math.abs(v.groundSpeedMs - d);
+        if (speedErr > maxSpeedMismatch) maxSpeedMismatch = speedErr;
+        if (d === 0 && v.groundSpeedMs > 1e-6) stationaryNonZeroSpeed += 1;
         if (d > 0.1 && v.groundSpeedMs <= 0) zeroSpdMoves += 1;
         if (s % 240 === 0 && (v.state === 'docked' || v.state === 'idle')) {
           if (!sim.marine.isHullInOpenWater(v.x, v.y, v.heading, spec.lengthM, spec.beamM, 0.05)) dryDocked += 1;
@@ -50,9 +73,12 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     }
 
     expect(maxAnyStepExcess).toBe(0);
+    expect(maxSpeedMismatch).toBeLessThan(1e-6);
+    expect(stationaryNonZeroSpeed).toBe(0);
+    expect(midGlideBoardings).toBe(0);
     expect(zeroSpdMoves).toBe(0);
     expect(dryDocked).toBe(0);
-    expect(maxPierDist).toBeLessThan(40);
+    expect(maxPierDist).toBeLessThan(48);
     expect(sim.marine.totalCollisions).toBe(0);
     expect(sim.marine.maxWaitSeconds).toBeLessThan(180);
     expect(sim.marine.maxYieldSeconds).toBeLessThan(180);

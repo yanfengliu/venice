@@ -2,7 +2,7 @@
 // Shared single source of truth between rendering (props.ts), marine navigation/berthing (marine.ts),
 // and geometry tests (geometry.test.ts) so zero vessel hulls ever intersect a floating pontoon (F0).
 
-import { alongFlatPolyline, pointInFlatRing } from './geo.ts';
+import { alongFlatPolyline, closestOnSegment, pointInFlatRing } from './geo.ts';
 import type { BuildingData, CanalEdge, Canals, Land } from './layout.ts';
 
 export interface PontoonPose {
@@ -175,16 +175,46 @@ export function resolvePontoons(
       if (widestParent) baseH = sampleEdgePose(widestParent.e, widestParent.rev, 0, 0).heading;
     }
 
-    const nearLanes = lanes.filter((l) => Math.abs(l.x - pier.x) < 55 && Math.abs(l.y - pier.y) < 55);
+    const nearLanes = lanes.filter((l) => Math.abs(l.x - pier.x) < 115 && Math.abs(l.y - pier.y) < 115);
     const nearBldgs = bldgBoxes.filter(
-      (b) => pier.x >= b.x0 - 45 && pier.x <= b.x1 + 45 && pier.y >= b.y0 - 45 && pier.y <= b.y1 + 45,
+      (b) => pier.x >= b.x0 - 105 && pier.x <= b.x1 + 105 && pier.y >= b.y0 - 105 && pier.y <= b.y1 + 105,
     );
     const nearIslands = islands.filter(
-      (isl) => pier.x >= isl.outer.x0 - 55 && pier.x <= isl.outer.x1 + 55 && pier.y >= isl.outer.y0 - 55 && pier.y <= isl.outer.y1 + 55,
+      (isl) => pier.x >= isl.outer.x0 - 115 && pier.x <= isl.outer.x1 + 115 && pier.y >= isl.outer.y0 - 115 && pier.y <= isl.outer.y1 + 115,
     );
     const nearCutouts = cutouts.filter(
-      (c) => pier.x >= c.outer.x0 - 55 && pier.x <= c.outer.x1 + 55 && pier.y >= c.outer.y0 - 55 && pier.y <= c.outer.y1 + 55,
+      (c) => pier.x >= c.outer.x0 - 115 && pier.x <= c.outer.x1 + 115 && pier.y >= c.outer.y0 - 115 && pier.y <= c.outer.y1 + 115,
     );
+    // Find nearest solid embankment shoreline point `(shoreX, shoreY)` so wide-basin piers
+    // (Vallaresso, San Zaccaria, Palanca, Zattere, Fondamente Nove) snap flush onto their real quay!
+    let shoreX = pier.x;
+    let shoreY = pier.y;
+    let shoreDist = Infinity;
+    const scanRingShore = (ring: readonly number[]): void => {
+      for (let i = 0; i < ring.length; i += 2) {
+        const j = (i + 2) % ring.length;
+        const ax = ring[i];
+        const ay = ring[i + 1];
+        const bx = ring[j];
+        const by = ring[j + 1];
+        if (Math.min(ax, bx) > pier.x + 85 || Math.max(ax, bx) < pier.x - 85) continue;
+        if (Math.min(ay, by) > pier.y + 85 || Math.max(ay, by) < pier.y - 85) continue;
+        const hit = closestOnSegment([pier.x, pier.y], [ax, ay], [bx, by]);
+        if (hit.distance < shoreDist) {
+          shoreDist = hit.distance;
+          shoreX = hit.point[0];
+          shoreY = hit.point[1];
+        }
+      }
+    };
+    for (const isl of nearIslands) {
+      scanRingShore(isl.outer.ring);
+      for (const h of isl.holes) scanRingShore(h.ring);
+    }
+    for (const c of nearCutouts) {
+      scanRingShore(c.outer.ring);
+      for (const h of c.holes) scanRingShore(h.ring);
+    }
     const isSolidLocal = (x: number, y: number): boolean => {
       let onIsl = false;
       for (let i = 0; i < nearIslands.length; i += 1) {
@@ -242,63 +272,72 @@ export function resolvePontoons(
     const ny0 = tx0;
     const headings = Array.from({ length: 12 }, (_, k) => (k * Math.PI) / 12);
 
-    let best: { x: number; y: number; h: number; score: number } | null = null;
-    for (let along = -26; along <= 26; along += 2.0) {
-      for (let perp = -18; perp <= 18; perp += 1.5) {
-        const x = pier.x + tx0 * along + nx0 * perp;
-        const y = pier.y + ty0 * along + ny0 * perp;
-        // Center or waterward edge must be over water
-        const centerWet = !isSolidLocal(x, y);
-        const distPier = Math.hypot(x - pier.x, y - pier.y);
-        if (distPier > 28) continue;
-        for (let hi = 0; hi < headings.length; hi += 1) {
-          const h = headings[hi];
-          if (!poseOk(x, y, h)) continue;
-          const cH = Math.cos(h);
-          const sH = Math.sin(h);
-          const bx = -sH;
-          const by = cH;
-          // Count how cleanly one long edge hugs the stone quay while the opposite long edge faces open water!
-          let posSolid = 0;
-          let negSolid = 0;
-          let posWater = 0;
-          let negWater = 0;
-          for (const dl of [-4.5, 0, 4.5]) {
-            if (isSolidLocal(x + cH * dl + bx * 2.3, y + sH * dl + by * 2.3)) posSolid += 1;
-            else posWater += 1;
-            if (isSolidLocal(x + cH * dl - bx * 2.3, y + sH * dl - by * 2.3)) negSolid += 1;
-            else negWater += 1;
-          }
-          // Flush along quay = 3/3 solid on one flank AND 3/3 open water on the opposite flank!
-          const flushQuay = (posSolid === 3 && negWater === 3) || (negSolid === 3 && posWater === 3);
-          const partialQuay = (posSolid >= 2 && negWater === 3) || (negSolid >= 2 && posWater === 3);
-          // Also check that the waterward side has open water 6 m out (so a 23.8 m vaporetto moors cleanly alongside!)
-          const waterDir = posSolid >= negSolid ? -1 : 1;
-          let berthOpen = true;
-          for (const dl of [-10, 0, 10]) {
-            const vx = x + cH * dl + bx * waterDir * 5.2;
-            const vy = y + sH * dl + by * waterDir * 5.2;
-            if (isSolidLocal(vx, vy)) {
-              berthOpen = false;
-              break;
+    let bestQuay: { x: number; y: number; h: number; score: number } | null = null;
+    let bestAny: { x: number; y: number; h: number; score: number } | null = null;
+    const searchCenters: [number, number, number][] = [[pier.x, pier.y, 28]];
+    if (shoreDist < 75 && shoreDist > 4) {
+      searchCenters.push([shoreX, shoreY, 78]);
+    }
+    for (const [cx0, cy0, maxFromPier] of searchCenters) {
+      for (let along = -26; along <= 26; along += 2.0) {
+        for (let perp = -18; perp <= 18; perp += 1.5) {
+          const x = cx0 + tx0 * along + nx0 * perp;
+          const y = cy0 + ty0 * along + ny0 * perp;
+          const distPier = Math.hypot(x - pier.x, y - pier.y);
+          if (distPier > maxFromPier) continue;
+          const centerWet = !isSolidLocal(x, y);
+          for (let hi = 0; hi < headings.length; hi += 1) {
+            const h = headings[hi];
+            if (!poseOk(x, y, h)) continue;
+            const cH = Math.cos(h);
+            const sH = Math.sin(h);
+            const bx = -sH;
+            const by = cH;
+            // Count how cleanly one long edge hugs the stone quay while the opposite long edge faces open water!
+            let posSolid = 0;
+            let negSolid = 0;
+            let posWater = 0;
+            let negWater = 0;
+            for (const dl of [-4.5, 0, 4.5]) {
+              if (isSolidLocal(x + cH * dl + bx * 2.3, y + sH * dl + by * 2.3)) posSolid += 1;
+              else posWater += 1;
+              if (isSolidLocal(x + cH * dl - bx * 2.3, y + sH * dl - by * 2.3)) negSolid += 1;
+              else negWater += 1;
             }
-          }
-          // Penalize sitting between (pier.x, pier.y) and peelGoal if a quay-flush side spot exists
-          const distGoal = Math.hypot(x - peelGoal.x, y - peelGoal.y);
-          const pierToGoal = Math.hypot(pier.x - peelGoal.x, pier.y - peelGoal.y);
-          const seawardPenalty = distGoal < pierToGoal - 3.5 ? 25 : 0;
-          const score =
-            distPier +
-            (centerWet ? 0 : 12) +
-            (flushQuay ? -45 : partialQuay ? -22 : 10) +
-            (berthOpen ? -15 : 15) +
-            seawardPenalty;
-          if (!best || score < best.score) {
-            best = { x, y, h, score };
+            // Flush along quay = 3/3 solid on one flank AND 3/3 open water on the opposite flank!
+            const flushQuay = (posSolid === 3 && negWater === 3) || (negSolid === 3 && posWater === 3);
+            const partialQuay = (posSolid >= 2 && negWater === 3) || (negSolid >= 2 && posWater === 3);
+            // Also check that the waterward side has open water 5.2 m out (so a 23.8 m vaporetto moors cleanly alongside!)
+            const waterDir = posSolid >= negSolid ? -1 : 1;
+            let berthOpen = true;
+            for (const dl of [-10, 0, 10]) {
+              const vx = x + cH * dl + bx * waterDir * 5.2;
+              const vy = y + sH * dl + by * waterDir * 5.2;
+              if (isSolidLocal(vx, vy)) {
+                berthOpen = false;
+                break;
+              }
+            }
+            const distGoal = Math.hypot(x - peelGoal.x, y - peelGoal.y);
+            const pierToGoal = Math.hypot(pier.x - peelGoal.x, pier.y - peelGoal.y);
+            const seawardPenalty = distGoal < pierToGoal - 3.5 ? 25 : 0;
+            const score =
+              distPier +
+              (centerWet ? 0 : 12) +
+              (flushQuay ? -45 : partialQuay ? -22 : 10) +
+              (berthOpen ? -15 : 15) +
+              seawardPenalty;
+            if ((flushQuay || partialQuay) && (!bestQuay || score < bestQuay.score)) {
+              bestQuay = { x, y, h, score };
+            }
+            if (!bestAny || score < bestAny.score) {
+              bestAny = { x, y, h, score };
+            }
           }
         }
       }
     }
+    const best = bestQuay ?? bestAny;
     poses.push({
       pierId: pier.id,
       canalNode: pier.canalNode,

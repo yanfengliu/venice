@@ -50,10 +50,12 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
   group.name = 'venice-ground';
 
   // ---- Pass 1: Stencil cutout mask for all 173 OSM canal water polygons -------------------
+  // Coplanar with island pavement at elevationAt(x, y) (subdivided every 28 m) so oblique 3D perspective
+  // camera rays NEVER project an elevated canal mask over adjacent dry fondamenta banks (F41)!
   const maskBuilder = new MeshBuilder();
   const maskColor = rgb(0xffffff);
   for (const cutout of land.canalCutouts) {
-    fillFlatPolygon(maskBuilder, cutout.outer, cutout.holes, () => 1.5, maskColor, 0.01);
+    fillFlatPolygon(maskBuilder, cutout.outer, cutout.holes, elevationAt, maskColor, 0.01, 28);
   }
   const maskMat = new THREE.MeshBasicMaterial({
     colorWrite: false,
@@ -117,7 +119,7 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
     }
   }
   // Authentic Piazza San Marco geometric white Istrian stone inlay stripes (liste di pietra d'Istria)
-  // Subdivided every 6 m so bands hug the piazza bowl cleanly at elevationAt + 0.025 (< 0.85 m for Acqua Alta, F14)
+  // Subdivided every 6 m so ALL 366 triangles hug the flat +0.81 m piazza bowl at <= +0.835 m (< +0.85 m, F14)
   const [smX, smY] = project(45.43416, 12.3379);
   const smAng = 0.07; // Piazza long axis alignment
   const smC = Math.cos(smAng);
@@ -128,7 +130,7 @@ export function buildGround(land: Land, canals: Canals): GroundWorld {
     const ay = smY + u0 * smS + v0 * smC;
     const bx = smX + u1 * smC - v1 * smS;
     const by = smY + u1 * smS + v1 * smC;
-    ribbonPolyline(coverBuilder, subdividePolyline([ax, ay, bx, by], 6), w, (x, y) => elevationAt(x, y) + 0.025, istrianBand, 0.15);
+    ribbonPolyline(coverBuilder, subdividePolyline([ax, ay, bx, by], 6), w, (x, y) => elevationAt(x, y) + 0.015, istrianBand, 0.15);
   };
   // Longitudinal white marble runners + transverse geometric bay frames across the main Piazza expanse
   for (const vOff of [-22, -11, 0, 11, 22]) {

@@ -87,11 +87,10 @@ export function pickEntity(
   let bestDist = 30;
   let bestCamDist = Infinity;
 
-  // 1. Vessels (strict per-instance 3D mesh raycast + LOS occlusion against buildings, bridges and ACTV pontoons, F22)
-  // Map every rendered InstancedMesh hit `(hit.object, hit.instanceId)` directly to its exact `vessel.id` so we
-  // never attribute one vessel's mesh hit to another candidate or miss a visible craft due to stale bounds.
+  // 1. Direct 3D per-instance mesh raycast across BOTH vessels AND pedestrians/carts FIRST (F22):
+  //    NEVER allow an off-ray screen-space vessel proximity fallback to steal a direct unobstructed pedestrian hit!
   const exactHitDistByVessel = new Map<number, number>();
-  let directMeshPick: { id: number; dist: number } | null = null;
+  let directVesselPick: { id: number; dist: number } | null = null;
   if (vesselGroup && w > 0 && vh > 0) {
     const vHits = raycaster.intersectObject(vesselGroup, true);
     for (const hit of vHits) {
@@ -99,14 +98,39 @@ export function pickEntity(
       const vid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
       if (vid === undefined) continue;
       if (!exactHitDistByVessel.has(vid)) exactHitDistByVessel.set(vid, hit.distance);
-      if (!directMeshPick && hit.distance < rayOccluderDist - 0.05) {
-        directMeshPick = { id: vid, dist: hit.distance };
+      if (!directVesselPick && hit.distance < rayOccluderDist - 0.05) {
+        directVesselPick = { id: vid, dist: hit.distance };
       }
     }
   }
-  if (directMeshPick) {
-    return { kind: 'vessel', id: directMeshPick.id };
+  let directPersonPick: { id: number; dist: number } | null = null;
+  if (peopleGroup && w > 0 && vh > 0) {
+    // Refresh InstancedMesh boundingSphere lazily on click (zero per-frame overhead, never misses moved crowds)
+    peopleGroup.traverse((obj) => {
+      if (obj instanceof THREE.InstancedMesh) {
+        if (obj.count > 0) obj.computeBoundingSphere();
+        else obj.boundingSphere = null;
+      }
+    });
+    const pHits = raycaster.intersectObject(peopleGroup, true);
+    for (const hit of pHits) {
+      const ids = hit.object.userData?.personIds as number[] | undefined;
+      const pid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
+      if (pid === undefined) continue;
+      if (hit.distance < rayOccluderDist - 0.05) {
+        directPersonPick = { id: pid, dist: hit.distance };
+        break;
+      }
+    }
   }
+  if (directVesselPick && (!directPersonPick || directVesselPick.dist <= directPersonPick.dist)) {
+    return { kind: 'vessel', id: directVesselPick.id };
+  }
+  if (directPersonPick) {
+    return { kind: 'person', id: directPersonPick.id };
+  }
+
+  // 2. Open-water vessel proximity fallback (ONLY when neither vessel nor pedestrian mesh was directly struck!)
   const rayOrigin = clickOrigin;
   const rayDir = clickDir;
   for (const v of sim.marine.vessels) {
@@ -171,25 +195,7 @@ export function pickEntity(
   }
   if (best) return best;
 
-  // 2. Active pedestrians & handcart porters (exact per-instance 3D mesh raycast + façade occlusion check, F22)
-  if (peopleGroup && w > 0 && vh > 0) {
-    // Refresh InstancedMesh boundingSphere lazily on click (zero per-frame overhead, never misses moved crowds)
-    peopleGroup.traverse((obj) => {
-      if (obj instanceof THREE.InstancedMesh) {
-        if (obj.count > 0) obj.computeBoundingSphere();
-        else obj.boundingSphere = null;
-      }
-    });
-    const pHits = raycaster.intersectObject(peopleGroup, true);
-    for (const hit of pHits) {
-      const ids = hit.object.userData?.personIds as number[] | undefined;
-      const pid = hit.instanceId !== undefined && ids ? ids[hit.instanceId] : undefined;
-      if (pid === undefined) continue;
-      if (hit.distance < rayOccluderDist - 0.05) {
-        return { kind: 'person', id: pid };
-      }
-    }
-  }
+  // 3. Active pedestrian proximity fallback (when peopleGroup was omitted or open-ground near-miss)
   bestDist = 20;
   bestCamDist = Infinity;
   for (const person of sim.people.people) {
