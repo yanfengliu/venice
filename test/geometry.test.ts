@@ -13,6 +13,7 @@ import { BirdsLayer } from '../src/render/dynamic/birds-layer.ts';
 import { PeopleLayer } from '../src/render/dynamic/people-layer.ts';
 import { VesselLayer } from '../src/render/dynamic/vessel-layer.ts';
 import { assertRequiredModels, decodeModel, type Model, type ModelInfo } from '../src/render/models/library.ts';
+import { hazeFor, stepHaze } from '../src/render/stage.ts';
 import { buildBridgesAndRails } from '../src/render/static/bridges.ts';
 import { buildBuildings } from '../src/render/static/buildings.ts';
 import { buildGround } from '../src/render/static/ground.ts';
@@ -26,6 +27,7 @@ import { elevationAt, PIAZZA_SAN_MARCO_RING } from '../src/shared/sestieri.ts';
 import { WalkNet } from '../src/sim/city/walk-net.ts';
 import { CONFIG } from '../src/sim/config.ts';
 import { Sim } from '../src/sim/sim.ts';
+import { WEATHER_PRESETS } from '../src/sim/water/weather.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -2550,12 +2552,184 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const bridgesGrp = buildBridgesAndRails(layout.streets);
     const bridgesMesh = bridgesGrp.getObjectByName('venice-bridges') as THREE.Mesh;
     expect(bridgesMesh).toBeDefined();
-    // Every stone bridge emits >= 4 vertical wall quads per segment (outer -n, outer +n, inner +n, inner -n) + end caps
+    // Direct inward-facing parapet triangle normal & vertical-span verification across Ponte della Paglia + 25 sampled
+    // bridges (fails immediately if inner parapet faces are omitted or back-face culled, R17!).
     const brPosAttr = bridgesMesh.geometry.getAttribute('position');
-    expect(brPosAttr.count, 'solid 3D bridge parapets emit inner faces and abutment end caps (R17)').toBeGreaterThan(layout.streets.bridges.length * 6 * 36);
+    const brIdxAttr = bridgesMesh.geometry.getIndex();
+    const brTriCount = brIdxAttr ? brIdxAttr.count / 3 : brPosAttr.count / 3;
+    const sampledBridges = [
+      ...pagliaBridges,
+      ...layout.streets.bridges.filter((b) => b.style === 'rialto' || b.style === 'accademia' || b.style === 'scalzi' || b.style === 'costituzione'),
+      ...layout.streets.bridges.filter((b) => b.style === 'stone' || b.style === 'iron').filter((_, idx) => idx % 20 === 0).slice(0, 22),
+    ];
+    const brInnerStats = sampledBridges.map((br) => {
+      const dx = br.x1 - br.x0;
+      const dy = br.y1 - br.y0;
+      const len = Math.hypot(dx, dy);
+      const ux = dx / len;
+      const uy = dy / len;
+      const nx = -uy;
+      const ny = ux;
+      const hw = br.width * 0.5;
+      const paraW = br.style === 'rialto' ? 0.34 : 0.24;
+      const innerHW = hw - paraW;
+      const segs =
+        br.style === 'rialto'
+          ? 16
+          : br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione'
+            ? 12
+            : 6;
+      return { br, dx, dy, len, ux, uy, nx, ny, innerHW, segs, negTris: 0, posTris: 0, negSpan: 0, posSpan: 0 };
+    });
+    for (let t = 0; t < brTriCount; t += 1) {
+      const i0 = brIdxAttr ? brIdxAttr.getX(t * 3) : t * 3;
+      const i1 = brIdxAttr ? brIdxAttr.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = brIdxAttr ? brIdxAttr.getX(t * 3 + 2) : t * 3 + 2;
+      const x0 = brPosAttr.getX(i0), y0 = brPosAttr.getY(i0), z0 = brPosAttr.getZ(i0);
+      const x1 = brPosAttr.getX(i1), y1 = brPosAttr.getY(i1), z1 = brPosAttr.getZ(i1);
+      const x2 = brPosAttr.getX(i2), y2 = brPosAttr.getY(i2), z2 = brPosAttr.getZ(i2);
+      const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+      const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+      const fnx = e1y * e2z - e1z * e2y;
+      const fny = e1z * e2x - e1x * e2z;
+      const fnz = e1x * e2y - e1y * e2x;
+      const fl = Math.hypot(fnx, fny, fnz);
+      if (fl < 1e-6) continue;
+      // Vertical face only (|ny| < 0.1)
+      if (Math.abs(fny / fl) > 0.1) continue;
+      // Map-space centroid & outward normal (mapX = X, mapY = -Z)
+      const cx = (x0 + x1 + x2) / 3;
+      const cy = -(z0 + z1 + z2) / 3;
+      const mnX = fnx / fl;
+      const mnY = -fnz / fl;
+      const vSpan = Math.max(y0, y1, y2) - Math.min(y0, y1, y2);
+      if (vSpan < 0.70) continue;
+      for (const st of brInnerStats) {
+        const proj = ((cx - st.br.x0) * st.dx + (cy - st.br.y0) * st.dy) / st.len;
+        if (proj < 0 || proj > st.len) continue;
+        const sPerp = (-(cx - st.br.x0) * st.dy + (cy - st.br.y0) * st.dx) / st.len;
+        const dotN = mnX * st.nx + mnY * st.ny;
+        if (Math.abs(sPerp + st.innerHW) < 0.04 && dotN > 0.92) {
+          st.negTris += 1;
+          if (vSpan > st.negSpan) st.negSpan = vSpan;
+        } else if (Math.abs(sPerp - st.innerHW) < 0.04 && dotN < -0.92) {
+          st.posTris += 1;
+          if (vSpan > st.posSpan) st.posSpan = vSpan;
+        }
+      }
+    }
+    for (const st of brInnerStats) {
+      expect(st.negTris, `${st.br.name ?? st.br.id} emits solid inward-facing -n parapet wall triangles (R17)`).toBeGreaterThanOrEqual(st.segs * 2);
+      expect(st.posTris, `${st.br.name ?? st.br.id} emits solid inward-facing +n parapet wall triangles (R17)`).toBeGreaterThanOrEqual(st.segs * 2);
+      expect(Math.min(st.negSpan, st.posSpan), `${st.br.name ?? st.br.id} inner parapet height >= 0.85 m (R17)`).toBeGreaterThanOrEqual(0.85);
+    }
 
-    // 5. R17 whole-class marina timber pier integrity: piers are a dedicated 3D timber mesh (NOT flat 2D strips
-    // in venice-embankments using vertical algae/brick texture!), with solid vertical faces and submerged oak pilings!
+    // 4b. R17 whole-class pedestrian-vs-parapet clearance: across 45 s of production 11:30 seed-7 opening (including
+    // 60 FPS sub-frames at t=31..34 s covering pedestrian 633 on Ponte de le Balote), ZERO animated body vertices
+    // penetrate inside any bridge parapet masonry across all 499 bridges!
+    {
+      const WARM_UP_S = 12 * 60;
+      const pSim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - WARM_UP_S, weather: 'clear', moseMode: 'auto' });
+      pSim.warmUp(WARM_UP_S - 1);
+      const pPl = new PeopleLayer(models, layout);
+      pPl.update(pSim.people.people, 0, pSim.tide.passerelleDeployed, 1);
+      pPl.capturePrev();
+      pSim.step();
+      const pPos = models.get('venice-person')!.geometry.getAttribute('position');
+      const bodyVerts: [number, number, number][] = [];
+      for (let i = 0; i < pPos.count; i += 1) bodyVerts.push([pPos.getX(i), pPos.getY(i), pPos.getZ(i)]);
+      const brInfo = layout.streets.bridges.map((br) => {
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len = Math.hypot(dx, dy);
+        const hw = br.width * 0.5;
+        const paraW = br.style === 'rialto' ? 0.34 : br.style === 'accademia' ? 0.32 : 0.24;
+        const outerHW = br.style === 'accademia' ? hw + 0.04 : hw;
+        const paraH = br.style === 'rialto' ? 1.25 : br.style === 'accademia' ? 1.26 : 0.94;
+        const deckThick = br.style === 'rialto' ? 1.05 : 0.44;
+        const baseZ = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
+        const segs =
+          br.style === 'rialto'
+            ? 16
+            : br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione'
+              ? 12
+              : 6;
+        return { br, dx, dy, len, innerHW: hw - paraW, outerHW, paraH, deckThick, baseZ, segs };
+      });
+      const deckZ = (b: (typeof brInfo)[number], proj: number): number => {
+        const u = Math.max(0, Math.min(1, proj / b.len));
+        const f = u * b.segs;
+        const i0 = Math.min(b.segs - 1, Math.floor(f));
+        const a = f - i0;
+        return b.baseZ + 0.25 + bridgeArchOffset(i0 / b.segs, b.br.arch) * (1 - a) + bridgeArchOffset((i0 + 1) / b.segs, b.br.arch) * a;
+      };
+      let parapetPenetrations = 0;
+      const pMeshPar = pPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
+      const pStride = pMeshPar.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+      const m4Par = new THREE.Matrix4();
+      for (let sec = 0; sec < 45; sec += 1) {
+        const alphas = sec >= 31 && sec <= 33 ? Array.from({ length: 15 }, (_, k) => k / 15) : [0.0, 0.25, 0.5, 0.75];
+        for (const alpha of alphas) {
+          pPl.update(pSim.people.people, sec + alpha, pSim.tide.passerelleDeployed, alpha);
+          for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+            pMeshPar.getMatrixAt(idxI, m4Par);
+            const e = m4Par.elements;
+            const wx0 = e[12], wy0 = -e[14], wz0 = e[13];
+            const gPhase = pStride.getX(idxI), gAmp = pStride.getY(idxI);
+            const gSin = gAmp > 0.01 ? Math.sin(gPhase) : 0;
+            const gSwing = gSin * 0.44 * gAmp;
+            const cL = Math.cos(gSwing), sPos = Math.sin(gSwing);
+            const armA = gSwing * 0.72, cA = Math.cos(armA), sAPos = Math.sin(armA);
+            for (let bi = 0; bi < brInfo.length; bi += 1) {
+              const b = brInfo[bi];
+              const projC = ((wx0 - b.br.x0) * b.dx + (wy0 - b.br.y0) * b.dy) / b.len;
+              if (projC < -0.6 || projC > b.len + 0.6) continue;
+              const perpC = Math.abs(-(wx0 - b.br.x0) * b.dy + (wy0 - b.br.y0) * b.dx) / b.len;
+              if (perpC > b.outerHW + 0.6) continue;
+              if (wz0 < deckZ(b, projC) - 0.45) continue;
+              for (let vi = 0; vi < bodyVerts.length; vi += 1) {
+                const vx = bodyVerts[vi][0];
+                let ty = bodyVerts[vi][1];
+                let tz = bodyVerts[vi][2];
+                if (gAmp > 0.01) {
+                  if (ty < 0.80 && Math.abs(vx) > 0.02) {
+                    const sL = vx < 0 ? sPos : -sPos;
+                    const dy = ty - 0.80;
+                    ty = Math.max(0, 0.80 + dy * cL - tz * sL);
+                    tz = dy * sL + tz * cL;
+                  } else if (ty >= 0.74 && ty <= 1.32 && Math.abs(vx) > 0.20) {
+                    const sA = vx < 0 ? -sAPos : sAPos;
+                    const dy = ty - 1.30;
+                    ty = 1.30 + dy * cA - tz * sA;
+                    tz = dy * sA + tz * cA;
+                  }
+                  if (ty >= 0.78) ty += Math.abs(gSin) * 0.032 * gAmp;
+                }
+                const wx = e[0] * vx + e[4] * ty + e[8] * tz + e[12];
+                const wy = -(e[2] * vx + e[6] * ty + e[10] * tz + e[14]);
+                const wz = e[1] * vx + e[5] * ty + e[9] * tz + e[13];
+                const proj = ((wx - b.br.x0) * b.dx + (wy - b.br.y0) * b.dy) / b.len;
+                if (proj <= 0.005 || proj >= b.len - 0.005) continue;
+                const perp = Math.abs(-(wx - b.br.x0) * b.dy + (wy - b.br.y0) * b.dx) / b.len;
+                if (perp <= b.innerHW + 0.001 || perp >= b.outerHW - 0.001) continue;
+                const dz = deckZ(b, proj);
+                if (wz >= dz - b.deckThick + 0.005 && wz <= dz + b.paraH - 0.005) {
+                  parapetPenetrations += 1;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        pPl.capturePrev();
+        pSim.step();
+      }
+      expect(parapetPenetrations, 'zero animated pedestrian vertices penetrate any solid bridge parapet across 45 s (R17)').toBe(0);
+    }
+
+    // 5. R17 whole-class marina timber pier integrity: piers are a dedicated 3D timber mesh with solid 24 cm
+    // deck side-skirts (strictly inside y in [0.80, 1.12], independent of pilings!), submerged oak pilings,
+    // AND zero outside-corner gaps across ALL separate-path angled OSM pier junctions (including (-445.4, -930.9))!
     const gndCheck = buildGround(layout.land, layout.canals, layout.buildings, layout.streets);
     const piersMesh = gndCheck.group.getObjectByName('venice-timber-piers') as THREE.Mesh;
     const embMesh = gndCheck.group.getObjectByName('venice-embankments') as THREE.Mesh;
@@ -2565,12 +2739,92 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const pBB = piersMesh.geometry.boundingBox!;
     expect(pBB.min.y, 'timber pier oak pilings extend below lagoon waterline (<= -1.5 m, R17)').toBeLessThanOrEqual(-1.5);
     expect(pBB.max.y, 'timber pier bollards rise above deck (>= 1.25 m, R17)').toBeGreaterThanOrEqual(1.25);
+    // Direct deck-thickness check strictly in the deck band y in [0.80, 1.12] (pilings span -1.8..0.55 and 0.55..1.38!)
+    const pierPos = piersMesh.geometry.getAttribute('position');
+    const pierIdx = piersMesh.geometry.getIndex();
+    const pierTris = pierIdx ? pierIdx.count / 3 : pierPos.count / 3;
+    let pierDeckTopTris = 0;
+    let pierDeckSkirtTris = 0;
+    for (let t = 0; t < pierTris; t += 1) {
+      const i0 = pierIdx ? pierIdx.getX(t * 3) : t * 3;
+      const i1 = pierIdx ? pierIdx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = pierIdx ? pierIdx.getX(t * 3 + 2) : t * 3 + 2;
+      const y0 = pierPos.getY(i0), y1 = pierPos.getY(i1), y2 = pierPos.getY(i2);
+      const minY = Math.min(y0, y1, y2);
+      const maxY = Math.max(y0, y1, y2);
+      if (minY < 0.80 || maxY > 1.12) continue;
+      const x0 = pierPos.getX(i0), z0 = pierPos.getZ(i0);
+      const x1 = pierPos.getX(i1), z1 = pierPos.getZ(i1);
+      const x2 = pierPos.getX(i2), z2 = pierPos.getZ(i2);
+      const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+      const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+      const fnx = e1y * e2z - e1z * e2y;
+      const fny = e1z * e2x - e1x * e2z;
+      const fnz = e1x * e2y - e1y * e2x;
+      const fl = Math.hypot(fnx, fny, fnz);
+      if (fl < 1e-6) continue;
+      const ny = fny / fl;
+      if (ny > 0.9 && minY >= 1.07) pierDeckTopTris += 1;
+      else if (Math.abs(ny) < 0.1 && minY <= 0.85 && maxY >= 1.07 && maxY - minY >= 0.20) pierDeckSkirtTris += 1;
+    }
+    expect(pierDeckTopTris, 'timber piers emit upward-facing planked deck top triangles (R17)').toBeGreaterThan(500);
+    expect(pierDeckSkirtTris, 'timber piers emit solid >=20 cm vertical deck side-skirt faces (fails on zero-thickness strips, R17)').toBeGreaterThan(500);
+    // Raycast 0.60 m out along the outside-corner bisector of EVERY angled shared-endpoint junction between separate OSM pier paths
+    piersMesh.updateMatrixWorld(true);
+    const pierEnds: { pi: number; x: number; y: number; dx: number; dy: number }[] = [];
+    for (let pi = 0; pi < layout.land.piers.length; pi += 1) {
+      const line = layout.land.piers[pi];
+      if (line.length < 4) continue;
+      const n = line.length / 2;
+      const l0 = Math.hypot(line[2] - line[0], line[3] - line[1]) || 1;
+      pierEnds.push({ pi, x: line[0], y: line[1], dx: (line[2] - line[0]) / l0, dy: (line[3] - line[1]) / l0 });
+      const ax = line[(n - 1) * 2], ay = line[(n - 1) * 2 + 1];
+      const bx = line[(n - 2) * 2], by = line[(n - 2) * 2 + 1];
+      const l1 = Math.hypot(bx - ax, by - ay) || 1;
+      pierEnds.push({ pi, x: ax, y: ay, dx: (bx - ax) / l1, dy: (by - ay) / l1 });
+    }
+    const pierRc = new THREE.Raycaster();
+    const downDir = new THREE.Vector3(0, -1, 0);
+    let angledPierJunctions = 0;
+    let missedPierJunctions = 0;
+    for (let i = 0; i < pierEnds.length; i += 1) {
+      for (let j = i + 1; j < pierEnds.length; j += 1) {
+        if (pierEnds[i].pi === pierEnds[j].pi) continue;
+        if (Math.hypot(pierEnds[i].x - pierEnds[j].x, pierEnds[i].y - pierEnds[j].y) > 0.05) continue;
+        const dot = pierEnds[i].dx * pierEnds[j].dx + pierEnds[i].dy * pierEnds[j].dy;
+        if (Math.abs(dot) > 0.92) continue;
+        const bx = -(pierEnds[i].dx + pierEnds[j].dx);
+        const by = -(pierEnds[i].dy + pierEnds[j].dy);
+        const bl = Math.hypot(bx, by);
+        if (bl < 1e-4) continue;
+        angledPierJunctions += 1;
+        const qx = pierEnds[i].x + (bx / bl) * 0.60;
+        const qy = pierEnds[i].y + (by / bl) * 0.60;
+        pierRc.set(new THREE.Vector3(qx, 5, -qy), downDir);
+        const hits = pierRc.intersectObject(piersMesh, false);
+        if (hits.length === 0 || hits[0].point.y < 1.05) missedPierJunctions += 1;
+      }
+    }
+    expect(angledPierJunctions, 'all separate-path angled OSM pier junctions are audited (R17)').toBeGreaterThanOrEqual(27);
+    expect(missedPierJunctions, 'zero outside-corner deck gaps at separate-path angled OSM pier junctions (R17)').toBe(0);
 
-    // 6. R17 whole-class street lamp placement: ZERO rendered lantern globes sit in open water or inside bridges!
+    // 6. R17 whole-class street lamp placement: ZERO rendered lantern globes sit in open water, inside bridges,
+    // OR inside building footprints!
     const propsCheck = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets);
     const globesMesh = propsCheck.group.getObjectByName('venice-lantern-globes') as THREE.Mesh;
     const gPos = globesMesh.geometry.getAttribute('position');
-    let wetOrBridgeLamps = 0;
+    const bldgBBoxes = layout.buildings.map((b) => {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let k = 0; k < b.poly.length; k += 2) {
+        const px = b.poly[k], py = b.poly[k + 1];
+        if (px < x0) x0 = px;
+        if (px > x1) x1 = px;
+        if (py < y0) y0 = py;
+        if (py > y1) y1 = py;
+      }
+      return { x0, y0, x1, y1, poly: b.poly, holes: b.holes };
+    });
+    let wetOrBridgeOrBuildingLamps = 0;
     // Each lantern globe box is 5 quads = 30 vertices; sample center of each globe
     for (let i = 0; i + 29 < gPos.count; i += 30) {
       let sx = 0;
@@ -2595,14 +2849,32 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const perp = Math.abs(-(lx - br.x0) * dy + (ly - br.y0) * dx) / len;
         return proj >= -0.4 && proj <= len + 0.4 && perp <= br.width * 0.5 + 0.4;
       });
-      if (!onIsl || inCut || onBr) wetOrBridgeLamps += 1;
+      const inBldg = bldgBBoxes.some(
+        (b) =>
+          lx >= b.x0 &&
+          lx <= b.x1 &&
+          ly >= b.y0 &&
+          ly <= b.y1 &&
+          pointInFlatRing(lx, ly, b.poly) &&
+          !(b.holes ?? []).some((h) => pointInFlatRing(lx, ly, h)),
+      );
+      if (!onIsl || inCut || onBr || inBldg) wetOrBridgeOrBuildingLamps += 1;
     }
     expect(gPos.count, 'valid dry Venetian street lanterns remain rendered').toBeGreaterThan(250 * 30);
-    expect(wetOrBridgeLamps, 'zero street lamps stand in open canal water or inside bridge footprints (R17)').toBe(0);
+    expect(wetOrBridgeOrBuildingLamps, 'zero street lamps stand in open water, inside bridge footprints, or inside buildings (R17)').toBe(0);
 
     // 7. R17 whole-class pause-freeze check: constant (animSeconds, interpAlpha) produces bit-for-bit identical
-    // pedestrian walking strides, pedestrian matrices, vessel matrices, and bird matrices, and main.ts never advances
-    // animSeconds or snaps interpAlpha while paused!
+    // pedestrian walking strides, pedestrian matrices, vessel matrices, and bird matrices; paused atmosphere updates
+    // (dt = 0) never snap or advance an in-progress fog transition; and main.ts never advances animSeconds or snaps interpAlpha!
+    const clearHaze = hazeFor(WEATHER_PRESETS.find((w) => w.id === 'clear')!);
+    const caigoHaze = hazeFor(WEATHER_PRESETS.find((w) => w.id === 'caigo')!);
+    const midHaze = stepHaze(clearHaze, caigoHaze, 1 / 60, false);
+    expect(midHaze, 'running 1 frame toward Caigo advances haze partway').toBeGreaterThan(clearHaze);
+    expect(midHaze, 'running 1 frame toward Caigo does not finish haze transition').toBeLessThan(caigoHaze);
+    expect(stepHaze(midHaze, caigoHaze, 0, false), 'pausing (dt=0) freezes in-progress fog haze bit-for-bit (R17)').toBe(midHaze);
+    expect(stepHaze(clearHaze, caigoHaze, 0, true), 'explicit initial snap initializes weather haze cleanly').toBe(caigoHaze);
+    const stageSrc = readFileSync(join(repoRoot, 'src/render/stage.ts'), 'utf8');
+    expect(stageSrc, 'stage.ts must not snap haze to target when dt === 0 (R17)').not.toMatch(/dt\s*>\s*0\s*\?\s*dt\s*\*\s*2\.5\s*:\s*1/);
     const birdsCheck = new BirdsLayer();
     salPLayer.update(salSim.people.people, 42.5, salSim.tide.passerelleDeployed, 0.37);
     salVLayer.update(salSim.marine.vessels, salSim.tide.lagoonLevelM, 0, 42.5, 0, 0, undefined, 0.37);

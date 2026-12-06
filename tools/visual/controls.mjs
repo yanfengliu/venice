@@ -112,27 +112,36 @@ try {
   const s1 = await page.evaluate(() => window.__venice.time());
   await check('60x advances clock smoothly', s1 - s0 > 25 && s1 - s0 < 180, `${Math.round(s1 - s0)} sim-s in 1 s`);
 
+  // Trigger Caigo fog transition, render 1 frame mid-transition, pause via Space, and verify immediate-frame
+  // AND 600 ms freeze across clock, fog/haze, strides, pedestrians, vessels, birds, and water (R17)!
+  await page.click('[data-weather="caigo"]');
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
   await page.keyboard.press('Space');
-  await page.waitForTimeout(80);
   const p0 = await page.evaluate(() => ({ time: window.__venice.time(), audit: window.__venice.pauseAudit() }));
-  await page.waitForTimeout(600);
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
   const p1 = await page.evaluate(() => ({ time: window.__venice.time(), audit: window.__venice.pauseAudit() }));
-  const pauseFrozen =
-    p1.time === p0.time &&
-    p1.audit.speed === 0 &&
-    p1.audit.animSeconds === p0.audit.animSeconds &&
-    p1.audit.interpAlpha === p0.audit.interpAlpha &&
-    p1.audit.waterTime === p0.audit.waterTime &&
-    JSON.stringify(p1.audit.sampleStrides) === JSON.stringify(p0.audit.sampleStrides) &&
-    JSON.stringify(p1.audit.samplePeoplePos) === JSON.stringify(p0.audit.samplePeoplePos) &&
-    JSON.stringify(p1.audit.sampleBirds) === JSON.stringify(p0.audit.sampleBirds) &&
-    JSON.stringify(p1.audit.vesselsSample) === JSON.stringify(p0.audit.vesselsSample);
+  await page.waitForTimeout(600);
+  const p2 = await page.evaluate(() => ({ time: window.__venice.time(), audit: window.__venice.pauseAudit() }));
+  const samePauseSample = (a, b) =>
+    b.time === a.time &&
+    b.audit.speed === 0 &&
+    b.audit.animSeconds === a.audit.animSeconds &&
+    b.audit.interpAlpha === a.audit.interpAlpha &&
+    b.audit.waterTime === a.audit.waterTime &&
+    b.audit.haze === a.audit.haze &&
+    b.audit.fogDensity === a.audit.fogDensity &&
+    JSON.stringify(b.audit.sampleStrides) === JSON.stringify(a.audit.sampleStrides) &&
+    JSON.stringify(b.audit.samplePeoplePos) === JSON.stringify(a.audit.samplePeoplePos) &&
+    JSON.stringify(b.audit.sampleBirds) === JSON.stringify(a.audit.sampleBirds) &&
+    JSON.stringify(b.audit.vesselsSample) === JSON.stringify(a.audit.vesselsSample);
+  const pauseFrozen = p0.audit.speed === 0 && p0.audit.haze < 0.85 && samePauseSample(p0, p1) && samePauseSample(p0, p2);
   await check(
-    'Space pauses clock and freezes all pedestrian strides, vessels, birds, and water',
+    'Space pauses clock and freezes fog transition, pedestrian strides, vessels, birds, and water immediately',
     pauseFrozen,
-    `dt=${p1.time - p0.time}, dAnim=${(p1.audit.animSeconds - p0.audit.animSeconds).toFixed(4)}, dWater=${(p1.audit.waterTime - p0.audit.waterTime).toFixed(4)}`,
+    `dt=${p2.time - p0.time}, haze=${p0.audit.haze.toFixed(4)}->${p1.audit.haze.toFixed(4)}->${p2.audit.haze.toFixed(4)}, fog=${p0.audit.fogDensity.toFixed(6)}->${p1.audit.fogDensity.toFixed(6)}->${p2.audit.fogDensity.toFixed(6)}, dAnim=${(p2.audit.animSeconds - p0.audit.animSeconds).toFixed(4)}`,
   );
   await page.keyboard.press('Space');
+  await page.click('[data-weather="clear"]');
   await page.click('[data-speed="1"]');
   await page.keyboard.press('BracketRight');
   const spUp = await page.evaluate(() => JSON.parse(window.render_game_to_text()).speed);

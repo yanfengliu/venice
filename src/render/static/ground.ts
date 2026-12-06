@@ -447,45 +447,85 @@ export function buildGround(
         }
       }
     }
-    // Solid 10-sided timber junction pads with planar plank UVs (no radial pinwheel!) at every bend & touching joint
-    const emitCornerPad = (cx: number, cy: number): void => {
-      const r = PIER_W * 0.52;
-      const segs = 10;
-      const zTop = PIER_TOP + 0.003;
-      const uvS = 0.42;
-      for (let s = 0; s < segs; s += 1) {
-        const a0 = (s / segs) * Math.PI * 2;
-        const a1 = ((s + 1) / segs) * Math.PI * 2;
-        const x0 = cx + Math.cos(a0) * r;
-        const y0 = cy + Math.sin(a0) * r;
-        const x1 = cx + Math.cos(a1) * r;
-        const y1 = cy + Math.sin(a1) * r;
-        pierBuilder.quad(x0, y0, PIER_BOT, x1, y1, PIER_BOT, x1, y1, zTop, x0, y0, zTop, pierBeamCol, 0, 0, 0.4, 0.2);
-        pierBuilder.tri(
-          cx,
-          cy,
-          zTop,
-          x0,
-          y0,
-          zTop,
-          x1,
-          y1,
-          zTop,
-          pierDeckCol,
-          cx * uvS,
-          cy * uvS,
-          x0 * uvS,
-          y0 * uvS,
-          x1 * uvS,
-          y1 * uvS,
-        );
-      }
-    };
+    // Solid 12-sided timber junction pads with planar plank UVs (no radial pinwheel!) at every interior bend,
+    // self-closing endpoint, and separate-path OSM shared/T-junction endpoint (deduplicated per 0.25 m cell, R17).
+  }
+  const padKeys = new Set<string>();
+  const emitCornerPad = (cx: number, cy: number): void => {
+    const key = `${Math.round(cx * 4)},${Math.round(cy * 4)}`;
+    if (padKeys.has(key)) return;
+    padKeys.add(key);
+    const r = PIER_W * 0.52;
+    const segs = 12;
+    const zTop = PIER_TOP + 0.003;
+    const uvS = 0.42;
+    for (let s = 0; s < segs; s += 1) {
+      const a0 = (s / segs) * Math.PI * 2;
+      const a1 = ((s + 1) / segs) * Math.PI * 2;
+      const x0 = cx + Math.cos(a0) * r;
+      const y0 = cy + Math.sin(a0) * r;
+      const x1 = cx + Math.cos(a1) * r;
+      const y1 = cy + Math.sin(a1) * r;
+      pierBuilder.quad(x0, y0, PIER_BOT, x1, y1, PIER_BOT, x1, y1, zTop, x0, y0, zTop, pierBeamCol, 0, 0, 0.4, 0.2);
+      pierBuilder.tri(
+        cx,
+        cy,
+        zTop,
+        x0,
+        y0,
+        zTop,
+        x1,
+        y1,
+        zTop,
+        pierDeckCol,
+        cx * uvS,
+        cy * uvS,
+        x0 * uvS,
+        y0 * uvS,
+        x1 * uvS,
+        y1 * uvS,
+      );
+    }
+  };
+  const pierTouchDist2 = (PIER_W * 0.75) * (PIER_W * 0.75);
+  for (let pi = 0; pi < land.piers.length; pi += 1) {
+    const line = land.piers[pi];
+    if (line.length < 4) continue;
+    const nPts = line.length / 2;
     for (let k = 1; k < nPts - 1; k += 1) {
       emitCornerPad(line[k * 2], line[k * 2 + 1]);
     }
     if (Math.hypot(line[0] - line[(nPts - 1) * 2], line[1] - line[(nPts - 1) * 2 + 1]) < PIER_W) {
       emitCornerPad(line[0], line[1]);
+    }
+    // Check both endpoints against every other OSM pier polyline (covers all angled shared-endpoint & T-junction joints!)
+    const endpoints: [number, number][] = [
+      [line[0], line[1]],
+      [line[(nPts - 1) * 2], line[(nPts - 1) * 2 + 1]],
+    ];
+    for (const [ex, ey] of endpoints) {
+      let touchesOther = false;
+      for (let pj = 0; pj < land.piers.length && !touchesOther; pj += 1) {
+        if (pj === pi) continue;
+        const other = land.piers[pj];
+        for (let k = 0; k < other.length - 2; k += 2) {
+          const ax = other[k];
+          const ay = other[k + 1];
+          const bx = other[k + 2];
+          const by = other[k + 3];
+          const dx = bx - ax;
+          const dy = by - ay;
+          const l2 = dx * dx + dy * dy;
+          const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((ex - ax) * dx + (ey - ay) * dy) / l2)) : 0;
+          const px = ax + dx * t;
+          const py = ay + dy * t;
+          if ((ex - px) * (ex - px) + (ey - py) * (ey - py) <= pierTouchDist2) {
+            touchesOther = true;
+            break;
+          }
+        }
+      }
+      if (touchesOther) emitCornerPad(ex, ey);
     }
   }
   const timberPbr = timberDeckTextures();

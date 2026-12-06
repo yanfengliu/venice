@@ -28,6 +28,13 @@ export function hazeFor(weather: WeatherState): number {
   return Math.max(vis, cloud);
 }
 
+/** Advance smoothed atmospheric haze toward `targetHaze`. When paused (`dt <= 0`) and not snapping, haze freezes exactly. */
+export function stepHaze(current: number, targetHaze: number, dt: number, snap = false): number {
+  if (snap) return targetHaze;
+  if (!(dt > 0)) return current;
+  return current + (targetHaze - current) * Math.min(1, dt * 2.5);
+}
+
 export interface StageOptions {
   canvas: HTMLCanvasElement;
   preserveDrawingBuffer?: boolean;
@@ -116,6 +123,7 @@ export class Stage {
   private lastShadowY = Number.NaN;
   private lastShadowSpan = Number.NaN;
   private lastShadowSun = Number.NaN;
+  private atmosphereInitialized = false;
 
   constructor(options: StageOptions) {
     this.renderer = new THREE.WebGLRenderer({
@@ -220,13 +228,22 @@ export class Stage {
   }
 
   /** Update sun, Canaletto sky, IBL environment, fog, night stars, rain and shadow frustum centred on camera focus. */
-  updateAtmosphere(secondsOfDay: number, weather: WeatherState, focusX: number, focusY: number, distance: number, dt: number): void {
+  updateAtmosphere(
+    secondsOfDay: number,
+    weather: WeatherState,
+    focusX: number,
+    focusY: number,
+    distance: number,
+    dt: number,
+    snap = false,
+  ): void {
     const pos = sunAt(secondsOfDay);
     this.sunDir = pos.dir;
     this.day = daylight(secondsOfDay);
     this.golden = goldenHour(secondsOfDay);
     const targetHaze = hazeFor(weather);
-    this.haze += (targetHaze - this.haze) * Math.min(1, dt > 0 ? dt * 2.5 : 1);
+    this.haze = stepHaze(this.haze, targetHaze, dt, snap || !this.atmosphereInitialized);
+    this.atmosphereInitialized = true;
 
     // Three.js world vector toward sun: (east, up, -north)
     const sx = pos.dir[0];
@@ -317,19 +334,21 @@ export class Stage {
     starMat.opacity = THREE.MathUtils.clamp((1 - this.day) * (1 - weather.clouds * 0.85), 0, 0.9);
     this.stars.visible = starMat.opacity > 0.02;
 
-    // Rain streaks during Scirocco / Acqua Alta
+    // Rain streaks during Scirocco / Acqua Alta (frozen cleanly while paused when dt <= 0)
     this.rainPoints.visible = weather.rain > 0.08;
     if (this.rainPoints.visible) {
       this.rainMat.opacity = weather.rain * 0.45;
       this.rainPoints.position.set(focusX, 0, -focusY);
-      const attr = this.rainPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
-      const fall = dt * 65;
-      for (let i = 0; i < attr.count; i += 1) {
-        let y = attr.getY(i) - fall;
-        if (y < 0) y += 160;
-        attr.setY(i, y);
+      if (dt > 0) {
+        const attr = this.rainPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+        const fall = dt * 65;
+        for (let i = 0; i < attr.count; i += 1) {
+          let y = attr.getY(i) - fall;
+          if (y < 0) y += 160;
+          attr.setY(i, y);
+        }
+        attr.needsUpdate = true;
       }
-      attr.needsUpdate = true;
     }
   }
 

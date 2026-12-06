@@ -382,6 +382,8 @@ async function start(): Promise<void> {
         animSeconds,
         interpAlpha: Math.min(1, Math.max(0, owed / CONFIG.dt)),
         waterTime,
+        haze: stage.haze,
+        fogDensity: stage.fog.density,
         sampleStrides,
         samplePeoplePos,
         sampleBirds,

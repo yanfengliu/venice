@@ -94,7 +94,7 @@ try {
     { name: '03-bridge-accademia', view: { x: -278, y: -644, h: 4.0, distance: 56, tilt: 22, bearing: 35 } },
     { name: '04-marina-piers', view: { x: -440, y: -912, h: 1.5, distance: 45, tilt: 32, bearing: 25 } },
     { name: '05-cafe-san-marco', view: { x: 446, y: -356, h: 1.8, distance: 30, tilt: 28, bearing: 30 } },
-    { name: '06-market-rialto', view: { x: 238, y: 150, h: 2.2, distance: 34, tilt: 28, bearing: 120 } },
+    { name: '06-market-rialto', view: { x: 112, y: 245, h: 2.0, distance: 22, tilt: 30, bearing: 30 } },
     { name: '07-people-and-porter', view: { x: targets.porter.x, y: targets.porter.y, h: 1.4, distance: 18, tilt: 22, bearing: 40 } },
     { name: '08-vaporetto-and-water', view: { x: targets.vap.x, y: targets.vap.y, h: 2.0, distance: 34, tilt: 20, bearing: 50 } },
     { name: '09-gondola-and-rio', view: { x: targets.gond.x, y: targets.gond.y, h: 1.6, distance: 22, tilt: 22, bearing: 30 } },

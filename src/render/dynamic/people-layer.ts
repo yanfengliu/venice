@@ -162,6 +162,10 @@ interface BridgeRect {
   dy: number;
   len: number;
   halfW: number;
+  innerHW: number;
+  outerHW: number;
+  paraH: number;
+  deckThick: number;
   baseZ: number;
   arch: number;
   segs: number;
@@ -240,6 +244,13 @@ export class PeopleLayer {
   private readonly maxShoeReach: number = 0.5;
   private readonly maxCartReach: number = 1.1;
   private readonly minSoleY: number = 0;
+  private readonly maxBodyX: number = 0.33;
+  private readonly maxBodyZ: number = 0.15;
+  private readonly maxBodyY: number = 1.72;
+  private readonly maxAnimZ: number = 0.47;
+  private readonly maxCartX: number = 0.40;
+  private readonly maxCartZ: number = 0.58;
+  private readonly maxCartY: number = 1.40;
   /** Passerella street segments spatially hashed into 80 m cells so flooded 60x CPU frames stay < 4 ms (F32, R22). */
   private readonly passerellaSegs: {
     ax: number;
@@ -260,8 +271,10 @@ export class PeopleLayer {
   /** Exact deduplicated local-space XYZ triples `[lx0, minLy0, lz0, ...]` of every low shoe & wheel vertex (F32). */
   private readonly shoeVerts: number[] = [];
   private readonly soleVerts: number[] = [];
+  private readonly bodyVerts: number[] = [];
   private readonly cartVerts: number[] = [];
   private readonly wheelVerts: number[] = [];
+  private readonly cartBodyVerts: number[] = [];
   /** Exact pose cache keyed by person id so stationary/same-tick frames skip polygon queries (R22). */
   private readonly poseCache = new Map<number, CachedPose>();
   private lastPasserelleDeployed = false;
@@ -423,6 +436,11 @@ export class PeopleLayer {
         const len = Math.hypot(dx, dy);
         if (len < 1) continue;
         const halfW = br.width * 0.5;
+        const paraW = br.style === 'rialto' ? 0.34 : br.style === 'accademia' ? 0.32 : 0.24;
+        const outerHW = br.style === 'accademia' ? halfW + 0.04 : halfW;
+        const innerHW = Math.max(0.25, halfW - paraW);
+        const paraH = br.style === 'rialto' ? 1.25 : br.style === 'accademia' ? 1.26 : 0.94;
+        const deckThick = br.style === 'rialto' ? 1.05 : 0.44;
         const baseZ = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
         // Exact rendered segment count matching src/render/static/bridges.ts:323-328 (F32)
         const segs =
@@ -438,13 +456,17 @@ export class PeopleLayer {
           dy,
           len,
           halfW,
+          innerHW,
+          outerHW,
+          paraH,
+          deckThick,
           baseZ,
           arch: br.arch,
           segs,
-          minX: Math.min(br.x0, br.x1) - halfW - 3.5,
-          maxX: Math.max(br.x0, br.x1) + halfW + 3.5,
-          minY: Math.min(br.y0, br.y1) - halfW - 3.5,
-          maxY: Math.max(br.y0, br.y1) + halfW + 3.5,
+          minX: Math.min(br.x0, br.x1) - outerHW - 3.5,
+          maxX: Math.max(br.x0, br.x1) + outerHW + 3.5,
+          minY: Math.min(br.y0, br.y1) - outerHW - 3.5,
+          maxY: Math.max(br.y0, br.y1) + outerHW + 3.5,
         };
         addBoxToGrid(this.bridgeGrid, brBox, STRUCT_CELL);
         markStructMask(brBox, 1);
@@ -494,10 +516,42 @@ export class PeopleLayer {
       const pPos = personModel.geometry.getAttribute('position');
       if (pPos && pPos.count > 0) {
         let minSoleY = Infinity;
+        let maxBX = 0;
+        let maxBZ = 0;
+        let maxBY = 0;
+        let maxAZ = 0;
+        const cLMax = Math.cos(0.44);
+        const sLMax = Math.sin(0.44);
+        const cAMax = Math.cos(0.44 * 0.72);
+        const sAMax = Math.sin(0.44 * 0.72);
+        const seenBody = new Set<string>();
         for (let i = 0; i < pPos.count; i += 1) {
+          const vx = pPos.getX(i);
           const vy = pPos.getY(i);
+          const vz = pPos.getZ(i);
+          const bk = `${Math.round(vx * 100)},${Math.round(vy * 100)},${Math.round(vz * 100)}`;
+          if (!seenBody.has(bk)) {
+            seenBody.add(bk);
+            this.bodyVerts.push(vx, vy, vz);
+          }
           if (vy < minSoleY) minSoleY = vy;
+          if (Math.abs(vx) > maxBX) maxBX = Math.abs(vx);
+          if (Math.abs(vz) > maxBZ) maxBZ = Math.abs(vz);
+          if (vy > maxBY) maxBY = vy;
+          let az = Math.abs(vz);
+          if (vy < 0.80 && Math.abs(vx) > 0.02) {
+            const dy = vy - 0.80;
+            az = Math.max(Math.abs(dy * sLMax + vz * cLMax), Math.abs(-dy * sLMax + vz * cLMax));
+          } else if (vy >= 0.74 && vy <= 1.32 && Math.abs(vx) > 0.20) {
+            const dy = vy - 1.30;
+            az = Math.max(Math.abs(dy * sAMax + vz * cAMax), Math.abs(-dy * sAMax + vz * cAMax));
+          }
+          if (az > maxAZ) maxAZ = az;
         }
+        if (maxBX > 0) this.maxBodyX = maxBX;
+        if (maxBZ > 0) this.maxBodyZ = maxBZ;
+        if (maxBY > 0) this.maxBodyY = maxBY;
+        if (maxAZ > 0) this.maxAnimZ = Math.max(maxBZ, maxAZ);
         const minYByXZ = new Map<string, [number, number, number]>();
         const yCap = personModel.info.box[1] + 0.4;
         for (let i = 0; i < pPos.count; i += 1) {
@@ -562,10 +616,27 @@ export class PeopleLayer {
       const cPos = cartModel.geometry.getAttribute('position');
       if (cPos && cPos.count > 0) {
         let minWheelY = Infinity;
+        let maxCX = 0;
+        let maxCZ = 0;
+        let maxCY = 0;
+        const seenCart = new Set<string>();
         for (let i = 0; i < cPos.count; i += 1) {
+          const vx = cPos.getX(i);
           const vy = cPos.getY(i);
+          const vz = cPos.getZ(i);
+          const ck = `${Math.round(vx * 100)},${Math.round(vy * 100)},${Math.round(vz * 100)}`;
+          if (!seenCart.has(ck)) {
+            seenCart.add(ck);
+            this.cartBodyVerts.push(vx, vy, vz);
+          }
           if (vy < minWheelY) minWheelY = vy;
+          if (Math.abs(vx) > maxCX) maxCX = Math.abs(vx);
+          if (Math.abs(vz) > maxCZ) maxCZ = Math.abs(vz);
+          if (vy > maxCY) maxCY = vy;
         }
+        if (maxCX > 0) this.maxCartX = maxCX;
+        if (maxCZ > 0) this.maxCartZ = maxCZ;
+        if (maxCY > 0) this.maxCartY = maxCY;
         const minYByXZ = new Map<string, [number, number, number]>();
         const yCap = cartModel.info.box[1] + 0.45;
         for (let i = 0; i < cPos.count; i += 1) {
@@ -651,7 +722,7 @@ export class PeopleLayer {
     return (this.structMask[gy * this.structCols + gx] & bit) !== 0;
   }
 
-  /** Return true iff `(x, y)` sits strictly inside solid stone pavement or a rendered bridge deck (2 cm Float32 margin, F32). */
+  /** Return true iff `(x, y)` sits strictly inside solid stone pavement or a bridge clear carriageway (inside solid parapets, F32/R17). */
   private isSupportedPoint(x: number, y: number): boolean {
     if (!this.hasSupportIndex) return true;
     if (this.hasStructBit(x, y, 1)) {
@@ -664,11 +735,110 @@ export class PeopleLayer {
           const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
           if (proj < 0.02 || proj > br.len - 0.02) continue;
           const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
-          if (perp <= br.halfW - 0.02) return true;
+          if (perp <= br.innerHW - 0.02) return true;
         }
       }
     }
     return this.isOnSolidLand(x, y);
+  }
+
+  private bridgeDeckAtProj(br: BridgeRect, proj: number): number {
+    const u = Math.max(0, Math.min(1, proj / br.len));
+    const segF = u * br.segs;
+    const i0 = Math.min(br.segs - 1, Math.floor(segF));
+    const frac = segF - i0;
+    const z0 = br.baseZ + 0.25 + bridgeArchOffset(i0 / br.segs, br.arch);
+    const z1 = br.baseZ + 0.25 + bridgeArchOffset((i0 + 1) / br.segs, br.arch);
+    return z0 + (z1 - z0) * frac;
+  }
+
+  /** True iff any decoded (and optionally gait-swung) 3D vertex of an actor intersects a solid bridge parapet wall
+   *  `[innerHW, outerHW] x [dz - deckThick, dz + paraH]` at deck/abutment level (`rz >= dz - 0.45`, R17). */
+  private hitsBridgeParapet(
+    rx: number,
+    ry: number,
+    rz: number,
+    heading: number,
+    s: number,
+    isPerson: boolean,
+    gAmp = 0,
+    margin = 0.015,
+  ): boolean {
+    if (!this.hasSupportIndex || !this.hasStructBit(rx, ry, 1)) return false;
+    const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
+    if (!bList) return false;
+    const halfLat = isPerson ? this.maxBodyX : this.maxCartX;
+    const halfFwd = isPerson ? this.maxBodyZ + (this.maxAnimZ - this.maxBodyZ) * gAmp : this.maxCartZ;
+    const height = isPerson ? this.maxBodyY : this.maxCartY;
+    const hx = Math.cos(heading);
+    const hy = Math.sin(heading);
+    const lat = halfLat * s;
+    const fwd = halfFwd * s;
+    const topZ = rz + height * s;
+    const th = heading + Math.PI * 0.5;
+    const cs = Math.cos(th);
+    const sn = Math.sin(th);
+    const verts = isPerson ? this.bodyVerts : this.cartBodyVerts;
+    const gSins = isPerson && gAmp > 0.01 ? [-1, 0, 1] : [0];
+    for (let i = 0; i < bList.length; i += 1) {
+      const br = bList[i];
+      if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
+      const invL = 1 / br.len;
+      const ux = br.dx * invL;
+      const uy = br.dy * invL;
+      const cosA = Math.abs(hx * ux + hy * uy);
+      const sinA = Math.abs(-hx * uy + hy * ux);
+      const alongR = fwd * cosA + lat * sinA + margin;
+      const projC = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
+      if (projC + alongR <= 0 || projC - alongR >= br.len) continue;
+      const perpR = lat * cosA + fwd * sinA + margin;
+      const perpC = Math.abs(-(rx - br.x0) * br.dy + (ry - br.y0) * br.dx) * invL;
+      if (perpC - perpR >= br.outerHW || perpC + perpR <= br.innerHW) continue;
+      const dzC = this.bridgeDeckAtProj(br, projC);
+      if (rz < dzC - 0.55) continue;
+      if (rz >= dzC + br.paraH + 0.35 || topZ <= dzC - br.deckThick - 0.35) continue;
+      // Exact vertex check against the parapet masonry volume (eliminates empty OBB-corner false positives!)
+      if (verts.length === 0) return true;
+      for (let gi = 0; gi < gSins.length; gi += 1) {
+        const gSin = gSins[gi];
+        const gSwing = gSin * 0.44 * gAmp;
+        const cL = Math.cos(gSwing);
+        const sPos = Math.sin(gSwing);
+        const armA = gSwing * 0.72;
+        const cA = Math.cos(armA);
+        const sAPos = Math.sin(armA);
+        for (let k = 0; k < verts.length; k += 3) {
+          const vx = verts[k];
+          let ty = verts[k + 1];
+          let tz = verts[k + 2];
+          if (isPerson && gAmp > 0.01 && gSin !== 0) {
+            if (ty < 0.80 && Math.abs(vx) > 0.02) {
+              const sL = vx < 0 ? sPos : -sPos;
+              const dy = ty - 0.80;
+              ty = Math.max(0, 0.80 + dy * cL - tz * sL);
+              tz = dy * sL + tz * cL;
+            } else if (ty >= 0.74 && ty <= 1.32 && Math.abs(vx) > 0.20) {
+              const sA = vx < 0 ? -sAPos : sAPos;
+              const dy = ty - 1.30;
+              ty = 1.30 + dy * cA - tz * sA;
+              tz = dy * sA + tz * cA;
+            }
+            if (ty >= 0.78) ty += Math.abs(gSin) * 0.032 * gAmp;
+          }
+          const wx = rx + (cs * vx + sn * tz) * s;
+          const wy = ry + (sn * vx - cs * tz) * s;
+          const proj = ((wx - br.x0) * br.dx + (wy - br.y0) * br.dy) * invL;
+          if (proj <= -margin || proj >= br.len + margin) continue;
+          const perp = Math.abs(-(wx - br.x0) * br.dy + (wy - br.y0) * br.dx) * invL;
+          if (perp <= br.innerHW - margin || perp >= br.outerHW + margin) continue;
+          const dz = this.bridgeDeckAtProj(br, proj);
+          if (rz < dz - 0.45) continue;
+          const wz = rz + ty * s;
+          if (wz >= dz - br.deckThick - 0.01 && wz <= dz + br.paraH + 0.01) return true;
+        }
+      }
+    }
+    return false;
   }
 
   private classifySolidCell(gx: number, gy: number): number {
@@ -794,16 +964,22 @@ export class PeopleLayer {
     const sT = Math.sin(theta);
     const cP = Math.cos(pitch);
     const sP = Math.sin(pitch);
-    const nearBridge = this.isNearBridge(rx, ry, 0.85);
+    const nearBridge = this.isNearBridge(rx, ry, 1.0);
     const nearPass = passerelleDeployed && this.isNearPasserella(rx, ry, 0.85);
     // Exact O(1) solid-interior fast path when far from bridges, passerelle and shorelines (R22)
     if (!nearBridge && !nearPass) {
       const reach = (verts === this.shoeVerts ? this.maxShoeReach : this.maxCartReach) * s;
       if (this.isSolidDisk(rx, ry, reach)) return true;
     }
-    // 1. Verify EVERY low model vertex sits horizontally on solid stone or bridge deck
+    // 1. Verify EVERY low model vertex sits horizontally on solid stone or bridge clear carriageway
+    //    AND full 3D body clears every solid stone/timber bridge parapet wall at deck/abutment level (R17).
     if (nearBridge) {
       if (!this.isSupportedPoint(rx, ry)) return false;
+      const isPerson = verts === this.shoeVerts;
+      const estZ = this.surfaceAt(rx, ry, passerelleDeployed, maxDeckZ);
+      if (this.hitsBridgeParapet(rx, ry, estZ, heading, s, isPerson, 0, 0.015)) {
+        return false;
+      }
       for (let i = 0; i < verts.length; i += 3) {
         const lx0 = verts[i] * s;
         const ly0 = verts[i + 1] * s;
@@ -1388,8 +1564,8 @@ export class PeopleLayer {
       const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
       if (bList) {
         const sc = Math.max(1, s);
-        const rFwd = 0.56 * sc;
-        const rLat = 0.22 * sc;
+        const rFwd = Math.max(0.56, this.maxAnimZ) * sc;
+        const rLat = Math.max(0.22, this.maxBodyX) * sc;
         const hx = Math.cos(heading);
         const hy = Math.sin(heading);
         for (let i = 0; i < bList.length; i += 1) {
@@ -1406,7 +1582,7 @@ export class PeopleLayer {
           const proj = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
           if (proj >= alongR && proj <= br.len - alongR) {
             const perp = Math.abs(-(rx - br.x0) * br.dy + (ry - br.y0) * br.dx) * invL;
-            if (perp <= br.halfW - perpR) return 1.0;
+            if (perp <= br.innerHW - perpR) return 1.0;
           }
         }
       }
@@ -1458,6 +1634,9 @@ export class PeopleLayer {
         ? [-1, -0.75, -0.5, -0.25, 0.25, 0.5, 0.75, 1]
         : [-1, 1];
     const fits = (ampFrac: number): boolean => {
+      if (nearBridge && this.hitsBridgeParapet(rx, ry, baseZ, heading, s, true, ampFrac, 0.012)) {
+        return false;
+      }
       for (const gSin of gSins) {
         const gSwing = gSin * 0.44 * ampFrac;
         const cL = Math.cos(gSwing);
@@ -1635,7 +1814,7 @@ export class PeopleLayer {
         const hasAnchor = entry !== undefined;
         // Subtle lateral lane offset so walking crowds spread across calle width without hanging over water (F32)
         // NEVER lane-offset off a bridge parapet or from ground paving up onto an overhead bridge deck!
-        const maxDeckZ = this.bridgeTargetFor(p.x, p.y, p.z, passerelleDeployed);
+        let maxDeckZ = this.bridgeTargetFor(p.x, p.y, p.z, passerelleDeployed);
         const simDeck = this.hasSupportIndex ? this.deckInfoAt(p.x, p.y, maxDeckZ) : null;
         const simSurfZ = this.hasSupportIndex ? this.surfaceAt(p.x, p.y, passerelleDeployed, maxDeckZ) : p.z;
         // Ground-only walkers NOT on a sloped passerella boarding ramp stay cleanly outside adjacent elevated plank flanks
@@ -1684,7 +1863,9 @@ export class PeopleLayer {
           const candX = p.x + Math.sin(p.heading) * laneOff;
           const candY = p.y - Math.cos(p.heading) * laneOff;
           const groundWalkerPushedOntoPasserella = isGroundOnlyPasserella && this.isOnPasserella(candX, candY, -0.28);
+          const laneNearBridge = this.isNearBridge(p.x, p.y, 1.5) || this.isNearBridge(candX, candY, 1.5);
           if (
+            !laneNearBridge &&
             !groundWalkerPushedOntoPasserella &&
             this.deckInfoAt(candX, candY, maxDeckZ) === null &&
             Math.abs(this.surfaceAt(candX, candY, passerelleDeployed, maxDeckZ) - simSurfZ) <= 0.25 &&
@@ -1695,36 +1876,162 @@ export class PeopleLayer {
             supported = true;
           }
         }
+        const chordHitsParapet = (ax: number, ay: number, bx: number, by: number): boolean => {
+          if (!this.isNearBridge(ax, ay, 1.4) && !this.isNearBridge(bx, by, 1.4)) return false;
+          const az = entry ? entry.prevRz : simSurfZ;
+          const ah = entry ? entry.prevH : p.heading;
+          for (const t of [0.25, 0.5, 0.75]) {
+            const qx = ax + (bx - ax) * t;
+            const qy = ay + (by - ay) * t;
+            const qz = az + (simSurfZ - az) * t;
+            const qh = lerpAngle(ah, p.heading, t);
+            if (this.hitsBridgeParapet(qx, qy, qz, qh, s, true, 0, 0.012)) return true;
+          }
+          return false;
+        };
         if (!supported && !this.isModelSupported(rx, ry, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) {
-          // Nudge bridge-end/rim-edge walkers onto the closest coherent deck/stone point within <= 1.35 m
-          // staying in the same elevation regime (NEVER jumping across a bridge parapet or abutment, R17!).
+          // Nudge bridge-end/rim-edge/parapet-adjacent walkers onto the closest coherent clear deck/stone point
+          // staying in the same elevation regime (NEVER entering solid parapets or jumping across abutments, R17!).
           const simCloseToAnchor = hasAnchor && Math.hypot(p.x - anchorX, p.y - anchorY) <= 2.0;
-          outer: for (const spread of [0.10, 0.18]) {
-            for (const r of [0.16, 0.32, 0.50, 0.72, 1.0, 1.35]) {
+          let resolved = false;
+          if (this.isNearBridge(rx, ry, 1.0)) {
+            const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
+            if (bList) {
+              const hx = Math.cos(p.heading);
+              const hy = Math.sin(p.heading);
               let bestNx = rx;
               let bestNy = ry;
               let bestScore = Infinity;
-              for (let a = 0; a < 16; a += 1) {
-                const ang = (a / 16) * Math.PI * 2;
-                const nx = p.x + Math.cos(ang) * r;
-                const ny = p.y + Math.sin(ang) * r;
-                if (simCloseToAnchor && Math.hypot(nx - anchorX, ny - anchorY) > 2.2) continue;
-                if (simDeck === null && this.deckInfoAt(nx, ny, maxDeckZ) !== null) continue;
-                if (Math.abs(this.surfaceAt(nx, ny, passerelleDeployed, maxDeckZ) - simSurfZ) > 0.65) continue;
-                if (this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, spread, 0, maxDeckZ)) {
-                  const sc = hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : a;
-                  if (sc < bestScore) {
-                    bestScore = sc;
-                    bestNx = nx;
-                    bestNy = ny;
+              const tryCand = (cx0: number, cy0: number): void => {
+                if (Math.hypot(cx0 - p.x, cy0 - p.y) > 1.65) return;
+                if (simCloseToAnchor && Math.hypot(cx0 - anchorX, cy0 - anchorY) > 2.2) return;
+                if (simDeck === null && this.deckInfoAt(cx0, cy0, maxDeckZ) !== null) return;
+                if (Math.abs(this.surfaceAt(cx0, cy0, passerelleDeployed, maxDeckZ) - simSurfZ) > 0.65) return;
+                if (!this.isModelSupported(cx0, cy0, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, maxDeckZ)) return;
+                const crossPen = hasAnchor && chordHitsParapet(anchorX, anchorY, cx0, cy0) ? 100 : 0;
+                const sc = (hasAnchor ? Math.hypot(cx0 - anchorX, cy0 - anchorY) : Math.hypot(cx0 - p.x, cy0 - p.y)) + crossPen;
+                if (sc < bestScore) {
+                  bestScore = sc;
+                  bestNx = cx0;
+                  bestNy = cy0;
+                }
+              };
+              for (let i = 0; i < bList.length; i += 1) {
+                const br = bList[i];
+                if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
+                const invL = 1 / br.len;
+                const ux = br.dx * invL;
+                const uy = br.dy * invL;
+                const nx = -uy;
+                const ny = ux;
+                const cosA = Math.abs(hx * ux + hy * uy);
+                const sinA = Math.abs(-hx * uy + hy * ux);
+                const perpR = (this.maxBodyX * cosA + this.maxBodyZ * sinA) * s + 0.03;
+                const alongR = (this.maxBodyZ * cosA + this.maxBodyX * sinA) * s + 0.03;
+                const proj = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
+                const sPerp = (-(rx - br.x0) * br.dy + (ry - br.y0) * br.dx) * invL;
+                const sgn = sPerp >= 0 ? 1 : -1;
+                const targetIn = Math.max(0, br.innerHW - perpR);
+                const deltaIn = sgn * targetIn - sPerp;
+                tryCand(rx + nx * deltaIn, ry + ny * deltaIn);
+                if (simDeck === null) {
+                  const targetOut = br.outerHW + perpR;
+                  const deltaOut = sgn * targetOut - sPerp;
+                  tryCand(rx + nx * deltaOut, ry + ny * deltaOut);
+                  // Prefer lateral deflection out of parapet line over backing straight in front of the parapet end post
+                  if (bestScore === Infinity) {
+                    if (proj < 1.8) {
+                      const shift = -alongR - proj;
+                      tryCand(rx + ux * shift, ry + uy * shift);
+                    }
+                    if (proj > br.len - 1.8) {
+                      const shift = br.len + alongR - proj;
+                      tryCand(rx + ux * shift, ry + uy * shift);
+                    }
                   }
                 }
               }
               if (bestScore < Infinity) {
                 rx = bestNx;
                 ry = bestNy;
-                break outer;
+                resolved = true;
               }
+            }
+          }
+          if (!resolved) {
+            outer: for (const spread of [0.10, 0.18]) {
+              for (const r of [0.16, 0.32, 0.50, 0.72, 1.0, 1.35]) {
+                let bestNx = rx;
+                let bestNy = ry;
+                let bestScore = Infinity;
+                for (let a = 0; a < 16; a += 1) {
+                  const ang = (a / 16) * Math.PI * 2;
+                  const nx = p.x + Math.cos(ang) * r;
+                  const ny = p.y + Math.sin(ang) * r;
+                  if (simCloseToAnchor && Math.hypot(nx - anchorX, ny - anchorY) > 2.2) continue;
+                  if (simDeck === null && this.deckInfoAt(nx, ny, maxDeckZ) !== null) continue;
+                  if (Math.abs(this.surfaceAt(nx, ny, passerelleDeployed, maxDeckZ) - simSurfZ) > 0.65) continue;
+                  if (this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, spread, 0, maxDeckZ)) {
+                    const crossPen = hasAnchor && chordHitsParapet(anchorX, anchorY, nx, ny) ? 100 : 0;
+                    const sc = (hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : a) + crossPen;
+                    if (sc < bestScore) {
+                      bestScore = sc;
+                      bestNx = nx;
+                      bestNy = ny;
+                    }
+                  }
+                }
+                if (bestScore < Infinity) {
+                  rx = bestNx;
+                  ry = bestNy;
+                  break outer;
+                }
+              }
+            }
+          }
+        }
+        // If a pedestrian's step chord from `anchor` cuts diagonally across a bridge parapet end post
+        // (e.g. a fondamenta walker grazing `proj in [0, 0.5]`), step cleanly past the bridge end if dry stone is within <= 1.25 m.
+        if (hasAnchor && chordHitsParapet(anchorX, anchorY, rx, ry) && Math.hypot(rx - anchorX, ry - anchorY) <= 2.2) {
+          const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
+          if (bList) {
+            const hx = Math.cos(p.heading);
+            const hy = Math.sin(p.heading);
+            let bestNx = rx;
+            let bestNy = ry;
+            let bestScore = Infinity;
+            for (let i = 0; i < bList.length; i += 1) {
+              const br = bList[i];
+              if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
+              const invL = 1 / br.len;
+              const ux = br.dx * invL;
+              const uy = br.dy * invL;
+              const cosA = Math.abs(hx * ux + hy * uy);
+              const sinA = Math.abs(-hx * uy + hy * ux);
+              const alongR = (this.maxBodyZ * cosA + this.maxBodyX * sinA) * s + 0.04;
+              const proj = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
+              const shifts: number[] = [];
+              if (proj < 0.85) shifts.push(-alongR - proj, -alongR - 0.18 - proj, -alongR - 0.36 - proj);
+              if (proj > br.len - 0.85) shifts.push(br.len + alongR - proj, br.len + alongR + 0.18 - proj, br.len + alongR + 0.36 - proj);
+              for (const sh of shifts) {
+                if (Math.abs(sh) > 1.25) continue;
+                const cx0 = rx + ux * sh;
+                const cy0 = ry + uy * sh;
+                if (Math.hypot(cx0 - anchorX, cy0 - anchorY) > 2.2) continue;
+                if (Math.abs(this.surfaceAt(cx0, cy0, passerelleDeployed, -1e9) - entry!.prevRz) > 0.65) continue;
+                if (!this.isModelSupported(cx0, cy0, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, -1e9)) continue;
+                const sc = Math.hypot(cx0 - p.x, cy0 - p.y) + (chordHitsParapet(anchorX, anchorY, cx0, cy0) ? 0.4 : 0);
+                if (sc < bestScore) {
+                  bestScore = sc;
+                  bestNx = cx0;
+                  bestNy = cy0;
+                }
+              }
+            }
+            if (bestScore < Infinity) {
+              rx = bestNx;
+              ry = bestNy;
+              maxDeckZ = -1e9;
             }
           }
         }
@@ -1817,7 +2124,17 @@ export class PeopleLayer {
         let zK1 = rz;
         let zK2 = rz;
         let zK3 = rz;
-        const tryCornerCurve = (ax: number, ay: number, bx: number, by: number, avoidPass = false): boolean => {
+        const tryCornerCurve = (
+          ax: number,
+          ay: number,
+          bx: number,
+          by: number,
+          avoidPass = false,
+          zA = rz,
+          zB = rz,
+          hA = p.heading,
+          hB = p.heading,
+        ): boolean => {
           const dx = bx - ax;
           const dy = by - ay;
           const len = Math.hypot(dx, dy);
@@ -1826,22 +2143,131 @@ export class PeopleLayer {
           const ny = dx / len;
           const mx0 = (ax + bx) * 0.5;
           const my0 = (ay + by) * 0.5;
-          const okPt = (qx: number, qy: number): boolean =>
-            this.isSupportedPoint(qx, qy) && (!avoidPass || !this.isOnPasserella(qx, qy, -0.22));
-          for (const off of [0.30, -0.30, 0.60, -0.60, 0.95, -0.95, 1.35, -1.35, 1.85, -1.85]) {
-            const cxM = mx0 + nx * off;
-            const cyM = my0 + ny * off;
-            if (!okPt(cxM, cyM)) continue;
-            // Verify quadratic Bezier sample points t = 0.25, 0.5, 0.75 all stay on solid support (and clear of passerella if ground-only)
-            const q25x = 0.5625 * ax + 0.375 * cxM + 0.0625 * bx;
-            const q25y = 0.5625 * ay + 0.375 * cyM + 0.0625 * by;
-            const q50x = 0.25 * ax + 0.5 * cxM + 0.25 * bx;
-            const q50y = 0.25 * ay + 0.5 * cyM + 0.25 * by;
-            const q75x = 0.0625 * ax + 0.375 * cxM + 0.5625 * bx;
-            const q75y = 0.0625 * ay + 0.375 * cyM + 0.5625 * by;
-            if (okPt(q25x, q25y) && okPt(q50x, q50y) && okPt(q75x, q75y)) {
-              curveMidX = cxM;
-              curveMidY = cyM;
+          const okPt = (qx: number, qy: number, t: number): boolean => {
+            if (!this.isSupportedPoint(qx, qy)) return false;
+            if (avoidPass && this.isOnPasserella(qx, qy, -0.22)) return false;
+            if (this.isNearBridge(qx, qy, 1.0)) {
+              const qz = zA + (zB - zA) * t;
+              const qh = lerpAngle(hA, hB, t);
+              if (this.hitsBridgeParapet(qx, qy, qz, qh, s, true, 0, 0.008)) {
+                return false;
+              }
+            }
+            return true;
+          };
+          let bestCmx = 0;
+          let bestCmy = 0;
+          let bestMax4 = Infinity;
+          const testControl = (cxM: number, cyM: number, checkQuad = true): boolean => {
+            // Ensure no 0.1 s sub-step exceeds smooth walking pace (<= 0.46 m), and pick the smallest quarter-step!
+            let px = ax;
+            let py = ay;
+            const maxStep10 = 0.46;
+            for (let q = 1; q <= 10; q += 1) {
+              const t = q * 0.1;
+              const u1 = 1 - t;
+              const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
+              const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
+              if (Math.hypot(qx - px, qy - py) > maxStep10) return false;
+              px = qx;
+              py = qy;
+            }
+            px = ax;
+            py = ay;
+            let max4 = 0;
+            const maxStep4 = len * 0.45 + 0.095;
+            for (let q = 1; q <= 4; q += 1) {
+              const t = q * 0.25;
+              const u1 = 1 - t;
+              const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
+              const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
+              const d4 = Math.hypot(qx - px, qy - py);
+              if (d4 > max4) max4 = d4;
+              px = qx;
+              py = qy;
+            }
+            if (checkQuad && max4 > maxStep4) return false;
+            if (max4 >= bestMax4) return false;
+            // Validate dense points strictly along the actual quadratic Bezier path q(t)
+            for (let k = 1; k <= 15; k += 1) {
+              const t = k / 16;
+              const u1 = 1 - t;
+              const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
+              const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
+              if (!okPt(qx, qy, t)) return false;
+            }
+            bestMax4 = max4;
+            bestCmx = cxM;
+            bestCmy = cyM;
+            return true;
+          };
+          for (const checkQuad of [true, false]) {
+            for (const off of [0.22, -0.22, 0.45, -0.45, 0.72, -0.72, 1.05, -1.05, 1.45, -1.45, 1.85, -1.85]) {
+              if (testControl(mx0 + nx * off, my0 + ny * off, checkQuad) && checkQuad) {
+                curveMidX = bestCmx;
+                curveMidY = bestCmy;
+                return true;
+              }
+            }
+            // Explicitly try asymmetric L-corner control points around a nearby bridge abutment end post
+            // (handles walkers entering/exiting beside `proj = 0` or `len` where the post sits near A or B, R17!)
+            if (this.isNearBridge(mx0, my0, 1.8)) {
+              const bList = this.bridgeGrid.get(cellKey(Math.floor(mx0 / STRUCT_CELL), Math.floor(my0 / STRUCT_CELL)));
+              if (bList) {
+                for (let i = 0; i < bList.length; i += 1) {
+                  const br = bList[i];
+                  if (mx0 < br.minX || mx0 > br.maxX || my0 < br.minY || my0 > br.maxY) continue;
+                  const invL = 1 / br.len;
+                  const ux = br.dx * invL;
+                  const uy = br.dy * invL;
+                  const bnx = -uy;
+                  const bny = ux;
+                  const prA = ((ax - br.x0) * br.dx + (ay - br.y0) * br.dy) * invL;
+                  const prB = ((bx - br.x0) * br.dx + (by - br.y0) * br.dy) * invL;
+                  const prM = (prA + prB) * 0.5;
+                  const peM = (-(mx0 - br.x0) * br.dy + (my0 - br.y0) * br.dx) * invL;
+                  const sgn = peM >= 0 ? 1 : -1;
+                  const nearZero = prM < br.len * 0.5;
+                  const prOut = nearZero ? Math.min(prA, prB, -0.20) : Math.max(prA, prB, br.len + 0.20);
+                  const pTargets = [
+                    prM,
+                    prA * 0.75 + prB * 0.25,
+                    prA * 0.25 + prB * 0.75,
+                    prA * 0.88 + prB * 0.12,
+                    prA * 0.12 + prB * 0.88,
+                    prA,
+                    prB,
+                    prOut,
+                    nearZero ? prOut - 0.35 : prOut + 0.35,
+                  ];
+                  const peTargets = [
+                    sgn * Math.max(0, br.innerHW - 0.55),
+                    sgn * Math.max(0, br.innerHW - 0.95),
+                    sgn * Math.max(0, br.innerHW - 1.15),
+                    sgn * Math.max(0, br.innerHW - 1.32),
+                    sgn * (br.outerHW + 0.45),
+                    sgn * (br.outerHW + 0.95),
+                    sgn * (br.outerHW + 1.15),
+                    sgn * (br.outerHW + 1.40),
+                    0,
+                  ];
+                  for (const pTarget of pTargets) {
+                    for (const peTarget of peTargets) {
+                      const wx = br.x0 + ux * pTarget + bnx * peTarget;
+                      const wy = br.y0 + uy * pTarget + bny * peTarget;
+                      if (testControl(wx, wy, checkQuad) && checkQuad) {
+                        curveMidX = bestCmx;
+                        curveMidY = bestCmy;
+                        return true;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (bestMax4 < Infinity) {
+              curveMidX = bestCmx;
+              curveMidY = bestCmy;
               return true;
             }
           }
@@ -1850,9 +2276,15 @@ export class PeopleLayer {
         if (entry && entry.hasPrev) {
           const sd = Math.hypot(rx - entry.prevRx, ry - entry.prevRy);
           if (!onElevated && !entry.prevOnElevated) {
-            if (!this.hasSupportIndex || this.isSupportedPoint((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5)) {
+            const midX = (entry.prevRx + rx) * 0.5;
+            const midY = (entry.prevRy + ry) * 0.5;
+            const midClear =
+              !this.hasSupportIndex ||
+              (this.isSupportedPoint(midX, midY) &&
+                !this.hitsBridgeParapet(midX, midY, (entry.prevRz + rz) * 0.5, lerpAngle(entry.prevH, p.heading, 0.5), s, true, 0, 0.012));
+            if (midClear) {
               interpMode = 'linear';
-            } else if (tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry)) {
+            } else if (tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, false, entry.prevRz, rz, entry.prevH, p.heading)) {
               interpMode = 'curve';
             } else {
               interpMode = 'hold';
@@ -1870,13 +2302,23 @@ export class PeopleLayer {
               const t = k / 8;
               const sx = entry.prevRx + (rx - entry.prevRx) * t;
               const sy = entry.prevRy + (ry - entry.prevRy) * t;
+              const sh = lerpAngle(entry.prevH, p.heading, t);
+              const chordZ = entry.prevRz + (rz - entry.prevRz) * t;
               if (this.hasSupportIndex && !this.isSupportedPoint(sx, sy)) {
                 allSup = false;
                 smoothSurf = false;
                 break;
               }
+              if (
+                this.hasSupportIndex &&
+                this.isNearBridge(sx, sy, 1.0) &&
+                this.hitsBridgeParapet(sx, sy, chordZ, sh, s, true, 0, 0.012)
+              ) {
+                allSup = false;
+                smoothSurf = false;
+                break;
+              }
               if (smoothSurf) {
-                const sh = lerpAngle(entry.prevH, p.heading, t);
                 const iSimZ = entry.prevPz + (p.z - entry.prevPz) * t;
                 const iMaxDeckZ = this.bridgeTargetFor(sx, sy, iSimZ, passerelleDeployed);
                 if ((iMaxDeckZ < -1e6) !== (maxDeckZ < -1e6)) {
@@ -1888,8 +2330,15 @@ export class PeopleLayer {
                   if (!passOk) {
                     smoothSurf = false;
                   } else {
-                    const chordZ = entry.prevRz + (rz - entry.prevRz) * t;
                     const sz = this.surfaceZForModel(sx, sy, sh, s, soleList, chordZ, passerelleDeployed, 0, iMaxDeckZ);
+                    if (
+                      this.isNearBridge(sx, sy, 1.0) &&
+                      this.hitsBridgeParapet(sx, sy, sz, sh, s, true, 0, 0.012)
+                    ) {
+                      allSup = false;
+                      smoothSurf = false;
+                      break;
+                    }
                     const onRamp = passerelleDeployed && this.isOnPasserellaRamp(sx, sy);
                     if (Math.abs(sz - prevSampleZ) > (onRamp ? 0.18 : 0.14) || (!onRamp && Math.abs(sz - chordZ) > 0.12)) {
                       smoothSurf = false;
@@ -1913,12 +2362,16 @@ export class PeopleLayer {
               zK2 = entry.prevRz + (rz - entry.prevRz) * 0.50;
               zK3 = entry.prevRz + (rz - entry.prevRz) * 0.75;
               const bothGroundNearPass = passerelleDeployed && entry.prevRz < 1.35 && rz < 1.35 && isGroundOnlyPasserella;
-              if (bothGroundNearPass && tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, true)) {
+              if (bothGroundNearPass && tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, true, entry.prevRz, rz, entry.prevH, p.heading)) {
                 interpMode = 'curve';
               } else if (bothGroundNearPass && this.isOnPasserella((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5, -0.24)) {
                 interpMode = 'hold';
               } else {
-                interpMode = allSup ? 'ramp' : tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry) ? 'curve' : 'hold';
+                interpMode = allSup
+                  ? 'ramp'
+                  : tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, false, entry.prevRz, rz, entry.prevH, p.heading)
+                    ? 'curve'
+                    : 'hold';
               }
             }
           } else {
@@ -2038,7 +2491,8 @@ export class PeopleLayer {
       let drawGaitScale = entry.gaitScale;
 
       const stepDist = entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
-      const canInterp = entry.hasPrev && clampedAlpha < 1 && stepDist > 0.005 && stepDist <= 4.5;
+      const zDist = entry.hasPrev ? Math.abs(rz - entry.prevRz) : 0;
+      const canInterp = entry.hasPrev && clampedAlpha < 1 && ((stepDist > 0.005 && stepDist <= 4.5) || (stepDist <= 0.005 && zDist > 0.05));
       if (canInterp) {
         const ix = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
         const iy = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
@@ -2115,7 +2569,7 @@ export class PeopleLayer {
             drawShScale = entry.prevShScale;
             drawGaitScale = entry.prevGaitScale;
           }
-          if (Math.abs(rz - entry.prevRz) > 0.35) {
+          if (Math.abs(rz - entry.prevRz) > 0.05) {
             drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
             drawShScale = 0;
             drawGaitScale = 0;
