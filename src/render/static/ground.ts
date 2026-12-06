@@ -4,7 +4,14 @@
 
 import * as THREE from 'three';
 import { pointInFlatRing } from '../../shared/geo.ts';
-import type { BuildingData, Canals, Land, SurfaceKind } from '../../shared/layout.ts';
+import type { BuildingData, Canals, Land, Streets, SurfaceKind } from '../../shared/layout.ts';
+import {
+  buildPasserellaCorners,
+  buildPasserellaRamps,
+  PASSERELLA_DECK_H,
+  PASSERELLA_HALF_W,
+  PASSERELLA_WIDTH_M,
+} from '../../shared/passerelle.ts';
 import { elevationAt, PIAZZA_SAN_MARCO_RING } from '../../shared/sestieri.ts';
 import { MeshBuilder, fillFlatPolygon, ribbonPolyline, rgb, type RGB } from '../builder.ts';
 import {
@@ -47,7 +54,12 @@ function outsideCanals<T extends THREE.Material>(mat: T): T {
   return mat;
 }
 
-export function buildGround(land: Land, canals: Canals, buildings: readonly BuildingData[] = []): GroundWorld {
+export function buildGround(
+  land: Land,
+  canals: Canals,
+  buildings: readonly BuildingData[] = [],
+  streets?: Streets,
+): GroundWorld {
   const group = new THREE.Group();
   group.name = 'venice-ground';
 
@@ -398,9 +410,9 @@ export function buildGround(land: Land, canals: Canals, buildings: readonly Buil
   const passBuilder = new MeshBuilder();
   const plankCol = rgb(0xd9ac6c);
   const legCol = rgb(0x525a60);
-  const DECK_H = 1.48;
+  const DECK_H = PASSERELLA_DECK_H;
   for (const line of land.passerelle) {
-    ribbonPolyline(passBuilder, line, 1.85, () => DECK_H, plankCol, 0.4);
+    ribbonPolyline(passBuilder, line, PASSERELLA_WIDTH_M, () => DECK_H, plankCol, 0.4);
     for (let i = 0; i < line.length; i += 2) {
       const x = line[i];
       const y = line[i + 1];
@@ -433,6 +445,77 @@ export function buildGround(land: Land, canals: Canals, buildings: readonly Buil
       }
       passBuilder.box(sx, sy, 0.72, DECK_H, 0.16, 1.66, ang, legCol, legCol);
     }
+  }
+  // Flush 16-sided timber corner landing disks at every passerella bend/junction (zero V-wedge gaps!)
+  const passCorners = buildPasserellaCorners(land.passerelle);
+  for (const c of passCorners) {
+    const segs = 16;
+    for (let s = 0; s < segs; s += 1) {
+      const a0 = (s / segs) * Math.PI * 2;
+      const a1 = ((s + 1) / segs) * Math.PI * 2;
+      passBuilder.tri(
+        c.x,
+        c.y,
+        DECK_H,
+        c.x + Math.cos(a0) * c.r,
+        c.y + Math.sin(a0) * c.r,
+        DECK_H,
+        c.x + Math.cos(a1) * c.r,
+        c.y + Math.sin(a1) * c.r,
+        DECK_H,
+        plankCol,
+      );
+    }
+  }
+  // Sloped 1.85 m Venetian wooden access ramps (flat top apron + smooth slope down onto paving!)
+  const passRamps = buildPasserellaRamps(streets);
+  for (const r of passRamps) {
+    const nx = (-r.dy / r.len) * PASSERELLA_HALF_W;
+    const ny = (r.dx / r.len) * PASSERELLA_HALF_W;
+    const mx = r.ax + r.dx * r.flatFrac;
+    const my = r.ay + r.dy * r.flatFrac;
+    // Flat top apron bridging seamlessly onto the 0.925 m corner disk (CCW -> +Y upward normal)
+    if (r.flatFrac > 0.01) {
+      passBuilder.quad(
+        r.ax + nx,
+        r.ay + ny,
+        r.zA,
+        r.ax - nx,
+        r.ay - ny,
+        r.zA,
+        mx - nx,
+        my - ny,
+        r.zA,
+        mx + nx,
+        my + ny,
+        r.zA,
+        plankCol,
+        0,
+        0,
+        PASSERELLA_WIDTH_M * 0.4,
+        r.len * r.flatFrac * 0.4,
+      );
+    }
+    // Sloped wooden boarding ramp down to Piazza stone (CCW -> +Y upward normal)
+    passBuilder.quad(
+      mx + nx,
+      my + ny,
+      r.zA,
+      mx - nx,
+      my - ny,
+      r.zA,
+      r.bx - nx,
+      r.by - ny,
+      r.zB,
+      r.bx + nx,
+      r.by + ny,
+      r.zB,
+      plankCol,
+      0,
+      0,
+      PASSERELLA_WIDTH_M * 0.4,
+      r.len * (1 - r.flatFrac) * 0.4,
+    );
   }
   const stonePbr = istrianStoneTextures();
   const passerelleMesh = new THREE.Mesh(

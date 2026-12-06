@@ -24,8 +24,11 @@ const PONTOON_CACHE = new WeakMap<
   WeakMap<Land, WeakMap<readonly BuildingData[], { readonly sig: string; readonly poses: readonly PontoonPose[] }>>
 >();
 
-/** Fast deterministic content signature for `buildings` so in-place array mutations (push/splice/vertex edits)
- *  always invalidate warm pontoon, terrain, and berth-slot caches without relying on array identity alone. */
+const SIG_F64 = new Float64Array(1);
+const SIG_U32 = new Uint32Array(SIG_F64.buffer);
+
+/** Fast exact IEEE-754 float64 content signature for `buildings` so even sub-millimetre in-place
+ *  vertex or height mutations invalidate warm pontoon, terrain, and berth-slot caches immediately. */
 export function buildingsSignature(buildings?: readonly BuildingData[]): string {
   if (!buildings || buildings.length === 0) return '0';
   let h1 = (2166136261 ^ buildings.length) | 0;
@@ -34,12 +37,13 @@ export function buildingsSignature(buildings?: readonly BuildingData[]): string 
     const b = buildings[i];
     const poly = b.poly;
     const n = poly.length;
-    h1 = Math.imul(h1 ^ n ^ Math.round(b.h * 100), 16777619);
-    h2 = Math.imul(h2 ^ (n * 31 + Math.round(b.h * 10)), 2246822519);
+    SIG_F64[0] = b.h;
+    h1 = Math.imul(h1 ^ n ^ SIG_U32[0], 16777619);
+    h2 = Math.imul(h2 ^ (n * 31) ^ SIG_U32[1], 2246822519);
     for (let k = 0; k < n; k += 1) {
-      const q = Math.round(poly[k] * 100);
-      h1 = Math.imul(h1 ^ q, 16777619);
-      h2 = Math.imul(h2 ^ (q + k), 2246822519);
+      SIG_F64[0] = poly[k];
+      h1 = Math.imul(h1 ^ SIG_U32[0], 16777619);
+      h2 = Math.imul(h2 ^ SIG_U32[1] ^ k, 2246822519);
     }
   }
   return `${buildings.length}:${h1 >>> 0}:${h2 >>> 0}`;

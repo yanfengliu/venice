@@ -203,6 +203,8 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     let bacinoTrackedRides = 0;
     let totalCargoLoads = 0;
     let overflowCargoLoads = 0;
+    let totalCargoDeliveries = 0;
+    let offshoreCargoDeliveries = 0;
     let vaporettoDockCallbacks = 0;
     let decodedOffshoreBoardings = 0;
     const mInternals = sim.marine as unknown as {
@@ -210,6 +212,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       cb: {
         onGondolaDropoff?: (v: { homeId: string }, pid: number, nid: number, fare: number, completed: boolean) => void;
         onCargoLoaded?: (v: { x: number; y: number; berthSlotId: number; idleGlideTarget: unknown }, originWharfId: string, orders: unknown) => void;
+        onCargoDelivered?: (v: { x: number; y: number; berthSlotId: number; idleGlideTarget: unknown }, destWharfId: string, manifest: unknown) => void;
         onVaporettoDock?: (v: { x: number; y: number; heading: number }, pierId: string) => void;
       };
     };
@@ -235,6 +238,23 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         overflowCargoLoads += 1;
       }
       origCargoLoad?.(v, originWharfId, orders);
+    };
+    const origCargoDeliv = mCb.onCargoDelivered;
+    mCb.onCargoDelivered = (v, destWharfId, manifest) => {
+      totalCargoDeliveries += 1;
+      const dest = layout.canals.wharves.find((w) => w.id === destWharfId);
+      const sl = v.berthSlotId !== -1 ? mInternals.berthSlotById.get(v.berthSlotId) : undefined;
+      if (
+        !dest ||
+        !sl ||
+        sl.role !== 'wharf' ||
+        sl.nodeId !== dest.canalNode ||
+        v.idleGlideTarget !== null ||
+        Math.hypot(v.x - sl.x, v.y - sl.y) > 6.0
+      ) {
+        offshoreCargoDeliveries += 1;
+      }
+      origCargoDeliv?.(v, destWharfId, manifest);
     };
     const pontoonByPierId = new Map(pontoons.map((pt) => [pt.pierId, pt]));
     const origVapDock = mCb.onVaporettoDock;
@@ -325,6 +345,9 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(sim.marine.maxStallSeconds).toBeLessThan(180);
     expect(sim.marine.berthCapacityViolations).toBe(0);
     expect(sim.marine.unberthedCargoLoads).toBe(0);
+    expect(totalCargoDeliveries, 'seed 7 physical destination cargo deliveries').toBeGreaterThanOrEqual(80);
+    expect(offshoreCargoDeliveries, 'seed 7 zero offshore destination deliveries').toBe(0);
+    expect(sim.marine.unberthedCargoUnloads, 'seed 7 zero unberthed destination unloads').toBe(0);
     expect(sim.marine.closedEdgeViolations).toBe(0);
     expect(sim.marine.clearanceViolations).toBe(0);
     expect(sim.marine.totalStopsCompleted).toBeGreaterThanOrEqual(800);
@@ -370,6 +393,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     sim.run(2 * 3600);
     expect(sim.marine.berthCapacityViolations).toBe(0);
     expect(sim.marine.unberthedCargoLoads).toBe(0);
+    expect(sim.marine.unberthedCargoUnloads).toBe(0);
     expect(sim.marine.totalCollisions).toBe(0);
   });
 
@@ -820,12 +844,23 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       expect(sl.x >= 720 && sl.x <= 745 && sl.y >= -455 && sl.y <= -430, 'mutated pier slot never sits inside pushed building').toBe(false);
     }
 
-    // Round 12: Symmetric decodedMeshPontoonDistance handles angled hull-side-to-pontoon-corner approaches accurately!
-    const symDist = decodedMeshPontoonDistance(vaporettoMeshHull, 0, 10.4, 0, 0, 0, Math.PI / 4, 10, 3);
-    expect(symDist, 'symmetric angled hull-to-pontoon distance uses pontoon corners against hull sides').toBeLessThan(8.5);
+    // Round 12/13: Sub-centimetre (9.75 mm) in-place vertex mutation of the SAME buildings array invalidates ALL caches!
+    const szIdx = mutBuildings.findIndex((b) => b.poly[0] > 690 && b.poly[0] < 760 && b.poly[1] > -465 && b.poly[1] < -400);
+    expect(szIdx).toBeGreaterThanOrEqual(0);
+    const subMmBuildings = mutBuildings.map((b) => ({ ...b, poly: [...b.poly] }));
+    const preSubSim = new Sim({ ...layout, buildings: subMmBuildings }, { seed: 7, startTime: 5 * 3600 });
+    const preSubSlots = (preSubSim.marine as unknown as { allBerthSlots: unknown[] }).allBerthSlots;
+    subMmBuildings[szIdx].poly[0] += 0.00975; // 9.75 mm in-place vertex edit (caught by exact float64 bit-hash!)
+    const postSubSim = new Sim({ ...layout, buildings: subMmBuildings }, { seed: 7, startTime: 5 * 3600 });
+    const postSubSlots = (postSubSim.marine as unknown as { allBerthSlots: unknown[] }).allBerthSlots;
+    expect(postSubSlots, '9.75 mm in-place vertex edit invalidates BERTH_SLOT_CACHE').not.toBe(preSubSlots);
 
-    // Round 12 Finding 1: Obstructed Cargo 01 boxed in on its REAL seed-19 Tronchetto approach (75.5 m from reserved slot!)
-    // MUST NOT credit crates offshore on docking timeout, and must return staged orders cleanly after deferred timeout!
+    // Round 12/13: Symmetric decodedMeshPontoonDistance matches angled hull-side-to-pontoon-corner witness!
+    const symWitness = decodedMeshPontoonDistance(vaporettoMeshHull, 0, 11.75, 0, 0, 0, Math.PI * 0.5, 10, 3);
+    expect(symWitness, 'symmetric hull-side-to-pontoon-corner distance is <= 8.35 m (old one-sided gave > 9.5 m)').toBeLessThanOrEqual(8.35);
+
+    // Round 12/13 Finding 1: Obstructed Cargo 01 boxed in on its REAL seed-19 Tronchetto approach (75.5 m from reserved slot!)
+    // MUST NOT credit crates offshore on docking timeout, and must restore the exact 5 original orders (24 crates) to pendingCargo!
     const obsSim = new Sim(layout, { seed: 19, startTime: 5 * 3600 });
     let obsBarge: (typeof obsSim.marine.vessels)[number] | undefined;
     for (let s = 0; s < 300; s += 1) {
@@ -839,6 +874,9 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       }
     }
     expect(obsBarge, 'Cargo 01 naturally enters Tronchetto docking approach on seed 19').toBeDefined();
+    const origOrderIds = obsBarge!.stagedOrders.map((o) => o.id);
+    const origCratesTotal = obsBarge!.stagedOrders.reduce((s, o) => s + o.crates, 0);
+    expect(origOrderIds.length).toBeGreaterThanOrEqual(3);
     const obsSlots = (obsSim.marine as unknown as { berthSlotById: Map<number, { id: number; nodeId: number; role: string; x: number; y: number; heading: number }> }).berthSlotById;
     const obsSlot = obsSlots.get(obsBarge!.berthSlotId)!;
     expect(Math.hypot(obsBarge!.x - obsSlot.x, obsBarge!.y - obsSlot.y), 'Cargo 01 is > 40 m offshore when boxed in').toBeGreaterThan(40);
@@ -875,18 +913,109 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(cratesCreditedOffshore, 'boxed-in Cargo 01 > 40 m offshore credits 0 crates on docking timeout').toBe(0);
     expect(obsBarge!.cargoCrates, 'boxed-in Cargo 01 holds 0 crates offshore').toBe(0);
     expect(obsSim.marine.unberthedCargoLoads, 'zero unberthed cargo loads on docking timeout').toBe(0);
-    let returnedToPending = false;
+    let exactOrdersRestored = false;
     let enteredDocked = false;
+    const pendingRef = (obsSim.marine as unknown as { pendingCargo: { id: number; crates: number }[] }).pendingCargo;
     for (let s = 0; s < 75; s += 1) {
       obsSim.step();
       if (obsBarge!.state === 'docked') enteredDocked = true;
-      if (obsBarge!.stagedOrders.length === 0) returnedToPending = true;
+      if (obsBarge!.stagedOrders.length === 0) {
+        const presentIds = new Set(pendingRef.map((o) => o.id));
+        if (origOrderIds.every((id) => presentIds.has(id))) {
+          const restoredCrates = pendingRef.filter((o) => origOrderIds.includes(o.id)).reduce((a, o) => a + o.crates, 0);
+          if (restoredCrates === origCratesTotal) exactOrdersRestored = true;
+        }
+      }
     }
     expect(enteredDocked, 'boxed-in Cargo 01 timed out of docking approach without loading offshore').toBe(true);
     expect(cratesCreditedOffshore, 'still 0 offshore crates after deferred glide timeout').toBe(0);
     expect(obsBarge!.cargoCrates, 'boxed-in barge still holds 0 crates after deferred glide timeout').toBe(0);
     expect(obsSim.marine.unberthedCargoLoads, 'still 0 unberthed cargo loads after deferred glide timeout').toBe(0);
-    expect(returnedToPending, 'timed-out staged orders returned cleanly to pendingCargo').toBe(true);
+    expect(exactOrdersRestored, 'exact original staged orders and crate totals restored to pendingCargo').toBe(true);
+
+    // Round 13 Finding 1: Boxed-in DESTINATION delivery barge offshore MUST NOT unload or spawn porter tasks!
+    const destObsSim = new Sim(layout, { seed: 19, startTime: 5 * 3600 });
+    let destBarge: (typeof destObsSim.marine.vessels)[number] | undefined;
+    for (let s = 0; s < 1800; s += 1) {
+      destObsSim.step();
+      const cand = destObsSim.marine.vessels.find(
+        (v) => v.kind === 'cargoBarge' && v.dockingTarget !== null && v.cargoPhase === 'to-dest' && v.cargoCrates > 0,
+      );
+      if (cand) {
+        const dSlots = (destObsSim.marine as unknown as { berthSlotById: Map<number, { x: number; y: number }> }).berthSlotById;
+        const ds = dSlots.get(cand.berthSlotId);
+        if (ds && Math.hypot(cand.x - ds.x, cand.y - ds.y) > 12) {
+          destBarge = cand;
+          break;
+        }
+      }
+    }
+    expect(destBarge, 'loaded cargo barge enters destination docking approach > 12 m offshore').toBeDefined();
+    let deliveredOffshore = 0;
+    const destCb = (destObsSim.marine as unknown as { cb: { onCargoDelivered?: (v: unknown, w: string, m: { crates: number }[]) => void } }).cb;
+    const prevDestDeliv = destCb.onCargoDelivered;
+    destCb.onCargoDelivered = (v, w, m) => {
+      if ((v as { id: number }).id === destBarge!.id) deliveredOffshore += m.reduce((s, x) => s + x.crates, 0);
+      prevDestDeliv?.(v, w, m);
+    };
+    const dbx = destBarge!.x, dby = destBarge!.y, dbh = destBarge!.heading;
+    const dcB = Math.cos(dbh), dsB = Math.sin(dbh);
+    const dBlockers = destObsSim.marine.vessels.filter((v) => v.kind === 'gondola').slice(0, 4);
+    const dBoxLocal: [number, number, number][] = [
+      [10.2, 0, dbh + Math.PI * 0.5],
+      [-10.2, 0, dbh + Math.PI * 0.5],
+      [0, 4.4, dbh],
+      [0, -4.4, dbh],
+    ];
+    for (let bi = 0; bi < 4; bi += 1) {
+      const g = dBlockers[bi];
+      g.state = 'idle'; g.dwellRemainingS = 9999; g.idleGlideTarget = null; g.route = [];
+      g.x = dbx + dBoxLocal[bi][0] * dcB - dBoxLocal[bi][1] * dsB;
+      g.y = dby + dBoxLocal[bi][0] * dsB + dBoxLocal[bi][1] * dcB;
+      g.heading = dBoxLocal[bi][2];
+    }
+    const cratesAboardBefore = destBarge!.cargoCrates;
+    for (let s = 0; s < 35; s += 1) destObsSim.step();
+    expect(deliveredOffshore, 'boxed-in destination barge > 12 m offshore delivers 0 crates').toBe(0);
+    expect(destBarge!.cargoCrates, 'boxed-in destination barge retains all crates aboard until berthed').toBe(cratesAboardBefore);
+    expect(destObsSim.marine.unberthedCargoUnloads, 'zero unberthed destination unloads').toBe(0);
+
+    // Round 13 Finding 7: Zero-displacement craft incur ZERO speeding fines & zero wake energy; fast docking craft book > 0 wake energy!
+    const wakeSim = new Sim(layout, { seed: 7, startTime: 9 * 3600, moseMode: 'raised' });
+    wakeSim.setMoseMode('raised', true);
+    wakeSim.setSpeedEnforcement('strict');
+    wakeSim.run(120);
+    const movingV = wakeSim.marine.vessels.find(
+      (v) => v.kind === 'waterTaxi' && v.state === 'underway' && v.route.length > 0 && !v.mergingOntoLane && v.dockingTarget === null,
+    ) ?? wakeSim.marine.vessels.find(
+      (v) => v.state === 'underway' && v.route.length > 0 && !v.mergingOntoLane && v.dockingTarget === null,
+    )!;
+    for (const u of wakeSim.marine.vessels) {
+      if (u.id !== movingV.id) { u.state = 'idle'; u.dwellRemainingS = 9999; u.idleGlideTarget = null; }
+    }
+    const blkV = wakeSim.marine.vessels.find((v) => v.id !== movingV.id && v.kind === 'gondola')!;
+    blkV.x = movingV.x + Math.cos(movingV.heading) * 7.5;
+    blkV.y = movingV.y + Math.sin(movingV.heading) * 7.5;
+    blkV.heading = movingV.heading + Math.PI * 0.5;
+    movingV.waterSpeedMs = 6.5;
+    const violBefore = wakeSim.marine.totalSpeedViolations;
+    const energyBeforeZero = wakeSim.marine.totalWakeEnergy;
+    wakeSim.step();
+    expect(movingV.groundSpeedMs, 'blocked craft has 0 displacement').toBe(0);
+    expect(wakeSim.marine.totalSpeedViolations, '0 speed violations at zero displacement (Round 13)').toBe(violBefore);
+    expect(wakeSim.marine.totalWakeEnergy - energyBeforeZero, '0 wake energy at zero displacement').toBe(0);
+    blkV.x += 500;
+    const dockV = wakeSim.marine.vessels.find((v) => v.kind === 'vaporetto')!;
+    dockV.state = 'underway';
+    dockV.dockingTarget = { x: dockV.x + Math.cos(dockV.heading) * 12, y: dockV.y + Math.sin(dockV.heading) * 12, heading: dockV.heading };
+    dockV.dockingDetour = null;
+    dockV.dockingBlockedTicks = 0;
+    dockV.dockingElapsedS = 0;
+    const energyBeforeDock = wakeSim.marine.totalWakeEnergy;
+    wakeSim.step();
+    if (dockV.groundSpeedMs > 1.0) {
+      expect(wakeSim.marine.totalWakeEnergy - energyBeforeDock, 'fast docking approach books > 0 wake energy (Round 13)').toBeGreaterThan(0);
+    }
 
     // Round 11: Canceled vaporetto boarding (glide timeout / offshore obstruction) MUST NOT credit stopsCompleted!
     const cancelSim = new Sim(layout, { seed: 7, startTime: 8 * 3600 });
@@ -959,12 +1088,15 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       let offshoreBoardings = 0;
       let totalLoads = 0;
       let overflowLoads = 0;
+      let totalDeliveries = 0;
+      let offshoreDeliveries = 0;
       let vapCallbacks = 0;
       const mN = simN.marine as unknown as {
         berthSlotById: Map<number, { id: number; nodeId: number; role: string; x: number; y: number }>;
         cb: {
           onVaporettoDock?: (v: { x: number; y: number; heading: number }, pierId: string) => void;
           onCargoLoaded?: (v: { x: number; y: number; berthSlotId: number; idleGlideTarget: unknown }, originWharfId: string, orders: unknown) => void;
+          onCargoDelivered?: (v: { x: number; y: number; berthSlotId: number; idleGlideTarget: unknown }, destWharfId: string, manifest: unknown) => void;
         };
       };
       const origDock = mN.cb.onVaporettoDock;
@@ -993,12 +1125,32 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         }
         origLoad?.(v, originWharfId, orders);
       };
+      const origDelivN = mN.cb.onCargoDelivered;
+      mN.cb.onCargoDelivered = (v, destWharfId, manifest) => {
+        totalDeliveries += 1;
+        const dest = layout.canals.wharves.find((w) => w.id === destWharfId);
+        const sl = v.berthSlotId !== -1 ? mN.berthSlotById.get(v.berthSlotId) : undefined;
+        if (
+          !dest ||
+          !sl ||
+          sl.role !== 'wharf' ||
+          sl.nodeId !== dest.canalNode ||
+          v.idleGlideTarget !== null ||
+          Math.hypot(v.x - sl.x, v.y - sl.y) > 6.0
+        ) {
+          offshoreDeliveries += 1;
+        }
+        origDelivN?.(v, destWharfId, manifest);
+      };
       simN.run(24 * 3600);
       expect(simN.marine.totalCollisions, `seed ${seed} collisions`).toBe(0);
       expect(simN.marine.clearanceViolations, `seed ${seed} clearance`).toBe(0);
       expect(offshoreBoardings, `seed ${seed} independent decoded 3D mesh offshore boardings`).toBe(0);
       expect(totalLoads, `seed ${seed} cargo loads`).toBeGreaterThanOrEqual(80);
       expect(overflowLoads, `seed ${seed} overflow-slip cargo loads`).toBe(0);
+      expect(totalDeliveries, `seed ${seed} cargo deliveries`).toBeGreaterThanOrEqual(80);
+      expect(offshoreDeliveries, `seed ${seed} offshore destination cargo deliveries`).toBe(0);
+      expect(simN.marine.unberthedCargoUnloads, `seed ${seed} unberthedCargoUnloads`).toBe(0);
       const vapStopsSum = simN.marine.vessels.filter((v) => v.kind === 'vaporetto').reduce((s, v) => s + v.stopsCompleted, 0);
       expect(vapStopsSum, `seed ${seed} Inspector vaporetto stops match dock callbacks`).toBe(vapCallbacks);
       expect(simN.marine.maxWaitSeconds, `seed ${seed} maxWait`).toBeLessThan(180);

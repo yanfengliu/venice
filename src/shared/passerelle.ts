@@ -1,0 +1,135 @@
+// Shared pure geometry of Venice's Acqua Alta elevated timber passerelle decks, octagonal
+// corner landings, and sloped wooden boarding ramps connecting paving to the +1.48 m walkways.
+// Shared single source of truth between rendering (ground.ts), crowd grounding (people-layer.ts),
+// and geometry tests (geometry.test.ts).
+
+import type { Streets } from './layout.ts';
+import { elevationAt } from './sestieri.ts';
+
+export const PASSERELLA_WIDTH_M = 1.85;
+export const PASSERELLA_HALF_W = PASSERELLA_WIDTH_M * 0.5;
+export const PASSERELLA_DECK_H = 1.48;
+export const PASSERELLA_RAMP_LEN = 2.6;
+
+export interface PasserellaRamp {
+  readonly ax: number;
+  readonly ay: number;
+  readonly bx: number;
+  readonly by: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly len: number;
+  /** Fraction of `len` at the top kept flat at `zA = 1.48 m` so the ramp joins the corner disk seamlessly. */
+  readonly flatFrac: number;
+  readonly zA: number;
+  readonly zB: number;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+/** Exact elevation along a sloped wooden passerella boarding ramp at normalized distance `u in [0, 1]`. */
+export function rampZAtU(r: PasserellaRamp, u: number): number {
+  if (u <= r.flatFrac) return r.zA;
+  const s = Math.max(0, Math.min(1, (u - r.flatFrac) / Math.max(1e-4, 1 - r.flatFrac)));
+  return r.zA + (r.zB - r.zA) * s;
+}
+
+export interface PasserellaCorner {
+  readonly x: number;
+  readonly y: number;
+  readonly r: number;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+/** Derive sloped 1.85 m Venetian wooden boarding ramps wherever a non-passerella street edge
+ *  connects into a passerella node on paving below +1.42 m. */
+export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
+  if (!streets) return [];
+  const passNodes = new Set<number>();
+  for (const e of streets.edges) {
+    if (e.passerella) {
+      passNodes.add(e.a);
+      passNodes.add(e.b);
+    }
+  }
+  const ramps: PasserellaRamp[] = [];
+  for (const e of streets.edges) {
+    if (e.passerella || e.kind === 'bridge') continue;
+    const aP = passNodes.has(e.a);
+    const bP = passNodes.has(e.b);
+    if (aP === bP) continue;
+    const pn = aP ? e.a : e.b;
+    const on = aP ? e.b : e.a;
+    const ax = streets.nodes[pn * 3];
+    const ay = streets.nodes[pn * 3 + 1];
+    const ox = streets.nodes[on * 3];
+    const oy = streets.nodes[on * 3 + 1];
+    const edgeLen = Math.hypot(ox - ax, oy - ay);
+    if (edgeLen < 1.0) continue;
+    if (elevationAt(ax, ay) >= 1.42) continue;
+    // Start 0.55 m from the junction with a flat top landing out to 0.98 m (flush with the 0.925 m corner disk,
+    // zero diagonal pinch and zero vertical lip!), then slope smoothly over 2.2 m down onto paving!
+    const ux = (ox - ax) / edgeLen;
+    const uy = (oy - ay) / edgeLen;
+    const startD = Math.min(0.55, edgeLen * 0.15);
+    const flatEndD = Math.min(0.98, edgeLen * 0.30);
+    const endD = Math.min(flatEndD + 2.2, edgeLen * 0.88);
+    const len = endD - startD;
+    if (len < 0.8) continue;
+    const flatFrac = Math.max(0, Math.min(0.35, (flatEndD - startD) / len));
+    const rx0 = ax + ux * startD;
+    const ry0 = ay + uy * startD;
+    const bx = ax + ux * endD;
+    const by = ay + uy * endD;
+    const zB = elevationAt(bx, by);
+    ramps.push({
+      ax: rx0,
+      ay: ry0,
+      bx,
+      by,
+      dx: bx - rx0,
+      dy: by - ry0,
+      len,
+      flatFrac,
+      zA: PASSERELLA_DECK_H,
+      zB,
+      minX: Math.min(rx0, bx) - PASSERELLA_HALF_W - 0.5,
+      maxX: Math.max(rx0, bx) + PASSERELLA_HALF_W + 0.5,
+      minY: Math.min(ry0, by) - PASSERELLA_HALF_W - 0.5,
+      maxY: Math.max(ry0, by) + PASSERELLA_HALF_W + 0.5,
+    });
+  }
+  return ramps;
+}
+
+/** Collect every passerella vertex (junctions & bends) where a flush 0.925 m timber corner disk
+ *  closes V-wedge gaps between non-collinear 1.85 m plank segments. */
+export function buildPasserellaCorners(passerelle: readonly (readonly number[])[]): PasserellaCorner[] {
+  const seen = new Set<string>();
+  const corners: PasserellaCorner[] = [];
+  const r = PASSERELLA_HALF_W;
+  for (const line of passerelle) {
+    for (let i = 0; i < line.length; i += 2) {
+      const x = line[i];
+      const y = line[i + 1];
+      const key = `${Math.round(x * 10)},${Math.round(y * 10)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      corners.push({
+        x,
+        y,
+        r,
+        minX: x - r - 0.2,
+        maxX: x + r + 0.2,
+        minY: y - r - 0.2,
+        maxY: y + r + 0.2,
+      });
+    }
+  }
+  return corners;
+}

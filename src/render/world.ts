@@ -30,7 +30,7 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
   const group = new THREE.Group();
   group.name = 'venice-world';
 
-  const ground = buildGround(layout.land, layout.canals, layout.buildings);
+  const ground = buildGround(layout.land, layout.canals, layout.buildings, layout.streets);
   const buildings = buildBuildings(layout.buildings);
   const bridges = buildBridgesAndRails(layout.streets);
   const props = buildProps(layout.canals, layout.places, layout.land, layout.buildings);

@@ -372,6 +372,7 @@ export class MarineSim {
   readonly vessels: Vessel[] = [];
   private readonly vesselById = new Map<number, Vessel>();
   private readonly rng: Rng;
+  private readonly fineRng: Rng;
   private readonly cb: MarineCallbacks;
 
   headwayMode: HeadwayMode = 'normal';
@@ -423,7 +424,10 @@ export class MarineSim {
   private readonly poleGrid = new Map<number, { x: number; y: number; r: number }[]>();
   private tickStartX = new Float64Array(0);
   private tickStartY = new Float64Array(0);
-  private tickWakeEnergy = new Float64Array(0);
+  private tickEdgeWidth = new Float64Array(0);
+  private tickShelter = new Float64Array(0);
+  private tickEdgeSpeedLimit = new Float64Array(0);
+  private tickPlannedGroundSpd = new Float64Array(0);
   private readonly hasTerrainIndex: boolean;
   private readonly landRef: Land | undefined;
   private readonly buildingsRef: readonly BuildingData[] | undefined;
@@ -481,6 +485,7 @@ export class MarineSim {
   cargoLoadsAtOrigin = 0;
   cargoLoadsAwayFromOrigin = 0;
   unberthedCargoLoads = 0;
+  unberthedCargoUnloads = 0;
   cargoUnloadsAtDest = 0;
   cargoUnloadsAwayFromDest = 0;
   openingWasteBins = 0;
@@ -512,6 +517,7 @@ export class MarineSim {
   ) {
     this.net = new CanalNet(canals);
     this.rng = rng;
+    this.fineRng = rng.fork('speed-fines');
     this.cb = callbacks;
     this.hasTerrainIndex = Boolean(land);
     this.landRef = land;
@@ -1871,6 +1877,24 @@ export class MarineSim {
       v.idleGlideTarget === null &&
       Math.hypot(v.x - curSlot.x, v.y - curSlot.y) <= 6.0
     );
+  }
+
+  private deliverCargoAtDest(v: Vessel, destWharfId: string): void {
+    const dest = this.net.wharfById.get(destWharfId);
+    if (dest && v.nodeId === dest.canalNode) this.cargoUnloadsAtDest += 1;
+    else this.cargoUnloadsAwayFromDest += 1;
+    const onPhysicalWharf = this.isPhysicallyAtWharfSlot(v, dest);
+    if (v.heldBerthKey !== `wharf:${destWharfId}` || !onPhysicalWharf) this.unberthedCargoUnloads += 1;
+    const crates = v.cargoCrates;
+    const manifest = v.cargoManifest;
+    this.totalCargoCratesDelivered += crates;
+    v.cargoCrates = 0;
+    v.cargoManifest = [];
+    v.cargoPhase = 'idle';
+    v.originWharfId = null;
+    v.destWharfId = null;
+    if (manifest.length > 0) this.cb.onCargoDelivered?.(v, destWharfId, manifest);
+    v.dwellRemainingS = Math.min(120, crates * CONFIG.marine.classes.cargoBarge.unloadSecondsPerCrate);
   }
 
   private loadStagedOrdersAtOrigin(v: Vessel, originWharfId: string, orders: CargoOrder[]): void {
@@ -5471,12 +5495,20 @@ export class MarineSim {
     if (this.tickStartX.length !== this.vessels.length) {
       this.tickStartX = new Float64Array(this.vessels.length);
       this.tickStartY = new Float64Array(this.vessels.length);
-      this.tickWakeEnergy = new Float64Array(this.vessels.length);
+      this.tickEdgeWidth = new Float64Array(this.vessels.length);
+      this.tickShelter = new Float64Array(this.vessels.length);
+      this.tickEdgeSpeedLimit = new Float64Array(this.vessels.length);
+      this.tickPlannedGroundSpd = new Float64Array(this.vessels.length);
     }
     for (let i = 0; i < this.vessels.length; i += 1) {
-      this.tickStartX[i] = this.vessels[i].x;
-      this.tickStartY[i] = this.vessels[i].y;
-      this.tickWakeEnergy[i] = 0;
+      const vi0 = this.vessels[i];
+      this.tickStartX[i] = vi0.x;
+      this.tickStartY[i] = vi0.y;
+      const curEdge = vi0.route[vi0.routeIndex]?.edge ?? this.net.adj[vi0.nodeId]?.[0]?.edge;
+      this.tickEdgeWidth[i] = curEdge ? curEdge.width : 24;
+      this.tickShelter[i] = curEdge ? (curEdge.kind === 'rio' ? 0.25 : curEdge.kind === 'grand' ? 0.65 : 1.0) : 0.65;
+      this.tickEdgeSpeedLimit[i] = 0;
+      this.tickPlannedGroundSpd[i] = -1;
     }
 
     const backedThisTick = new Set<number>();
@@ -5566,6 +5598,22 @@ export class MarineSim {
               v.stagedOrders = [];
               v.cargoPhase = 'idle';
               v.waitSeconds = 0;
+            }
+          }
+        }
+        // Deferred physical wharf cargo unloading: wait until berth glide reaches an actual `wharf` slot within 6.0 m!
+        if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-dest' && v.destWharfId && v.cargoCrates > 0) {
+          const dest = this.net.wharfById.get(v.destWharfId);
+          if (dest && v.nodeId === dest.canalNode) {
+            const destKey = `wharf:${dest.id}`;
+            if (v.heldBerthKey !== destKey) this.tryAcquireBerth(v, destKey, dest.berths);
+            if (this.isPhysicallyAtWharfSlot(v, dest) && v.heldBerthKey === destKey) {
+              this.deliverCargoAtDest(v, dest.id);
+              v.waitSeconds = 0;
+            } else {
+              if (v.idleGlideTarget === null) this.startBerthGlide(v, tide.lagoonLevelM);
+              v.waitSeconds += dt;
+              if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
             }
           }
         }
@@ -6394,19 +6442,12 @@ export class MarineSim {
       v.pitchRad = hydro.pitchRad;
       v.rollRad = hydro.rollRad;
       v.wakeIntensity = clamp(hydro.wakeEnergy * 1.4, 0, 1);
-      // Defer wake-energy & erosion accounting until post-movement reconciliation so stationary zero-current craft add zero wake energy (F45).
-      this.tickWakeEnergy[vi] = hydro.wakeEnergy;
-
-      if (hydro.speeding) {
-        this.totalSpeedViolations += 1;
-        const lastFined = this.fineCooldown.get(v.id) ?? -9999;
-        const catchProb = this.speedEnforcement === 'strict' ? 0.14 : 0.03;
-        if (timeS - lastFined > 900 && this.rng.chance(catchProb * dt)) {
-          this.fineCooldown.set(v.id, timeS);
-          this.cb.onSpeedFine?.(v, CONFIG.marine.speedFineEur);
-          this.cb.onLog?.(`${v.callsign} fined €${CONFIG.marine.speedFineEur} for canal wake speeding`);
-        }
-      }
+      // Record active edge geometry & speed limit so post-movement reconciliation computes wake energy,
+      // erosion, and Polizia Locale fines strictly from actual 1-tick world displacement (F45, Round 13).
+      this.tickEdgeWidth[vi] = edge.width;
+      this.tickShelter[vi] = edge.kind === 'rio' ? 0.25 : edge.kind === 'grand' ? 0.65 : 1.0;
+      this.tickEdgeSpeedLimit[vi] = edge.speedLimit;
+      this.tickPlannedGroundSpd[vi] = hydro.groundSpeedMs;
 
       // Compute candidate advance along edge (clamped behind same-lane leader)
       const prevX = v.x;
@@ -6948,25 +6989,48 @@ export class MarineSim {
       }
     }
 
-    // Reconcile reported groundSpeedMs strictly to actual 1-tick world displacement / dt (F37/F31),
-    // and reconcile waterSpeedMs + wake-energy accounting when movement constraints hold a vessel stationary (F45)!
+    // Reconcile reported groundSpeedMs, waterSpeedMs, wakeIntensity, totalWakeEnergy, wake erosion, and
+    // speeding fines strictly from ACTUAL 1-tick world displacement across ALL movement modes (cruising, docking, merging, F45)!
     const curMag = Math.hypot(currentVec[0], currentVec[1]);
     for (let i = 0; i < this.vessels.length; i += 1) {
       const v = this.vessels[i];
+      const spec = specFor(v.kind);
       const moved = Math.hypot(v.x - this.tickStartX[i], v.y - this.tickStartY[i]);
       v.groundSpeedMs = dt > 0 ? moved / dt : 0;
-      const wakeE = this.tickWakeEnergy[i];
+      const shelter = this.tickShelter[i];
+      const curAlong = curMag > 0.01 ? (currentVec[0] * Math.cos(v.heading) + currentVec[1] * Math.sin(v.heading)) * shelter : 0;
       if (v.groundSpeedMs < 0.05) {
-        const curAlong = curMag > 0.01 ? Math.abs(currentVec[0] * Math.cos(v.heading) + currentVec[1] * Math.sin(v.heading)) : 0;
-        v.waterSpeedMs = Math.min(v.waterSpeedMs, curAlong);
+        v.waterSpeedMs = Math.min(v.waterSpeedMs, Math.abs(curAlong));
         v.wakeIntensity = 0;
-        if (curAlong >= 0.5 && wakeE > 0) {
-          this.totalWakeEnergy += wakeE;
-          if (wakeE > 0.25) this.cb.onWakeErosion?.(wakeE * CONFIG.marine.wakeErosionCostEur * 0.01);
+      } else {
+        const planned = this.tickPlannedGroundSpd[i];
+        // Preserve hydrodynamic momentum on unconstrained cruises and merge/dock maneuvers,
+        // while strictly capping waterSpeedMs downward whenever spacing/locks constrain a cruising step!
+        if (planned >= 0 && v.groundSpeedMs < planned * 0.85) {
+          const dispWaterSpd = Math.max(0, v.groundSpeedMs - curAlong);
+          v.waterSpeedMs = clamp(Math.min(v.waterSpeedMs, dispWaterSpd), 0, spec.maxSpeedMs);
         }
-      } else if (wakeE > 0) {
-        this.totalWakeEnergy += wakeE;
-        if (wakeE > 0.25) this.cb.onWakeErosion?.(wakeE * CONFIG.marine.wakeErosionCostEur * 0.01);
+        const excess = Math.max(0, v.waterSpeedMs - 0.6);
+        const widthFactor = 1 / Math.sqrt(Math.max(6, this.tickEdgeWidth[i]));
+        const wakeEnergy = spec.wakeFactor * excess * excess * widthFactor * dt;
+        v.wakeIntensity = clamp(wakeEnergy * 1.4, 0, 1);
+        if (wakeEnergy > 0) {
+          this.totalWakeEnergy += wakeEnergy;
+          if (wakeEnergy > 0.25) {
+            this.cb.onWakeErosion?.(wakeEnergy * CONFIG.marine.wakeErosionCostEur * 0.01);
+          }
+        }
+        const lim = this.tickEdgeSpeedLimit[i];
+        if (lim > 0 && v.kind !== 'emergency' && v.groundSpeedMs > lim + 0.35) {
+          this.totalSpeedViolations += 1;
+          const lastFined = this.fineCooldown.get(v.id) ?? -9999;
+          const catchProb = this.speedEnforcement === 'strict' ? 0.14 : 0.03;
+          if (timeS - lastFined > 900 && this.fineRng.chance(catchProb * dt)) {
+            this.fineCooldown.set(v.id, timeS);
+            this.cb.onSpeedFine?.(v, CONFIG.marine.speedFineEur);
+            this.cb.onLog?.(`${v.callsign} fined €${CONFIG.marine.speedFineEur} for canal wake speeding`);
+          }
+        }
       }
     }
 
@@ -7270,22 +7334,23 @@ export class MarineSim {
         return;
       }
       if (v.cargoPhase === 'to-dest' && v.cargoCrates > 0 && v.destWharfId) {
+        // Arrived at destination wharf: unload & spawn porter tasks ONLY once physically moored within 6.0 m of a `wharf` slot!
         const dest = this.net.wharfById.get(v.destWharfId);
-        if (dest && v.nodeId === dest.canalNode) this.cargoUnloadsAtDest += 1;
-        else this.cargoUnloadsAwayFromDest += 1;
-        const crates = v.cargoCrates;
-        const manifest = v.cargoManifest;
-        const destId = v.destWharfId;
-        this.totalCargoCratesDelivered += crates;
-        v.cargoCrates = 0;
-        v.cargoManifest = [];
-        v.cargoPhase = 'idle';
-        v.originWharfId = null;
-        v.destWharfId = null;
-        if (manifest.length > 0) this.cb.onCargoDelivered?.(v, destId, manifest);
+        const destKey = `wharf:${v.destWharfId}`;
+        if (dest && v.heldBerthKey !== destKey) this.tryAcquireBerth(v, destKey, dest.berths);
+        const onPhysicalWharf = !this.hasTerrainIndex || (alreadyMoored && this.isPhysicallyAtWharfSlot(v, dest));
         v.state = 'docked';
-        if (!alreadyMoored) this.startBerthGlide(v, lagoonLevelM);
-        v.dwellRemainingS = Math.min(120, crates * CONFIG.marine.classes.cargoBarge.unloadSecondsPerCrate);
+        if (onPhysicalWharf && v.heldBerthKey === destKey) {
+          this.deliverCargoAtDest(v, v.destWharfId);
+        } else {
+          // Defer delivery until the berth glide finishes on a physical `wharf` slot (never deliver offshore!)
+          this.startBerthGlide(v, lagoonLevelM);
+          if (this.isPhysicallyAtWharfSlot(v, dest) && v.heldBerthKey === destKey) {
+            this.deliverCargoAtDest(v, v.destWharfId);
+          } else {
+            v.dwellRemainingS = 6;
+          }
+        }
         return;
       }
       v.cargoPhase = 'idle';
@@ -7388,7 +7453,8 @@ export class MarineSim {
       Math.imul(this.totalWasteBinsHauled, 2246822519) ^
       Math.imul(this.closedEdges.size, 3266489917) ^
       Math.imul(this.pendingCargo.length, 668265263) ^
-      this.rng.checksum()
+      this.rng.checksum() ^
+      Math.imul(this.fineRng.checksum(), 1597334677)
     ) >>> 0;
     for (const edgeId of this.closedEdges) h = (Math.imul(h ^ edgeId, 2654435761)) >>> 0;
     for (const [wid, bins] of this.wharfWaste) {

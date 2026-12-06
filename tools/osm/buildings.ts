@@ -29,6 +29,8 @@ function hash2d(x: number, y: number): number {
 }
 
 function isBellTowerTags(tags: Tags): boolean {
+  // Exclude historic defensive watchtowers (e.g. Arsenale gatehouse towers) from church campanile classification.
+  if (tags['tower:type'] === 'defensive' || tags.historic === 'castle') return false;
   const b = tags.building;
   const part = tags['building:part'];
   return (
