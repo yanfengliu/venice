@@ -139,10 +139,79 @@ export function buildStreets(
 
   // ---- Extract real footbridges for 3D rendering and canal clearance intersection -----------
   const rawBridges: BridgeData[] = [];
-  const bridgeCenters: [number, number][] = [];
   let bridgeId = 0;
 
-  // Ensure the 4 iconic Grand Canal bridges always have crisp canonical entries
+  // Exact 2D SAT oriented-rectangle overlap test between two BridgeData footprints (zero penetrating bridges, R17!)
+  const bridgeCorners2D = (b: { x0: number; y0: number; x1: number; y1: number; width: number }, pad = 0): [number, number][] => {
+    const dx = b.x1 - b.x0;
+    const dy = b.y1 - b.y0;
+    const l = Math.hypot(dx, dy) || 1;
+    const ux = dx / l;
+    const uy = dy / l;
+    const nx = -uy * (b.width * 0.5 + pad);
+    const ny = ux * (b.width * 0.5 + pad);
+    const sx0 = b.x0 - ux * pad;
+    const sy0 = b.y0 - uy * pad;
+    const sx1 = b.x1 + ux * pad;
+    const sy1 = b.y1 + uy * pad;
+    return [
+      [sx0 - nx, sy0 - ny],
+      [sx1 - nx, sy1 - ny],
+      [sx1 + nx, sy1 + ny],
+      [sx0 + nx, sy0 + ny],
+    ];
+  };
+  const bridgesOverlapOBB = (
+    a: { x0: number; y0: number; x1: number; y1: number; width: number },
+    b: { x0: number; y0: number; x1: number; y1: number; width: number },
+    pad = 0,
+  ): boolean => {
+    const maxR =
+      (Math.hypot(a.x1 - a.x0, a.y1 - a.y0) + Math.hypot(b.x1 - b.x0, b.y1 - b.y0)) * 0.5 +
+      (a.width + b.width) * 0.5 +
+      pad * 2 +
+      2;
+    if (Math.hypot((a.x0 + a.x1 - b.x0 - b.x1) * 0.5, (a.y0 + a.y1 - b.y0 - b.y1) * 0.5) > maxR) return false;
+    const p1 = bridgeCorners2D(a, pad);
+    const p2 = bridgeCorners2D(b, pad);
+    for (const poly of [p1, p2]) {
+      for (let i = 0; i < 4; i += 1) {
+        const u = poly[i];
+        const v = poly[(i + 1) % 4];
+        const ax = -(v[1] - u[1]);
+        const ay = v[0] - u[0];
+        let min1 = Infinity;
+        let max1 = -Infinity;
+        let min2 = Infinity;
+        let max2 = -Infinity;
+        for (const pt of p1) {
+          const pr = pt[0] * ax + pt[1] * ay;
+          if (pr < min1) min1 = pr;
+          if (pr > max1) max1 = pr;
+        }
+        for (const pt of p2) {
+          const pr = pt[0] * ax + pt[1] * ay;
+          if (pr < min2) min2 = pr;
+          if (pr > max2) max2 = pr;
+        }
+        if (max1 <= min2 + 1e-3 || max2 <= min1 + 1e-3) return false;
+      }
+    }
+    return true;
+  };
+  const overlapsAnyBridge = (
+    cand: { x0: number; y0: number; x1: number; y1: number; width: number },
+    skipIdx = -1,
+    pad = 0.05,
+  ): number => {
+    for (let i = 0; i < rawBridges.length; i += 1) {
+      if (i === skipIdx) continue;
+      if (bridgesOverlapOBB(cand, rawBridges[i], pad)) return i;
+    }
+    return -1;
+  };
+
+  // Ensure the 6 iconic Grand Canal & Cannaregio bridges always have crisp canonical entries
   const p = (lat: number, lon: number): Vec2 => project(lat, lon);
   const canonicalBridges: { name: string; a: Vec2; b: Vec2; style: BridgeStyle; arch: number; width: number }[] = [
     { name: 'Ponte di Rialto', a: p(45.43813, 12.33560), b: p(45.43782, 12.33616), style: 'rialto', arch: 6.8, width: 18.0 },
@@ -153,9 +222,6 @@ export function buildStreets(
     { name: 'Ponte dei Tre Archi', a: p(45.44530, 12.32074), b: p(45.44558, 12.32114), style: 'stone', arch: 5.0, width: 5.4 },
   ];
   for (const cb of canonicalBridges) {
-    const cx = (cb.a[0] + cb.b[0]) / 2;
-    const cy = (cb.a[1] + cb.b[1]) / 2;
-    bridgeCenters.push([cx, cy]);
     rawBridges.push({
       id: bridgeId++,
       name: cb.name,
@@ -169,6 +235,15 @@ export function buildStreets(
     });
   }
 
+  // Stage A: Collect OSM bridge ways and chain collinear/connected split fragments (e.g. Ponte della Paglia's
+  // 3 split step+deck+step ways!) into single continuous spans before abutment seating & SAT deduplication (R17).
+  interface BridgeFrag {
+    a: Vec2;
+    b: Vec2;
+    name?: string;
+    used: boolean;
+  }
+  const frags: BridgeFrag[] = [];
   for (const w of osm.taggedWays('bridge')) {
     if (!w.tags || w.tags.bridge === 'no' || w.tags.railway || w.tags.highway === 'motorway') continue;
     const pts = osm.wayPoints(w);
@@ -177,39 +252,102 @@ export function buildStreets(
     const b = pts[pts.length - 1];
     if (!inBounds(a, bounds, 0) || !inBounds(b, bounds, 0)) continue;
     const len = dist(a, b);
-    if (len < 3.5 || len > 85) continue;
+    if (len < 1.2 || len > 85) continue;
     const cx = (a[0] + b[0]) / 2;
     const cy = (a[1] + b[1]) / 2;
     // Skip unnamed Ponte della Libertà multi-way highway viaduct split fragments that drop piers mid-channel
     if (cx < -1240 && cy > 420 && !w.tags.name && len > 25) continue;
-    // Deduplicate parallel ways on the same footbridge deck (28 m around the 4 major Grand Canal spans, 9 m elsewhere)
-    let dup = false;
-    for (let bi = 0; bi < bridgeCenters.length; bi += 1) {
-      const [bx, by] = bridgeCenters[bi];
-      const radius = bi < canonicalBridges.length ? 28 : 9;
-      if (Math.hypot(cx - bx, cy - by) < radius) {
-        dup = true;
-        break;
-      }
-    }
-    if (dup) continue;
-    const spec = classifyBridge(w.tags.name, len);
-    // Skip secondary OSM fragments for the canonical Grand Canal & Cannaregio spans emitted above
     const lowerBr = (w.tags.name ?? '').toLowerCase();
+    const spec0 = classifyBridge(w.tags.name, len);
     if (
-      spec.style === 'rialto' ||
-      spec.style === 'accademia' ||
-      spec.style === 'scalzi' ||
-      spec.style === 'costituzione' ||
+      spec0.style === 'rialto' ||
+      spec0.style === 'accademia' ||
+      spec0.style === 'scalzi' ||
+      spec0.style === 'costituzione' ||
       lowerBr.includes('guglie') ||
       lowerBr.includes('tre archi')
     ) {
       continue;
     }
-    bridgeCenters.push([cx, cy]);
-    // Seat every OSM footbridge onto BOTH solid stone banks (extending any short OSM bridge stub that
-    // ended mid-canal, e.g. Ponte Tron / Ponte dei Fuseri / Ponte de Piscina, so no bridge drops a low
-    // abutment into the middle of a navigable rio or leaves a hairline water gap, F0/F41).
+    frags.push({ a: [a[0], a[1]], b: [b[0], b[1]], ...(w.tags.name ? { name: w.tags.name } : {}), used: false });
+  }
+  const chained: { a: Vec2; b: Vec2; name?: string }[] = [];
+  for (let i = 0; i < frags.length; i += 1) {
+    if (frags[i].used) continue;
+    frags[i].used = true;
+    let pa: Vec2 = [...frags[i].a];
+    let pb: Vec2 = [...frags[i].b];
+    let cname = frags[i].name;
+    let grew = true;
+    while (grew) {
+      grew = false;
+      const clen = dist(pa, pb);
+      if (clen > 55) break;
+      const ux = (pb[0] - pa[0]) / Math.max(0.01, clen);
+      const uy = (pb[1] - pa[1]) / Math.max(0.01, clen);
+      for (let j = 0; j < frags.length; j += 1) {
+        const f = frags[j];
+        if (f.used) continue;
+        if (cname && f.name && cname !== f.name) continue;
+        const flen = dist(f.a, f.b);
+        const fx = (f.b[0] - f.a[0]) / Math.max(0.01, flen);
+        const fy = (f.b[1] - f.a[1]) / Math.max(0.01, flen);
+        // Must continue forward within ~42 deg
+        if (Math.abs(ux * fx + uy * fy) < 0.74) continue;
+        // Check endpoint attachment (<= 1.2 m)
+        if (dist(pb, f.a) <= 1.2 && (f.b[0] - pb[0]) * ux + (f.b[1] - pb[1]) * uy > 0) {
+          pb = [...f.b];
+          if (!cname && f.name) cname = f.name;
+          f.used = true;
+          grew = true;
+        } else if (dist(pb, f.b) <= 1.2 && (f.a[0] - pb[0]) * ux + (f.a[1] - pb[1]) * uy > 0) {
+          pb = [...f.a];
+          if (!cname && f.name) cname = f.name;
+          f.used = true;
+          grew = true;
+        } else if (dist(pa, f.b) <= 1.2 && (pa[0] - f.a[0]) * ux + (pa[1] - f.a[1]) * uy > 0) {
+          pa = [...f.a];
+          if (!cname && f.name) cname = f.name;
+          f.used = true;
+          grew = true;
+        } else if (dist(pa, f.a) <= 1.2 && (pa[0] - f.b[0]) * ux + (pa[1] - f.b[1]) * uy > 0) {
+          pa = [...f.b];
+          if (!cname && f.name) cname = f.name;
+          f.used = true;
+          grew = true;
+        }
+      }
+    }
+    if (dist(pa, pb) >= 3.5 && dist(pa, pb) <= 85) {
+      chained.push({ a: pa, b: pb, ...(cname ? { name: cname } : {}) });
+    }
+  }
+  // Prefer named & longer spans first so primary Venetian bridges own each canal crossing cleanly
+  chained.sort((u, v) => {
+    const un = u.name ? 1 : 0;
+    const vn = v.name ? 1 : 0;
+    if (un !== vn) return vn - un;
+    return dist(v.a, v.b) - dist(u.a, u.b);
+  });
+
+  for (const ch of chained) {
+    const a = ch.a;
+    const b = ch.b;
+    const len = dist(a, b);
+    const cx = (a[0] + b[0]) / 2;
+    const cy = (a[1] + b[1]) / 2;
+    // Skip fragments near the 6 canonical Grand Canal/Cannaregio spans
+    let nearCanonical = false;
+    for (let bi = 0; bi < canonicalBridges.length; bi += 1) {
+      const cb = rawBridges[bi];
+      if (Math.hypot(cx - (cb.x0 + cb.x1) * 0.5, cy - (cb.y0 + cb.y1) * 0.5) < 28) {
+        nearCanonical = true;
+        break;
+      }
+    }
+    if (nearCanonical) continue;
+
+    // Seat onto BOTH solid stone banks without extending across into another bridge
     const ux = (b[0] - a[0]) / len;
     const uy = (b[1] - a[1]) / len;
     const baseSeat = Math.min(1.4, len * 0.2);
@@ -231,21 +369,77 @@ export function buildStreets(
         }
       }
     }
-    const x0 = round1(a[0] - ux * ext0);
-    const y0 = round1(a[1] - uy * ext0);
-    const x1 = round1(b[0] + ux * ext1);
-    const y1 = round1(b[1] + uy * ext1);
-    rawBridges.push({
-      id: bridgeId++,
-      ...(w.tags.name ? { name: w.tags.name } : {}),
-      x0,
-      y0,
-      x1,
-      y1,
+    const spec = classifyBridge(ch.name, len);
+    const cand: BridgeData = {
+      id: bridgeId,
+      ...(ch.name ? { name: ch.name } : {}),
+      x0: round1(a[0] - ux * ext0),
+      y0: round1(a[1] - uy * ext0),
+      x1: round1(b[0] + ux * ext1),
+      y1: round1(b[1] + uy * ext1),
       width: round1(Math.max(2.6, spec.width)),
       arch: round1(spec.arch),
       style: spec.style,
-    });
+    };
+
+    // Deduplicate against same-name bridges within 32 m OR any SAT-overlapping / near-duplicate bridge (R17!)
+    let conflictIdx = overlapsAnyBridge(cand, -1, 0.2);
+    if (conflictIdx === -1) {
+      for (let bi = canonicalBridges.length; bi < rawBridges.length; bi += 1) {
+        const ex = rawBridges[bi];
+        const dMid = Math.hypot((cand.x0 + cand.x1 - ex.x0 - ex.x1) * 0.5, (cand.y0 + cand.y1 - ex.y0 - ex.y1) * 0.5);
+        if (cand.name && ex.name && cand.name === ex.name && dMid < 32) {
+          conflictIdx = bi;
+          break;
+        }
+      }
+    }
+    if (conflictIdx !== -1) {
+      // If collinear with a non-canonical existing bridge (e.g. parallel ramp or split span of the SAME bridge),
+      // merge into the single existing span only if the union remains overlap-free against all other bridges!
+      if (conflictIdx >= canonicalBridges.length) {
+        const ex = rawBridges[conflictIdx];
+        const edx = ex.x1 - ex.x0;
+        const edy = ex.y1 - ex.y0;
+        const elen = Math.hypot(edx, edy) || 1;
+        const eux = edx / elen;
+        const euy = edy / elen;
+        const cdx = cand.x1 - cand.x0;
+        const cdy = cand.y1 - cand.y0;
+        const clen = Math.hypot(cdx, cdy) || 1;
+        const dot = Math.abs((eux * cdx + euy * cdy) / clen);
+        const perp0 = Math.abs(-(cand.x0 - ex.x0) * euy + (cand.y0 - ex.y0) * eux);
+        const perp1 = Math.abs(-(cand.x1 - ex.x0) * euy + (cand.y1 - ex.y0) * eux);
+        if (dot > 0.85 && Math.max(perp0, perp1) <= Math.max(ex.width, cand.width) * 0.85 + 1.5) {
+          const p0 = (cand.x0 - ex.x0) * eux + (cand.y0 - ex.y0) * euy;
+          const p1 = (cand.x1 - ex.x0) * eux + (cand.y1 - ex.y0) * euy;
+          const newMin = Math.min(0, p0, p1);
+          const newMax = Math.max(elen, p0, p1);
+          if (newMax - newMin <= Math.min(55, elen + 18)) {
+            const merged = {
+              ...ex,
+              x0: round1(ex.x0 + eux * newMin),
+              y0: round1(ex.y0 + euy * newMin),
+              x1: round1(ex.x0 + eux * newMax),
+              y1: round1(ex.y0 + euy * newMax),
+              width: round1(Math.max(ex.width, cand.width)),
+            };
+            if (overlapsAnyBridge(merged, conflictIdx, 0.05) === -1) {
+              ex.x0 = merged.x0;
+              ex.y0 = merged.y0;
+              ex.x1 = merged.x1;
+              ex.y1 = merged.y1;
+              ex.width = merged.width;
+              if (!ex.name && cand.name) ex.name = cand.name;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    cand.id = bridgeId++;
+    rawBridges.push(cand);
   }
 
   /** Exact rectangular bridge deck footprint matching src/render/static/bridges.ts (square ends, len >= 1 m, F41). */
@@ -635,26 +829,38 @@ export function buildStreets(
   }
 
   // Stitch tiny OSM gaps (<= 16 m) and fragmented walking components on solid land, emitting a real
-  // rendered BridgeData span (always >= 1.6 m with 0.45 m dry abutment overlap) whenever a link crosses water (F41).
-  const emitStitchedBridge = (pa: Vec2, pb: Vec2, len: number, width: number): void => {
+  // rendered BridgeData span ONLY if it does not SAT-penetrate any existing bridge (R17, F41).
+  const tryStitchedBridgeCand = (pa: Vec2, pb: Vec2, len: number, width: number): BridgeData | null => {
     const dx = pb[0] - pa[0];
     const dy = pb[1] - pa[1];
     const rawLen = Math.hypot(dx, dy);
     const ux = rawLen > 1e-4 ? dx / rawLen : 1;
     const uy = rawLen > 1e-4 ? dy / rawLen : 0;
-    const ext = Math.max(0.45, (1.6 - rawLen) * 0.5);
-    const effLen = Math.max(1.6, rawLen + ext * 2);
-    const arch = round1(Math.min(4.2, Math.max(2.0, Math.max(len, effLen) * 0.14)));
-    rawBridges.push({
-      id: bridgeId++,
-      x0: round1(pa[0] - ux * ext),
-      y0: round1(pa[1] - uy * ext),
-      x1: round1(pb[0] + ux * ext),
-      y1: round1(pb[1] + uy * ext),
-      width: round1(Math.max(3.2, Math.min(4.2, width))),
-      arch,
-      style: 'stone',
-    });
+    const arch = round1(Math.min(4.2, Math.max(2.0, Math.max(len, rawLen + 0.9) * 0.14)));
+    const wClamped = round1(Math.max(2.8, Math.min(4.2, width)));
+    // Try seating extensions from 0.45 m down to 0 so stitched spans never clip into an adjacent bridge
+    for (const baseExt of [0.45, 0.2, 0.0]) {
+      const ext = Math.max(baseExt, (1.6 - rawLen) * 0.5);
+      const cand: BridgeData = {
+        id: bridgeId,
+        x0: round1(pa[0] - ux * ext),
+        y0: round1(pa[1] - uy * ext),
+        x1: round1(pb[0] + ux * ext),
+        y1: round1(pb[1] + uy * ext),
+        width: wClamped,
+        arch,
+        style: 'stone',
+      };
+      if (overlapsAnyBridge(cand, -1, 0.08) === -1) return cand;
+    }
+    return null;
+  };
+  const emitStitchedBridge = (pa: Vec2, pb: Vec2, len: number, width: number): boolean => {
+    const cand = tryStitchedBridgeCand(pa, pb, len, width);
+    if (!cand) return false;
+    cand.id = bridgeId++;
+    rawBridges.push(cand);
+    return true;
   };
   const stitchComponents = (): void => {
     const parent = Int32Array.from({ length: coords.length }, (_, i) => i);
@@ -703,6 +909,7 @@ export function buildStreets(
             const d = dist(coords[i], coords[j]);
             if (d >= 16) continue;
             const dry = !segmentCrossesUnsupportedWater(coords[i], coords[j], -0.05);
+            if (!dry && !tryStitchedBridgeCand(coords[i], coords[j], d, 3.5)) continue;
             if (best === -1 || (dry && !bestDry) || (dry === bestDry && d < bestD)) {
               bestD = d;
               best = j;
@@ -712,7 +919,7 @@ export function buildStreets(
         }
       }
       if (best !== -1) {
-        if (!bestDry) emitStitchedBridge(coords[i], coords[best], bestD, 3.5);
+        if (!bestDry && !emitStitchedBridge(coords[i], coords[best], bestD, 3.5)) continue;
         finalEdges.push({ a: i, b: best, length: bestD, width: 3.5, kind: bestDry ? 'calle' : 'bridge' });
         unite(i, best);
       }
@@ -762,7 +969,7 @@ export function buildStreets(
               bestDryD = d;
               bestDryA = a;
               bestDryB = b;
-            } else if (d <= maxWet && d < bestWetD) {
+            } else if (d <= maxWet && d < bestWetD && tryStitchedBridgeCand(coords[a], coords[b], d, 3.8)) {
               bestWetD = d;
               bestWetA = a;
               bestWetB = b;
@@ -780,7 +987,7 @@ export function buildStreets(
     for (const lk of links) {
       if (find(lk.a) === find(lk.b)) continue;
       const wet = segmentCrossesUnsupportedWater(coords[lk.a], coords[lk.b], -0.05);
-      if (wet) emitStitchedBridge(coords[lk.a], coords[lk.b], lk.d, 3.8);
+      if (wet && !emitStitchedBridge(coords[lk.a], coords[lk.b], lk.d, 3.8)) continue;
       finalEdges.push({ a: lk.a, b: lk.b, length: lk.d, width: 3.8, kind: wet ? 'bridge' : 'calle' });
       unite(lk.a, lk.b);
     }
@@ -905,7 +1112,7 @@ export function buildStreets(
     const mx = (pa[0] + pb[0]) / 2;
     const my = (pa[1] + pb[1]) / 2;
     const elev = Math.min(elevationAt(pa[0], pa[1]), elevationAt(pb[0], pb[1]));
-    const passerella = elev < 0.98 && nearRenderedPasserella(mx, my);
+    const passerella = e.kind !== 'bridge' && elev < 0.98 && nearRenderedPasserella(mx, my);
     const edge: StreetEdge = {
       a: lo,
       b: hi,
@@ -995,7 +1202,7 @@ export function buildStreets(
             br.x1 = round1(oX0 + bux * newMax);
             br.y1 = round1(oY0 + buy * newMax);
             br.width = round1(Math.max(oW, maxPerp * 2 + 0.4));
-            if (!segmentCrossesUnsupportedWater(pa, pb, -0.05)) {
+            if (overlapsAnyBridge(br, bi, 0.05) === -1 && !segmentCrossesUnsupportedWater(pa, pb, -0.05)) {
               coveredByExtend = true;
               break;
             }
@@ -1008,9 +1215,13 @@ export function buildStreets(
         }
       }
       if (!coveredByExtend) {
-        e.kind = 'bridge';
-        emitStitchedBridge(pa, pb, e.length, Math.max(3.2, e.width));
-        bridgedWaterEdges += 1;
+        if (emitStitchedBridge(pa, pb, e.length, Math.max(3.2, e.width))) {
+          e.kind = 'bridge';
+          bridgedWaterEdges += 1;
+        } else {
+          keepEdgeFlags[ei] = 0;
+          droppedWaterEdges += 1;
+        }
       }
     }
   }

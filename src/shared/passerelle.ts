@@ -52,7 +52,7 @@ export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
   if (!streets) return [];
   const passNodes = new Set<number>();
   for (const e of streets.edges) {
-    if (e.passerella) {
+    if (e.passerella && e.kind !== 'bridge') {
       passNodes.add(e.a);
       passNodes.add(e.b);
     }
@@ -72,8 +72,8 @@ export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
     const uy = (oy - ay) / edgeLen;
     // Keep the flat top landing >= PASSERELLA_HALF_W (0.95 m) so it joins the 0.925 m corner disk with ZERO cliff,
     // then slope gently (~11 deg, 3.2 m run) down to ground paving!
-    const flatEndD = bothEnds ? Math.min(0.96, edgeLen * 0.24) : 0.96;
-    const maxRun = bothEnds ? Math.max(flatEndD + 1.4, edgeLen * 0.48) : flatEndD + 3.2;
+    const flatEndD = bothEnds ? Math.min(0.96, edgeLen * 0.24) : Math.min(0.96, edgeLen * 0.35);
+    const maxRun = bothEnds ? Math.max(flatEndD + 0.8, edgeLen * 0.48) : edgeLen;
     const endD = Math.min(flatEndD + 3.2, maxRun);
     const len = endD;
     if (len < 0.8) return;

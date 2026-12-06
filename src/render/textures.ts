@@ -108,6 +108,7 @@ let cachedEmbankment: PbrTextureSet | null = null;
 let cachedPark: PbrTextureSet | null = null;
 let cachedLeadDome: PbrTextureSet | null = null;
 let cachedDucale: PbrTextureSet | null = null;
+let cachedTimber: PbrTextureSet | null = null;
 
 /**
  * Rich 512x512 Venetian architectural facade PBR atlas:
@@ -914,6 +915,64 @@ export function palazzoDucaleTexture(): PbrTextureSet {
   }
   cachedDucale = { map: makeDataTexture(albedo, S, true) };
   return cachedDucale;
+}
+
+/**
+ * 256x256 weathered Venetian oak / larch pier plank texture (albedo + Sobel normal + roughness):
+ * salt-bleached timber boards with dark bevel seams, fine longitudinal wood grain, and iron nail heads.
+ */
+export function timberDeckTextures(): PbrTextureSet {
+  if (cachedTimber) return cachedTimber;
+  const S = 256;
+  const albedo = new Uint8Array(S * S * 4);
+  const rough = new Uint8Array(S * S * 4);
+  const height = new Float32Array(S * S);
+  const PLANKS = 10;
+  for (let py = 0; py < S; py += 1) {
+    const v = py / S;
+    const pRow = Math.floor(v * PLANKS);
+    const pV = (v * PLANKS) % 1;
+    const plankTone = (hash2(pRow, 17, 613) - 0.5) * 26;
+    const buttOff = hash2(pRow, 41, 619);
+    for (let px = 0; px < S; px += 1) {
+      const u = px / S;
+      const grain = (tileNoise(u, v, 6, 64, 631) - 0.5) * 22 + (tileNoise(u, v, 18, 128, 641) - 0.5) * 10;
+      const salt = tileFbm(u, v, 4, 653);
+      const seamV = pV < 0.055 || pV > 0.945;
+      const uButt = (u + buttOff) % 0.5;
+      const seamU = uButt < 0.012;
+      const isSeam = seamV || seamU;
+      let R = 152 + plankTone + grain + (salt - 0.5) * 18;
+      let G = 128 + plankTone * 0.9 + grain * 0.85 + (salt - 0.5) * 16;
+      let B = 100 + plankTone * 0.78 + grain * 0.72 + (salt - 0.5) * 14;
+      let hVal = 0.68 + grain * 0.008;
+      let rg = 0.84;
+      if (isSeam) {
+        R *= 0.36;
+        G *= 0.36;
+        B *= 0.38;
+        hVal = 0.14;
+        rg = 0.95;
+      }
+      const idx = (py * S + px) * 4;
+      albedo[idx] = clampByte(R);
+      albedo[idx + 1] = clampByte(G);
+      albedo[idx + 2] = clampByte(B);
+      albedo[idx + 3] = 255;
+      const rb = clampByte(rg * 255);
+      rough[idx] = rb;
+      rough[idx + 1] = rb;
+      rough[idx + 2] = rb;
+      rough[idx + 3] = 255;
+      height[py * S + px] = hVal;
+    }
+  }
+  cachedTimber = {
+    map: makeDataTexture(albedo, S, true),
+    normalMap: heightToNormal(height, S, 2.2),
+    roughnessMap: makeDataTexture(rough, S, false),
+  };
+  return cachedTimber;
 }
 
 export interface VeniceWeatheringOptions {

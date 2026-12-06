@@ -113,10 +113,25 @@ try {
   await check('60x advances clock smoothly', s1 - s0 > 25 && s1 - s0 < 180, `${Math.round(s1 - s0)} sim-s in 1 s`);
 
   await page.keyboard.press('Space');
-  const p0 = await page.evaluate(() => window.__venice.time());
+  await page.waitForTimeout(80);
+  const p0 = await page.evaluate(() => ({ time: window.__venice.time(), audit: window.__venice.pauseAudit() }));
   await page.waitForTimeout(600);
-  const p1 = await page.evaluate(() => window.__venice.time());
-  await check('Space pauses clock', p1 === p0, `delta ${p1 - p0}`);
+  const p1 = await page.evaluate(() => ({ time: window.__venice.time(), audit: window.__venice.pauseAudit() }));
+  const pauseFrozen =
+    p1.time === p0.time &&
+    p1.audit.speed === 0 &&
+    p1.audit.animSeconds === p0.audit.animSeconds &&
+    p1.audit.interpAlpha === p0.audit.interpAlpha &&
+    p1.audit.waterTime === p0.audit.waterTime &&
+    JSON.stringify(p1.audit.sampleStrides) === JSON.stringify(p0.audit.sampleStrides) &&
+    JSON.stringify(p1.audit.samplePeoplePos) === JSON.stringify(p0.audit.samplePeoplePos) &&
+    JSON.stringify(p1.audit.sampleBirds) === JSON.stringify(p0.audit.sampleBirds) &&
+    JSON.stringify(p1.audit.vesselsSample) === JSON.stringify(p0.audit.vesselsSample);
+  await check(
+    'Space pauses clock and freezes all pedestrian strides, vessels, birds, and water',
+    pauseFrozen,
+    `dt=${p1.time - p0.time}, dAnim=${(p1.audit.animSeconds - p0.audit.animSeconds).toFixed(4)}, dWater=${(p1.audit.waterTime - p0.audit.waterTime).toFixed(4)}`,
+  );
   await page.keyboard.press('Space');
   await page.click('[data-speed="1"]');
   await page.keyboard.press('BracketRight');

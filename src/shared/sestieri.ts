@@ -1,7 +1,7 @@
 // Sestiere classification and realistic Venetian ground elevation above ZMPS (Zero Mareografico di Punta della Salute).
 // Piazza San Marco (~0.82 m) is Venice's lowest basin and floods first during Acqua Alta.
 
-import { closestOnSegment, pointInFlatRing, project } from './geo.ts';
+import { pointInFlatRing, project } from './geo.ts';
 import type { SestiereId } from './layout.ts';
 
 export interface SestiereMeta {
@@ -84,14 +84,24 @@ function distToPiazzaRing(x: number, y: number): number {
   if (x >= 362 && x <= 576 && y >= -453 && y <= -267 && pointInFlatRing(x, y, PIAZZA_SAN_MARCO_RING)) {
     return 0;
   }
-  let best = Infinity;
+  let bestSq = Infinity;
   const r = PIAZZA_SAN_MARCO_RING;
   for (let i = 0; i < r.length; i += 2) {
-    const j = (i + 2) % r.length;
-    const d = closestOnSegment([x, y], [r[i], r[i + 1]], [r[j], r[j + 1]]).distance;
-    if (d < best) best = d;
+    const j = i + 2 < r.length ? i + 2 : 0;
+    const ax = r[i];
+    const ay = r[i + 1];
+    const dx = r[j] - ax;
+    const dy = r[j + 1] - ay;
+    const l2 = dx * dx + dy * dy;
+    let t = l2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const px = x - (ax + dx * t);
+    const py = y - (ay + dy * t);
+    const d2 = px * px + py * py;
+    if (d2 < bestSq) bestSq = d2;
   }
-  return best;
+  return Math.sqrt(bestSq);
 }
 
 /**

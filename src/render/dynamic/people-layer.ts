@@ -99,6 +99,8 @@ function lerpAngle(a: number, b: number, t: number): number {
 }
 
 const GRID_CELL = 80;
+const STRUCT_CELL = 16;
+const SOLID_CELL = 2;
 const RING_SLAB_H = 8;
 
 function cellKey(gx: number, gy: number): number {
@@ -223,6 +225,21 @@ export class PeopleLayer {
   private readonly islandGrid = new Map<number, PolyBox[]>();
   private readonly cutoutGrid = new Map<number, PolyBox[]>();
   private readonly bridgeGrid = new Map<number, BridgeRect[]>();
+  /** 16 m direct-indexed occupancy bitmask (bit 1 = bridge, bit 2 = passerella/corner/ramp) for O(1) empty-cell skip (R22). */
+  private readonly structMask: Uint8Array = new Uint8Array(0);
+  private readonly structOriginX: number = 0;
+  private readonly structOriginY: number = 0;
+  private readonly structCols: number = 0;
+  private readonly structRows: number = 0;
+  /** Exact lazy 2 m solid-land classifier: 0=unknown, 1=boundary(edge touches cell), 2=solid interior, 3=water interior (R22). */
+  private readonly solidGrid: Uint8Array = new Uint8Array(0);
+  private readonly solidOriginX: number = 0;
+  private readonly solidOriginY: number = 0;
+  private readonly solidCols: number = 0;
+  private readonly solidRows: number = 0;
+  private readonly maxShoeReach: number = 0.5;
+  private readonly maxCartReach: number = 1.1;
+  private readonly minSoleY: number = 0;
   /** Passerella street segments spatially hashed into 80 m cells so flooded 60x CPU frames stay < 4 ms (F32, R22). */
   private readonly passerellaSegs: {
     ax: number;
@@ -279,11 +296,12 @@ export class PeopleLayer {
       const addBoxToGrid = <T extends { minX: number; maxX: number; minY: number; maxY: number }>(
         grid: Map<number, T[]>,
         b: T,
+        cellSize = GRID_CELL,
       ): void => {
-        const gx0 = Math.floor(b.minX / GRID_CELL);
-        const gx1 = Math.floor(b.maxX / GRID_CELL);
-        const gy0 = Math.floor(b.minY / GRID_CELL);
-        const gy1 = Math.floor(b.maxY / GRID_CELL);
+        const gx0 = Math.floor(b.minX / cellSize);
+        const gx1 = Math.floor(b.maxX / cellSize);
+        const gy0 = Math.floor(b.minY / cellSize);
+        const gy1 = Math.floor(b.maxY / cellSize);
         for (let gx = gx0; gx <= gx1; gx += 1) {
           for (let gy = gy0; gy <= gy1; gy += 1) {
             const k = cellKey(gx, gy);
@@ -296,8 +314,109 @@ export class PeopleLayer {
           }
         }
       };
-      for (const isl of layout.land.islands) addBoxToGrid(this.islandGrid, toBox(isl.poly));
-      for (const cut of layout.land.canalCutouts) addBoxToGrid(this.cutoutGrid, toBox(cut));
+      let landMinX = Infinity;
+      let landMaxX = -Infinity;
+      let landMinY = Infinity;
+      let landMaxY = -Infinity;
+      for (const isl of layout.land.islands) {
+        const box = toBox(isl.poly);
+        addBoxToGrid(this.islandGrid, box, GRID_CELL);
+        if (box.minX < landMinX) landMinX = box.minX;
+        if (box.maxX > landMaxX) landMaxX = box.maxX;
+        if (box.minY < landMinY) landMinY = box.minY;
+        if (box.maxY > landMaxY) landMaxY = box.maxY;
+      }
+      for (const cut of layout.land.canalCutouts) addBoxToGrid(this.cutoutGrid, toBox(cut), GRID_CELL);
+      if (Number.isFinite(landMinX) && Number.isFinite(landMaxX)) {
+        const ox = Math.floor((landMinX - 8) / SOLID_CELL) * SOLID_CELL;
+        const oy = Math.floor((landMinY - 8) / SOLID_CELL) * SOLID_CELL;
+        const cols = Math.ceil((landMaxX + 8 - ox) / SOLID_CELL) + 1;
+        const rows = Math.ceil((landMaxY + 8 - oy) / SOLID_CELL) + 1;
+        const grid = new Uint8Array(cols * rows);
+        const eps = 0.002;
+        const markRing = (ring: readonly number[]): void => {
+          const n = ring.length;
+          if (n < 6) return;
+          for (let i = 0, j = n - 2; i < n; j = i, i += 2) {
+            const ax = ring[j];
+            const ay = ring[j + 1];
+            const bx = ring[i];
+            const by = ring[i + 1];
+            const dx = bx - ax;
+            const dy = by - ay;
+            if (Math.abs(dx) >= Math.abs(dy)) {
+              const gx0 = Math.max(0, Math.floor((Math.min(ax, bx) - eps - ox) / SOLID_CELL));
+              const gx1 = Math.min(cols - 1, Math.floor((Math.max(ax, bx) + eps - ox) / SOLID_CELL));
+              for (let gx = gx0; gx <= gx1; gx += 1) {
+                let t0 = 0;
+                let t1 = 1;
+                if (Math.abs(dx) > 1e-9) {
+                  const ta = (ox + gx * SOLID_CELL - eps - ax) / dx;
+                  const tb = (ox + (gx + 1) * SOLID_CELL + eps - ax) / dx;
+                  t0 = Math.max(0, Math.min(ta, tb));
+                  t1 = Math.min(1, Math.max(ta, tb));
+                }
+                const ya = ay + dy * t0;
+                const yb = ay + dy * t1;
+                const gy0 = Math.max(0, Math.floor((Math.min(ya, yb) - eps - oy) / SOLID_CELL));
+                const gy1 = Math.min(rows - 1, Math.floor((Math.max(ya, yb) + eps - oy) / SOLID_CELL));
+                for (let gy = gy0; gy <= gy1; gy += 1) grid[gy * cols + gx] = 1;
+              }
+            } else {
+              const gy0 = Math.max(0, Math.floor((Math.min(ay, by) - eps - oy) / SOLID_CELL));
+              const gy1 = Math.min(rows - 1, Math.floor((Math.max(ay, by) + eps - oy) / SOLID_CELL));
+              for (let gy = gy0; gy <= gy1; gy += 1) {
+                let t0 = 0;
+                let t1 = 1;
+                if (Math.abs(dy) > 1e-9) {
+                  const ta = (oy + gy * SOLID_CELL - eps - ay) / dy;
+                  const tb = (oy + (gy + 1) * SOLID_CELL + eps - ay) / dy;
+                  t0 = Math.max(0, Math.min(ta, tb));
+                  t1 = Math.min(1, Math.max(ta, tb));
+                }
+                const xa = ax + dx * t0;
+                const xb = ax + dx * t1;
+                const gx0 = Math.max(0, Math.floor((Math.min(xa, xb) - eps - ox) / SOLID_CELL));
+                const gx1 = Math.min(cols - 1, Math.floor((Math.max(xa, xb) + eps - ox) / SOLID_CELL));
+                for (let gx = gx0; gx <= gx1; gx += 1) grid[gy * cols + gx] = 1;
+              }
+            }
+          }
+        };
+        for (const isl of layout.land.islands) {
+          markRing(isl.poly.outer);
+          for (const h of isl.poly.holes ?? []) markRing(h);
+        }
+        for (const cut of layout.land.canalCutouts) {
+          markRing(cut.outer);
+          for (const h of cut.holes ?? []) markRing(h);
+        }
+        this.solidGrid = grid;
+        this.solidOriginX = ox;
+        this.solidOriginY = oy;
+        this.solidCols = cols;
+        this.solidRows = rows;
+        const sox = Math.floor((landMinX - 32) / STRUCT_CELL) * STRUCT_CELL;
+        const soy = Math.floor((landMinY - 32) / STRUCT_CELL) * STRUCT_CELL;
+        const sCols = Math.ceil((landMaxX + 32 - sox) / STRUCT_CELL) + 1;
+        const sRows = Math.ceil((landMaxY + 32 - soy) / STRUCT_CELL) + 1;
+        this.structMask = new Uint8Array(sCols * sRows);
+        this.structOriginX = sox;
+        this.structOriginY = soy;
+        this.structCols = sCols;
+        this.structRows = sRows;
+      }
+      const markStructMask = (b: { minX: number; maxX: number; minY: number; maxY: number }, bit: number): void => {
+        if (this.structCols === 0) return;
+        const gx0 = Math.max(0, Math.floor((b.minX - this.structOriginX) / STRUCT_CELL));
+        const gx1 = Math.min(this.structCols - 1, Math.floor((b.maxX - this.structOriginX) / STRUCT_CELL));
+        const gy0 = Math.max(0, Math.floor((b.minY - this.structOriginY) / STRUCT_CELL));
+        const gy1 = Math.min(this.structRows - 1, Math.floor((b.maxY - this.structOriginY) / STRUCT_CELL));
+        for (let gy = gy0; gy <= gy1; gy += 1) {
+          const row = gy * this.structCols;
+          for (let gx = gx0; gx <= gx1; gx += 1) this.structMask[row + gx] |= bit;
+        }
+      };
       for (const br of layout.streets.bridges) {
         const dx = br.x1 - br.x0;
         const dy = br.y1 - br.y0;
@@ -312,7 +431,7 @@ export class PeopleLayer {
             : br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione'
               ? 12
               : 6;
-        addBoxToGrid(this.bridgeGrid, {
+        const brBox = {
           x0: br.x0,
           y0: br.y0,
           dx,
@@ -322,11 +441,13 @@ export class PeopleLayer {
           baseZ,
           arch: br.arch,
           segs,
-          minX: Math.min(br.x0, br.x1) - halfW - 3.0,
-          maxX: Math.max(br.x0, br.x1) + halfW + 3.0,
-          minY: Math.min(br.y0, br.y1) - halfW - 3.0,
-          maxY: Math.max(br.y0, br.y1) + halfW + 3.0,
-        });
+          minX: Math.min(br.x0, br.x1) - halfW - 3.5,
+          maxX: Math.max(br.x0, br.x1) + halfW + 3.5,
+          minY: Math.min(br.y0, br.y1) - halfW - 3.5,
+          maxY: Math.max(br.y0, br.y1) + halfW + 3.5,
+        };
+        addBoxToGrid(this.bridgeGrid, brBox, STRUCT_CELL);
+        markStructMask(brBox, 1);
       }
       // Exact rendered Acqua Alta timber passerelle polylines matching src/render/static/ground.ts:327 (1.85 m wide, +1.48 m deck)
       for (const line of layout.land.passerelle) {
@@ -347,20 +468,25 @@ export class PeopleLayer {
             dx,
             dy,
             len,
-            minX: Math.min(ax, bx) - 3.2,
-            maxX: Math.max(ax, bx) + 3.2,
-            minY: Math.min(ay, by) - 3.2,
-            maxY: Math.max(ay, by) + 3.2,
+            minX: Math.min(ax, bx) - 3.8,
+            maxX: Math.max(ax, bx) + 3.8,
+            minY: Math.min(ay, by) - 3.8,
+            maxY: Math.max(ay, by) + 3.8,
           };
           this.passerellaSegs.push(seg);
-          addBoxToGrid(this.passerellaGrid, seg);
+          addBoxToGrid(this.passerellaGrid, seg, STRUCT_CELL);
+          markStructMask(seg, 2);
         }
       }
       for (const c of buildPasserellaCorners(layout.land.passerelle)) {
-        addBoxToGrid(this.passerellaCornerGrid, { ...c, minX: c.minX - 2.5, maxX: c.maxX + 2.5, minY: c.minY - 2.5, maxY: c.maxY + 2.5 });
+        const cBox = { ...c, minX: c.minX - 3.8, maxX: c.maxX + 3.8, minY: c.minY - 3.8, maxY: c.maxY + 3.8 };
+        addBoxToGrid(this.passerellaCornerGrid, cBox, STRUCT_CELL);
+        markStructMask(cBox, 2);
       }
       for (const r of buildPasserellaRamps(layout.streets)) {
-        addBoxToGrid(this.passerellaRampGrid, { ...r, minX: r.minX - 2.5, maxX: r.maxX + 2.5, minY: r.minY - 2.5, maxY: r.maxY + 2.5 });
+        const rBox = { ...r, minX: r.minX - 3.8, maxX: r.maxX + 3.8, minY: r.minY - 3.8, maxY: r.maxY + 3.8 };
+        addBoxToGrid(this.passerellaRampGrid, rBox, STRUCT_CELL);
+        markStructMask(rBox, 2);
       }
     }
     const personModel = models.get('venice-person');
@@ -383,10 +509,15 @@ export class PeopleLayer {
           const prev = minYByXZ.get(k);
           if (!prev || vy < prev[1]) minYByXZ.set(k, [vx, vy, vz]);
         }
+        let maxR = 0;
         for (const [vx, vy, vz] of minYByXZ.values()) {
           this.shoeVerts.push(vx, vy, vz);
           if (vy <= minSoleY + 0.04) this.soleVerts.push(vx, vy, vz);
+          const r = Math.hypot(vx, vy, vz);
+          if (r > maxR) maxR = r;
         }
+        this.maxShoeReach = maxR + 0.05;
+        this.minSoleY = Number.isFinite(minSoleY) ? minSoleY : 0;
       }
       const personGeom = personModel.geometry.clone();
       const strideAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.maxPeople * 2), 2);
@@ -446,10 +577,14 @@ export class PeopleLayer {
           const prev = minYByXZ.get(k);
           if (!prev || vy < prev[1]) minYByXZ.set(k, [vx, vy, vz]);
         }
+        let maxCR = 0;
         for (const [vx, vy, vz] of minYByXZ.values()) {
           this.cartVerts.push(vx, vy, vz);
           if (vy <= minWheelY + 0.04) this.wheelVerts.push(vx, vy, vz);
+          const r = Math.hypot(vx, vy, vz);
+          if (r > maxCR) maxCR = r;
         }
+        this.maxCartReach = maxCR + 0.05;
       }
       const mesh = new THREE.InstancedMesh(cartModel.geometry, flatModelMaterial(), this.maxCarts);
       mesh.name = 'venice-handcarts';
@@ -508,26 +643,78 @@ export class PeopleLayer {
     return entry ? { x: entry.lastX, y: entry.lastY, h: entry.lastZ + 1.2 } : null;
   }
 
+  private hasStructBit(x: number, y: number, bit: number): boolean {
+    if (this.structCols === 0) return true;
+    const gx = Math.floor((x - this.structOriginX) / STRUCT_CELL);
+    const gy = Math.floor((y - this.structOriginY) / STRUCT_CELL);
+    if (gx < 0 || gx >= this.structCols || gy < 0 || gy >= this.structRows) return false;
+    return (this.structMask[gy * this.structCols + gx] & bit) !== 0;
+  }
+
   /** Return true iff `(x, y)` sits strictly inside solid stone pavement or a rendered bridge deck (2 cm Float32 margin, F32). */
   private isSupportedPoint(x: number, y: number): boolean {
     if (!this.hasSupportIndex) return true;
-    const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
-    const bList = this.bridgeGrid.get(key);
-    if (bList) {
-      for (let i = 0; i < bList.length; i += 1) {
-        const br = bList[i];
-        if (x < br.minX || x > br.maxX || y < br.minY || y > br.maxY) continue;
-        const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
-        if (proj < 0.02 || proj > br.len - 0.02) continue;
-        const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
-        if (perp <= br.halfW - 0.02) return true;
+    if (this.hasStructBit(x, y, 1)) {
+      const key = cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL));
+      const bList = this.bridgeGrid.get(key);
+      if (bList) {
+        for (let i = 0; i < bList.length; i += 1) {
+          const br = bList[i];
+          if (x < br.minX || x > br.maxX || y < br.minY || y > br.maxY) continue;
+          const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
+          if (proj < 0.02 || proj > br.len - 0.02) continue;
+          const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
+          if (perp <= br.halfW - 0.02) return true;
+        }
       }
     }
     return this.isOnSolidLand(x, y);
   }
 
+  private classifySolidCell(gx: number, gy: number): number {
+    if (gx < 0 || gx >= this.solidCols || gy < 0 || gy >= this.solidRows) return 3;
+    const idx = gy * this.solidCols + gx;
+    const state = this.solidGrid[idx];
+    if (state !== 0) return state;
+    const inside = this.isOnSolidLandExact(
+      this.solidOriginX + (gx + 0.5) * SOLID_CELL,
+      this.solidOriginY + (gy + 0.5) * SOLID_CELL,
+    );
+    const next = inside ? 2 : 3;
+    this.solidGrid[idx] = next;
+    return next;
+  }
+
+  /** True iff the ENTIRE square `[x - r, x + r] × [y - r, y + r]` sits strictly inside non-boundary solid land (exact O(1), R22). */
+  private isSolidDisk(x: number, y: number, r: number): boolean {
+    if (!this.hasSupportIndex) return true;
+    const gx0 = Math.floor((x - r - this.solidOriginX) / SOLID_CELL);
+    const gx1 = Math.floor((x + r - this.solidOriginX) / SOLID_CELL);
+    const gy0 = Math.floor((y - r - this.solidOriginY) / SOLID_CELL);
+    const gy1 = Math.floor((y + r - this.solidOriginY) / SOLID_CELL);
+    for (let gy = gy0; gy <= gy1; gy += 1) {
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        if (this.classifySolidCell(gx, gy) !== 2) return false;
+      }
+    }
+    return true;
+  }
+
   /** True iff `(x, y)` sits on solid island stone outside every canal cutout (ignores overhead bridges). */
   private isOnSolidLand(x: number, y: number): boolean {
+    if (!this.hasSupportIndex) return true;
+    if (this.solidCols > 0) {
+      const state = this.classifySolidCell(
+        Math.floor((x - this.solidOriginX) / SOLID_CELL),
+        Math.floor((y - this.solidOriginY) / SOLID_CELL),
+      );
+      if (state === 2) return true;
+      if (state === 3) return false;
+    }
+    return this.isOnSolidLandExact(x, y);
+  }
+
+  private isOnSolidLandExact(x: number, y: number): boolean {
     if (!this.hasSupportIndex) return true;
     const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
     const iList = this.islandGrid.get(key);
@@ -574,16 +761,16 @@ export class PeopleLayer {
    *  are ignored so ground-level fondamenta walkers pass smoothly UNDER high bridges without 4+ m vertical teleports! */
   private surfaceAt(x: number, y: number, passerelleDeployed: boolean, maxDeckZ = Infinity): number {
     const d = this.deckZAt(x, y, maxDeckZ);
-    const pInfo = passerelleDeployed ? this.passerellaInfoAt(x, y) : null;
-    if (d > -Infinity && pInfo) {
-      if (pInfo.z >= d) return pInfo.z;
-      if (Number.isFinite(maxDeckZ) && maxDeckZ > -1e6 && Math.abs(pInfo.z - maxDeckZ) < Math.abs(d - maxDeckZ)) {
-        return pInfo.z;
+    const pz = passerelleDeployed ? this.passerellaZAt(x, y) : -Infinity;
+    if (d > -Infinity && pz > -Infinity) {
+      if (pz >= d) return pz;
+      if (Number.isFinite(maxDeckZ) && maxDeckZ > -1e6 && Math.abs(pz - maxDeckZ) < Math.abs(d - maxDeckZ)) {
+        return pz;
       }
       return d;
     }
     if (d > -Infinity) return d;
-    if (pInfo) return pInfo.z;
+    if (pz > -Infinity) return pz;
     return elevationAt(x, y);
   }
 
@@ -609,6 +796,11 @@ export class PeopleLayer {
     const sP = Math.sin(pitch);
     const nearBridge = this.isNearBridge(rx, ry, 0.85);
     const nearPass = passerelleDeployed && this.isNearPasserella(rx, ry, 0.85);
+    // Exact O(1) solid-interior fast path when far from bridges, passerelle and shorelines (R22)
+    if (!nearBridge && !nearPass) {
+      const reach = (verts === this.shoeVerts ? this.maxShoeReach : this.maxCartReach) * s;
+      if (this.isSolidDisk(rx, ry, reach)) return true;
+    }
     // 1. Verify EVERY low model vertex sits horizontally on solid stone or bridge deck
     if (nearBridge) {
       if (!this.isSupportedPoint(rx, ry)) return false;
@@ -711,8 +903,8 @@ export class PeopleLayer {
    *  finite bridge elevation = pick the deck closest to `targetZ` (within `±0.65 m` when on land, or closest overall over water)
    *  so overlapping Venetian bridges (e.g. Ponte del Prefetto beside Ponte Papadopoli) NEVER cross-snap walkers! */
   private deckInfoAt(x: number, y: number, targetZ = Infinity): { z: number; nx: number; ny: number; nz: number } | null {
-    if (!this.hasSupportIndex) return null;
-    const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
+    if (!this.hasSupportIndex || !this.hasStructBit(x, y, 1)) return null;
+    const key = cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL));
     const bList = this.bridgeGrid.get(key);
     if (!bList) return null;
     const groundOnly = targetZ < -1e6;
@@ -771,10 +963,57 @@ export class PeopleLayer {
     return bestFallback;
   }
 
-  /** Exact piecewise-linear rendered bridge deck top elevation at `(x, y)` matching bridges.ts triangles (F32). */
-  private deckZAt(x: number, y: number, maxDeckZ = Infinity): number {
-    const info = this.deckInfoAt(x, y, maxDeckZ);
-    return info ? info.z : -Infinity;
+  /** Zero-allocation exact piecewise-linear rendered bridge deck top elevation at `(x, y)` matching bridges.ts triangles (F32, R22). */
+  private deckZAt(x: number, y: number, targetZ = Infinity): number {
+    if (!this.hasSupportIndex || !this.hasStructBit(x, y, 1)) return -Infinity;
+    const bList = this.bridgeGrid.get(cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL)));
+    if (!bList) return -Infinity;
+    const groundOnly = targetZ < -1e6;
+    const useTarget = Number.isFinite(targetZ) && !groundOnly;
+    let bestMatch = -Infinity;
+    let bestMatchErr = Infinity;
+    let bestFallback = -Infinity;
+    let bestFallbackScore = Infinity;
+    for (let i = 0; i < bList.length; i += 1) {
+      const br = bList[i];
+      if (x < br.minX || x > br.maxX || y < br.minY || y > br.maxY) continue;
+      const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
+      if (proj < 0 || proj > br.len) continue;
+      const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
+      if (perp <= br.halfW) {
+        const u = Math.max(0, Math.min(1, proj / br.len));
+        const segF = u * br.segs;
+        const i0 = Math.min(br.segs - 1, Math.floor(segF));
+        const frac = segF - i0;
+        const z0 = br.baseZ + 0.25 + bridgeArchOffset(i0 / br.segs, br.arch);
+        const z1 = br.baseZ + 0.25 + bridgeArchOffset((i0 + 1) / br.segs, br.arch);
+        const z = z0 + (z1 - z0) * frac;
+        if (groundOnly) {
+          const gErr = Math.abs(z - elevationAt(x, y));
+          if (gErr <= 0.35 && gErr < bestFallbackScore) {
+            bestFallbackScore = gErr;
+            bestFallback = z;
+          }
+        } else if (useTarget) {
+          const err = Math.abs(z - targetZ);
+          if (err <= 0.65 && err < bestMatchErr) {
+            bestMatchErr = err;
+            bestMatch = z;
+          }
+          if (err < bestFallbackScore) {
+            bestFallbackScore = err;
+            bestFallback = z;
+          }
+        } else if (z > bestMatch) {
+          bestMatch = z;
+        }
+      }
+    }
+    if (groundOnly) return bestFallback > -Infinity && !this.isOnSolidLand(x, y) ? bestFallback : -Infinity;
+    if (bestMatch > -Infinity) return bestMatch;
+    if (bestFallback === -Infinity) return -Infinity;
+    if (useTarget && this.isOnSolidLand(x, y)) return -Infinity;
+    return bestFallback;
   }
 
   /** Exact local upward unit normal in Three.js `(X, Y_up, Z = -mapY)` space so contact shadows hug sloped bridges & ramps (F32). */
@@ -795,7 +1034,8 @@ export class PeopleLayer {
 
   /** Exact rendered Acqua Alta timber passerella height & unit upward normal at `(x, y)` (flat deck, corner disk, or sloped ramp). */
   private passerellaInfoAt(x: number, y: number, pad = 0.005): { z: number; nx: number; ny: number; nz: number } | null {
-    const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
+    if (!this.hasStructBit(x, y, 2)) return null;
+    const key = cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL));
     const endTol = pad < 0 ? -pad : 0;
     const pList = this.passerellaGrid.get(key);
     if (pList) {
@@ -850,12 +1090,59 @@ export class PeopleLayer {
     return null;
   }
 
+  /** Zero-allocation rendered Acqua Alta timber passerella elevation at `(x, y)` (R22). */
+  private passerellaZAt(x: number, y: number, pad = 0.005): number {
+    if (!this.hasStructBit(x, y, 2)) return -Infinity;
+    const key = cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL));
+    const endTol = pad < 0 ? -pad : 0;
+    const pList = this.passerellaGrid.get(key);
+    if (pList) {
+      for (let i = 0; i < pList.length; i += 1) {
+        const seg = pList[i];
+        if (x < seg.minX - endTol || x > seg.maxX + endTol || y < seg.minY - endTol || y > seg.maxY + endTol) continue;
+        const proj = ((x - seg.ax) * seg.dx + (y - seg.ay) * seg.dy) / seg.len;
+        if (proj < -endTol || proj > seg.len + endTol) continue;
+        const perp = Math.abs(-(x - seg.ax) * seg.dy + (y - seg.ay) * seg.dx) / seg.len;
+        if (perp <= PASSERELLA_HALF_W - pad) return PASSERELLA_DECK_H;
+      }
+    }
+    const cList = this.passerellaCornerGrid.get(key);
+    if (cList) {
+      for (let i = 0; i < cList.length; i += 1) {
+        const c = cList[i];
+        const effR = c.r * 0.9807 - pad;
+        const dx = x - c.x;
+        const dy = y - c.y;
+        if (dx * dx + dy * dy <= effR * effR) return PASSERELLA_DECK_H;
+      }
+    }
+    const rList = this.passerellaRampGrid.get(key);
+    if (rList) {
+      let best = -Infinity;
+      for (let i = 0; i < rList.length; i += 1) {
+        const r = rList[i];
+        if (x < r.minX - endTol || x > r.maxX + endTol || y < r.minY - endTol || y > r.maxY + endTol) continue;
+        const proj = ((x - r.ax) * r.dx + (y - r.ay) * r.dy) / r.len;
+        if (proj < -endTol || proj > r.len + endTol) continue;
+        const perp = Math.abs(-(x - r.ax) * r.dy + (y - r.ay) * r.dx) / r.len;
+        if (perp <= PASSERELLA_HALF_W - pad) {
+          const u = Math.max(0, Math.min(1, proj / r.len));
+          const z = rampZAtU(r, u);
+          if (z > best) best = z;
+        }
+      }
+      if (best > -Infinity) return best;
+    }
+    return -Infinity;
+  }
+
   private isOnPasserella(x: number, y: number, pad = 0.005): boolean {
-    return this.passerellaInfoAt(x, y, pad) !== null;
+    return this.passerellaZAt(x, y, pad) > -Infinity;
   }
 
   private isOnPasserellaRamp(x: number, y: number): boolean {
-    const rList = this.passerellaRampGrid.get(cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL)));
+    if (!this.hasStructBit(x, y, 2)) return false;
+    const rList = this.passerellaRampGrid.get(cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL)));
     if (!rList) return false;
     for (let i = 0; i < rList.length; i += 1) {
       const r = rList[i];
@@ -870,6 +1157,31 @@ export class PeopleLayer {
 
   /** True iff a point AND a 5-point cross of radius `r` sit inside the union of passerella segments (guards open ends & V-wedge bends!). */
   private isSafelyOnPasserella(x: number, y: number, r = 0.03): boolean {
+    // Fast convex interior check: if inside any single segment or corner disk with full margin r+0.005, all 5 cross pts are guaranteed inside!
+    const key = cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL));
+    const margin = r + 0.005;
+    const pList = this.passerellaGrid.get(key);
+    if (pList) {
+      for (let i = 0; i < pList.length; i += 1) {
+        const seg = pList[i];
+        if (x < seg.minX || x > seg.maxX || y < seg.minY || y > seg.maxY) continue;
+        const proj = ((x - seg.ax) * seg.dx + (y - seg.ay) * seg.dy) / seg.len;
+        if (proj >= margin && proj <= seg.len - margin) {
+          const perp = Math.abs(-(x - seg.ax) * seg.dy + (y - seg.ay) * seg.dx) / seg.len;
+          if (perp <= PASSERELLA_HALF_W - margin) return true;
+        }
+      }
+    }
+    const cList = this.passerellaCornerGrid.get(key);
+    if (cList) {
+      for (let i = 0; i < cList.length; i += 1) {
+        const c = cList[i];
+        const effR = c.r * 0.9807 - margin;
+        const dx = x - c.x;
+        const dy = y - c.y;
+        if (dx * dx + dy * dy <= effR * effR) return true;
+      }
+    }
     return (
       this.isOnPasserella(x, y) &&
       this.isOnPasserella(x + r, y) &&
@@ -880,7 +1192,8 @@ export class PeopleLayer {
   }
 
   private isNearPasserella(x: number, y: number, pad = 2.5): boolean {
-    const key = cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL));
+    if (!this.hasStructBit(x, y, 2)) return false;
+    const key = cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL));
     const pList = this.passerellaGrid.get(key);
     if (pList) {
       for (let i = 0; i < pList.length; i += 1) {
@@ -917,7 +1230,8 @@ export class PeopleLayer {
   }
 
   private isNearBridge(x: number, y: number, pad = 2.5): boolean {
-    const bList = this.bridgeGrid.get(cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL)));
+    if (!this.hasStructBit(x, y, 1)) return false;
+    const bList = this.bridgeGrid.get(cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL)));
     if (!bList) return false;
     for (let i = 0; i < bList.length; i += 1) {
       const br = bList[i];
@@ -934,18 +1248,18 @@ export class PeopleLayer {
    *  (catches lower bridge abutments even when a higher overlapping bridge sits 2 m overhead!). */
   private hasLowObstacleAt(x: number, y: number, wz: number, passerelleDeployed: boolean): boolean {
     if (passerelleDeployed) {
-      const pInfo = this.passerellaInfoAt(x, y, -0.025);
-      if (pInfo && pInfo.z > wz - 0.002 && pInfo.z - wz <= 0.78) return true;
+      const pz = this.passerellaZAt(x, y, -0.025);
+      if (pz > wz - 0.002 && pz - wz <= 0.78) return true;
     }
-    const bList = this.bridgeGrid.get(cellKey(Math.floor(x / GRID_CELL), Math.floor(y / GRID_CELL)));
+    const bList = this.bridgeGrid.get(cellKey(Math.floor(x / STRUCT_CELL), Math.floor(y / STRUCT_CELL)));
     if (!bList) return false;
     for (let i = 0; i < bList.length; i += 1) {
       const br = bList[i];
       if (x < br.minX || x > br.maxX || y < br.minY || y > br.maxY) continue;
       const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
-      if (proj < 0 || proj > br.len) continue;
+      if (proj < -0.02 || proj > br.len + 0.02) continue;
       const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
-      if (perp > br.halfW) continue;
+      if (perp > br.halfW + 0.02) continue;
       const u = Math.max(0, Math.min(1, proj / br.len));
       const segF = u * br.segs;
       const i0 = Math.min(br.segs - 1, Math.floor(segF));
@@ -1055,6 +1369,10 @@ export class PeopleLayer {
     const sn = Math.sin(th);
     const nearBridge = this.isNearBridge(rx, ry, 1.0);
     const nearPass = passerelleDeployed && this.isNearPasserella(rx, ry, 1.0);
+    // Exact O(1) flat-stone interior fast path when far from bridges, passerelle, shorelines and sestiere steps (R22)
+    if (!nearBridge && !nearPass && this.isSolidDisk(rx, ry, 0.72 * Math.max(1, s)) && !this.isNearGroundStep(rx, ry, baseZ)) {
+      return 1.0;
+    }
     const rawDeck = nearBridge ? this.deckInfoAt(rx, ry, maxDeckZ) : null;
     const rawPass = nearPass ? this.passerellaInfoAt(rx, ry) : null;
     const usePass =
@@ -1064,7 +1382,72 @@ export class PeopleLayer {
         (Number.isFinite(maxDeckZ) && maxDeckZ > -1e6 && Math.abs(rawPass.z - maxDeckZ) < Math.abs(rawDeck.z - maxDeckZ)));
     const baseDeck = usePass ? null : rawDeck;
     const basePass = usePass ? rawPass : null;
+    // Exact O(1) oriented bridge-deck interior fast path: when centered strictly inside a single gentle bridge span
+    // away from both abutments and both parapets (and away from passerelle), every swung sole stays flush on the deck (R22)!
+    if (baseDeck !== null && !nearPass) {
+      const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
+      if (bList) {
+        const sc = Math.max(1, s);
+        const rFwd = 0.56 * sc;
+        const rLat = 0.22 * sc;
+        const hx = Math.cos(heading);
+        const hy = Math.sin(heading);
+        for (let i = 0; i < bList.length; i += 1) {
+          const br = bList[i];
+          if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
+          if (1.69 * br.arch >= 0.12 * br.len * br.len) continue;
+          const invL = 1 / br.len;
+          const ux = br.dx * invL;
+          const uy = br.dy * invL;
+          const cosA = Math.abs(hx * ux + hy * uy);
+          const sinA = Math.abs(-hx * uy + hy * ux);
+          const alongR = rFwd * cosA + rLat * sinA + 0.05;
+          const perpR = rFwd * sinA + rLat * cosA + 0.05;
+          const proj = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
+          if (proj >= alongR && proj <= br.len - alongR) {
+            const perp = Math.abs(-(rx - br.x0) * br.dy + (ry - br.y0) * br.dx) * invL;
+            if (perp <= br.halfW - perpR) return 1.0;
+          }
+        }
+      }
+    }
     const elevatedOnTimber = nearPass && baseDeck === null && (basePass !== null || baseZ >= 1.40);
+    // O(1) oriented flat-plank interior fast path: project the actual forward gait reach (0.56*s) and
+    // lateral shoe width (0.22*s) onto the plank's tangent/normal axes so lane-offset walkers along the
+    // 1.85 m plank skip the 17-phase x 8-vertex x 5-point sweep with 100% mathematical exactness (R22)!
+    if (
+      elevatedOnTimber &&
+      !nearBridge &&
+      basePass !== null &&
+      basePass.ny > 0.999 &&
+      Math.abs(baseZ - PASSERELLA_DECK_H) < 0.04 &&
+      !this.isOnPasserellaRamp(rx, ry)
+    ) {
+      const pList = this.passerellaGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
+      if (pList) {
+        const sc = Math.max(1, s);
+        const rFwd = 0.56 * sc;
+        const rLat = 0.22 * sc;
+        const hx = Math.cos(heading);
+        const hy = Math.sin(heading);
+        for (let i = 0; i < pList.length; i += 1) {
+          const seg = pList[i];
+          if (rx < seg.minX || rx > seg.maxX || ry < seg.minY || ry > seg.maxY) continue;
+          const invL = 1 / seg.len;
+          const ux = seg.dx * invL;
+          const uy = seg.dy * invL;
+          const cosA = Math.abs(hx * ux + hy * uy);
+          const sinA = Math.abs(-hx * uy + hy * ux);
+          const alongR = rFwd * cosA + rLat * sinA;
+          const perpR = rFwd * sinA + rLat * cosA;
+          const proj = ((rx - seg.ax) * seg.dx + (ry - seg.ay) * seg.dy) * invL;
+          if (proj >= alongR && proj <= seg.len - alongR) {
+            const perp = Math.abs(-(rx - seg.ax) * seg.dy + (ry - seg.ay) * seg.dx) * invL;
+            if (perp <= PASSERELLA_HALF_W - perpR) return 1.0;
+          }
+        }
+      }
+    }
     const basePlane = baseDeck ?? basePass;
     const nearComplex = baseDeck !== null || elevatedOnTimber || nearBridge || nearPass;
     // On timber passerelle, check a dense 17-step phase sweep + 30 mm cross margin so V-wedge polyline joints
@@ -1097,10 +1480,21 @@ export class PeopleLayer {
             if (Math.abs(elevationAt(wx, wy) - baseZ) > 0.16) return false;
             continue;
           }
-          if (!this.isSupportedPoint(wx, wy)) return false;
-          if (elevatedOnTimber && baseZ >= 1.05 && !this.isSafelyOnPasserella(wx, wy, 0.03)) return false;
-          if (passerelleDeployed && !elevatedOnTimber && baseZ < 1.42 && this.isOnPasserella(wx, wy, -0.02)) return false;
-          const fz = this.surfaceAt(wx, wy, passerelleDeployed, maxDeckZ);
+          if (elevatedOnTimber && baseZ >= 1.05) {
+            if (!this.isSafelyOnPasserella(wx, wy, 0.03)) return false;
+          } else {
+            if (!this.isSupportedPoint(wx, wy)) return false;
+            if (passerelleDeployed && baseZ < 1.42 && this.isOnPasserella(wx, wy, -0.02)) return false;
+          }
+          let fz: number;
+          if (nearBridge) {
+            fz = this.surfaceAt(wx, wy, nearPass, maxDeckZ);
+          } else if (nearPass) {
+            const pz = this.passerellaZAt(wx, wy);
+            fz = pz > -Infinity ? pz : elevationAt(wx, wy);
+          } else {
+            fz = elevationAt(wx, wy);
+          }
           if (nearPass && baseZ + ty * s - fz > 0.135) return false;
           if (basePass && basePass.ny < 0.999 && fz - baseZ > 0.04) return false;
           const expZ = basePlane
@@ -1132,6 +1526,10 @@ export class PeopleLayer {
   ): number {
     if (!this.hasSupportIndex) return fallbackZ;
     const flatStone = !this.isNearBridge(wx, wy, 0.9) && !(passerelleDeployed && this.isNearPasserella(wx, wy, 0.9));
+    if (flatStone && pitch === 0 && verts === this.soleVerts) {
+      const z0 = elevationAt(wx, wy);
+      if (!this.isNearGroundStep(wx, wy, z0)) return z0 - this.minSoleY * s;
+    }
     let bestBase = -Infinity;
     const theta = heading + Math.PI / 2;
     const cT = Math.cos(theta);
@@ -1784,7 +2182,7 @@ export class PeopleLayer {
       this.peopleMesh.setColorAt(pCount, OUTFIT_COLORS[p.outfit % OUTFIT_COLORS.length]);
       (this.peopleMesh.userData.personIds as number[])[pCount] = p.id;
       if (this.shadowMesh && drawShScale > 0.01) {
-        if (drawShNy > 0.999) {
+        if (drawShNy > 0.999999) {
           const sArr = this.shadowMesh.instanceMatrix.array as Float32Array;
           const sOff = shCount * 16;
           sArr[sOff] = drawShScale;

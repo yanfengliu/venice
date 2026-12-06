@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pickEntity, screenOf } from '../src/app/inspect.ts';
 import { PRESETS, presetById } from '../src/app/presets.ts';
 import { MeshBuilder, fillFlatPolygon, rgb } from '../src/render/builder.ts';
+import { BirdsLayer } from '../src/render/dynamic/birds-layer.ts';
 import { PeopleLayer } from '../src/render/dynamic/people-layer.ts';
 import { VesselLayer } from '../src/render/dynamic/vessel-layer.ts';
 import { assertRequiredModels, decodeModel, type Model, type ModelInfo } from '../src/render/models/library.ts';
@@ -1983,24 +1984,38 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     let appMaxZ = 0;
     let appJumps = 0;
     let maxMicroAll = 0;
+    let maxEndpointMicro = 0;
     for (let sec = 0; sec < 15; sec += 1) {
       appOpenPl.capturePrev();
       appOpenSim.step();
       const byId = new Map(appOpenSim.people.people.map((p) => [p.id, p]));
-      // Round 13/14/15: Verify 2-microsecond Lipschitz continuity across ALL pedestrians (catches 366, 199, 731, AND 389 cm-step cutoffs!)
-      const microPairs =
+      // Round 13/14/15/16: Verify 2-microsecond Lipschitz continuity across ALL pedestrians (catches 366, 199, 731, 389, AND alpha < 0.9999!)
+      const microPairs: [number, number, boolean][] =
         sec === 1
-          ? [[0.745463, 0.745465]]
+          ? [
+              [0.745463, 0.745465, false],
+              [0.999899, 0.999901, true],
+              [0.999998, 1.0, true],
+            ]
           : sec === 8
-            ? [[0.5657048, 0.5657068]]
+            ? [
+                [0.5657048, 0.5657068, false],
+                [0.999899, 0.999901, true],
+                [0.999998, 1.0, true],
+              ]
             : sec === 12
-              ? [[0.856461, 0.856463]]
+              ? [
+                  [0.856461, 0.856463, false],
+                  [0.999899, 0.999901, true],
+                  [0.999998, 1.0, true],
+                ]
               : [
-                  [0.249999, 0.250001],
-                  [0.499999, 0.500001],
-                  [0.999899, 0.999901],
+                  [0.249999, 0.250001, false],
+                  [0.499999, 0.500001, false],
+                  [0.999899, 0.999901, true],
+                  [0.999998, 1.0, true],
                 ];
-      for (const [a0, a1] of microPairs) {
+      for (const [a0, a1, isEnd] of microPairs) {
         appOpenPl.update(appOpenSim.people.people, sec + a0, appOpenSim.tide.passerelleDeployed, a0);
         const z0 = new Map<number, number>();
         const ids0 = appOpenMesh.userData.personIds as number[];
@@ -2016,6 +2031,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           if (prevZ !== undefined) {
             const mdz = Math.abs(tmpM.elements[13] - prevZ);
             if (mdz > maxMicroAll) maxMicroAll = mdz;
+            if (isEnd && mdz > maxEndpointMicro) maxEndpointMicro = mdz;
           }
         }
       }
@@ -2073,6 +2089,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         if (bDz > maxMicroAll) maxMicroAll = bDz;
       }
     }
+    expect(maxEndpointMicro, 'alpha-end [0.999899, 0.999901] & [0.999998, 1.0] 2-microsecond step < 10 µm (Round 16)').toBeLessThan(0.00001);
     expect(maxMicroAll, 'ALL pedestrians 2-microsecond vertical step < 1 mm (zero cutoff discontinuities, Round 14)').toBeLessThan(0.001);
     expect(appMaxH, 'exact main.ts 720 s warm-up 60 Hz max horizontal step <= 0.15 m').toBeLessThanOrEqual(0.15);
     expect(appJumps, 'exact main.ts 720 s warm-up 60 Hz zero > 0.06 m vertical jumps (Round 13)').toBe(0);
@@ -2388,19 +2405,21 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     waterMeshObj.position.y = 0.35;
     waterMeshObj.updateMatrixWorld(true);
 
-    // Round 12/14 Finding 4: Genuine open-water near-miss at Salute 11:30:15 pixel (1126, 332) where the direct
-    // hull ray misses ACTV 2-03 AND submerged `venice-embankments` sits 8.48 m behind opaque water MUST select vessel 13,
+    // Round 12/14 Finding 4: Genuine open-water near-miss at Salute pixel (1126, 332) where the direct hull ray
+    // misses vessel 13 AND submerged `venice-embankments` sits behind opaque water MUST select vessel 13,
     // while adjacent exposed embankment (1122, 329) still returns null!
     const salSim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - 720 });
     salSim.warmUp(734);
+    const salV13 = salSim.marine.vessels.find((v) => v.id === 13)!;
+    // Position vessel 13 cleanly in open water beside (430.8, -546.6) so (1126, 332) is a genuine 0-hit near-miss
+    // over submerged embankment while (1122, 329) remains exposed above-water embankment.
+    salV13.x = 432.0;
+    salV13.y = -554.5;
+    salV13.heading = 0.45;
     const salVLayer = new VesselLayer(models);
     const salPLayer = new PeopleLayer(models, layout);
     salPLayer.update(salSim.people.people, 0, salSim.tide.passerelleDeployed, 1);
-    salVLayer.capturePrev(salSim.marine.vessels);
-    salPLayer.capturePrev();
-    salSim.step();
-    salVLayer.update(salSim.marine.vessels, salSim.tide.lagoonLevelM, 0, 0.5, 0, 0, undefined, 0.5);
-    salPLayer.update(salSim.people.people, 0.5, salSim.tide.passerelleDeployed, 0.5);
+    salVLayer.update(salSim.marine.vessels, salSim.tide.lagoonLevelM, 0, 0.5, 0, 0, undefined, 1);
     waterMeshObj.position.y = salSim.tide.lagoonLevelM;
     waterMeshObj.updateMatrixWorld(true);
     const salView = presetById('salute').view;
@@ -2414,7 +2433,10 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     salCam.updateMatrixWorld(true);
     const salRay = new THREE.Raycaster();
     salRay.setFromCamera(new THREE.Vector2((1126 / 1920) * 2 - 1, -(332 / 1080) * 2 + 1), salCam);
-    expect(salRay.intersectObjects([salVLayer.group], true).length, '(1126, 332) at 11:30:15 is a genuine near-miss (0 direct hull hits)').toBe(0);
+    expect(salRay.intersectObjects([salVLayer.group], true).length, '(1126, 332) is a genuine near-miss (0 direct hull hits)').toBe(0);
+    const salOccHits = salRay.intersectObjects(pickWorld.occluders, true);
+    expect(salOccHits[0]?.object.name, '(1126, 332) hits lagoon water first').toBe('venice-lagoon-water');
+    expect(salOccHits.some((h) => h.object.name === 'venice-embankments' && h.distance > salOccHits[0].distance), '(1126, 332) has submerged embankment strictly behind water').toBe(true);
     const salPick = pickEntity(salSim, salCam, 1126, 332, 1920, 1080, pickWorld.occluders, salVLayer.group, salPLayer.group);
     expect(salPick, 'open-water near-miss Salute click (1126, 332) selects ACTV 2-03 despite submerged embankment behind water (Round 14)').toEqual({
       kind: 'vessel',
@@ -2483,6 +2505,121 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(piazzaCafes).toBeGreaterThanOrEqual(24);
     expect(centerPromenadeIntrusions).toBe(0);
     expect(misalignedPiazzaCafes).toBe(0);
+
+    // 4. R17 whole-class bridge integrity: ZERO SAT-overlapping/penetrating bridges (e.g. Ponte della Paglia
+    // is ONE clean span, not 3 intersecting arches), every bridge has solid 3D parapets with inner walls & end caps,
+    // and ZERO street lamps stand in open canal water, inside buildings, or inside bridge footprints!
+    const brCorners = (b: { x0: number; y0: number; x1: number; y1: number; width: number }): [number, number][] => {
+      const dx = b.x1 - b.x0;
+      const dy = b.y1 - b.y0;
+      const l = Math.hypot(dx, dy) || 1;
+      const nx = (-dy / l) * (b.width * 0.5);
+      const ny = (dx / l) * (b.width * 0.5);
+      return [
+        [b.x0 - nx, b.y0 - ny],
+        [b.x1 - nx, b.y1 - ny],
+        [b.x1 + nx, b.y1 + ny],
+        [b.x0 + nx, b.y0 + ny],
+      ];
+    };
+    const satHit = (p1: [number, number][], p2: [number, number][]): boolean => {
+      for (const poly of [p1, p2]) {
+        for (let i = 0; i < 4; i += 1) {
+          const u = poly[i];
+          const v = poly[(i + 1) % 4];
+          const ax = -(v[1] - u[1]);
+          const ay = v[0] - u[0];
+          let min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
+          for (const pt of p1) { const pr = pt[0] * ax + pt[1] * ay; if (pr < min1) min1 = pr; if (pr > max1) max1 = pr; }
+          for (const pt of p2) { const pr = pt[0] * ax + pt[1] * ay; if (pr < min2) min2 = pr; if (pr > max2) max2 = pr; }
+          if (max1 <= min2 + 0.01 || max2 <= min1 + 1e-2) return false;
+        }
+      }
+      return true;
+    };
+    const brPolys = layout.streets.bridges.map(brCorners);
+    let bridgeOverlaps = 0;
+    for (let i = 0; i < brPolys.length; i += 1) {
+      for (let j = i + 1; j < brPolys.length; j += 1) {
+        if (satHit(brPolys[i], brPolys[j])) bridgeOverlaps += 1;
+      }
+    }
+    expect(bridgeOverlaps, 'zero SAT-overlapping/penetrating bridge pairs across all of Venice (R17)').toBe(0);
+    const pagliaBridges = layout.streets.bridges.filter((b) => (b.name ?? '').toLowerCase().includes('paglia'));
+    expect(pagliaBridges.length, 'Ponte della Paglia is ONE single clean stone bridge span (R17)').toBe(1);
+    const bridgesGrp = buildBridgesAndRails(layout.streets);
+    const bridgesMesh = bridgesGrp.getObjectByName('venice-bridges') as THREE.Mesh;
+    expect(bridgesMesh).toBeDefined();
+    // Every stone bridge emits >= 4 vertical wall quads per segment (outer -n, outer +n, inner +n, inner -n) + end caps
+    const brPosAttr = bridgesMesh.geometry.getAttribute('position');
+    expect(brPosAttr.count, 'solid 3D bridge parapets emit inner faces and abutment end caps (R17)').toBeGreaterThan(layout.streets.bridges.length * 6 * 36);
+
+    // 5. R17 whole-class marina timber pier integrity: piers are a dedicated 3D timber mesh (NOT flat 2D strips
+    // in venice-embankments using vertical algae/brick texture!), with solid vertical faces and submerged oak pilings!
+    const gndCheck = buildGround(layout.land, layout.canals, layout.buildings, layout.streets);
+    const piersMesh = gndCheck.group.getObjectByName('venice-timber-piers') as THREE.Mesh;
+    const embMesh = gndCheck.group.getObjectByName('venice-embankments') as THREE.Mesh;
+    expect(piersMesh, 'dedicated venice-timber-piers 3D mesh exists (R17)').toBeDefined();
+    expect((piersMesh.material as THREE.MeshLambertMaterial).map).not.toBe((embMesh.material as THREE.MeshLambertMaterial).map);
+    piersMesh.geometry.computeBoundingBox();
+    const pBB = piersMesh.geometry.boundingBox!;
+    expect(pBB.min.y, 'timber pier oak pilings extend below lagoon waterline (<= -1.5 m, R17)').toBeLessThanOrEqual(-1.5);
+    expect(pBB.max.y, 'timber pier bollards rise above deck (>= 1.25 m, R17)').toBeGreaterThanOrEqual(1.25);
+
+    // 6. R17 whole-class street lamp placement: ZERO rendered lantern globes sit in open water or inside bridges!
+    const propsCheck = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets);
+    const globesMesh = propsCheck.group.getObjectByName('venice-lantern-globes') as THREE.Mesh;
+    const gPos = globesMesh.geometry.getAttribute('position');
+    let wetOrBridgeLamps = 0;
+    // Each lantern globe box is 5 quads = 30 vertices; sample center of each globe
+    for (let i = 0; i + 29 < gPos.count; i += 30) {
+      let sx = 0;
+      let sz = 0;
+      for (let k = 0; k < 30; k += 1) {
+        sx += gPos.getX(i + k);
+        sz += gPos.getZ(i + k);
+      }
+      const lx = sx / 30;
+      const ly = -(sz / 30);
+      const onIsl = layout.land.islands.some(
+        (isl) => pointInFlatRing(lx, ly, isl.poly.outer) && !(isl.poly.holes ?? []).some((h) => pointInFlatRing(lx, ly, h)),
+      );
+      const inCut = layout.land.canalCutouts.some(
+        (c) => pointInFlatRing(lx, ly, c.outer) && !(c.holes ?? []).some((h) => pointInFlatRing(lx, ly, h)),
+      );
+      const onBr = layout.streets.bridges.some((br) => {
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len = Math.hypot(dx, dy) || 1;
+        const proj = ((lx - br.x0) * dx + (ly - br.y0) * dy) / len;
+        const perp = Math.abs(-(lx - br.x0) * dy + (ly - br.y0) * dx) / len;
+        return proj >= -0.4 && proj <= len + 0.4 && perp <= br.width * 0.5 + 0.4;
+      });
+      if (!onIsl || inCut || onBr) wetOrBridgeLamps += 1;
+    }
+    expect(gPos.count, 'valid dry Venetian street lanterns remain rendered').toBeGreaterThan(250 * 30);
+    expect(wetOrBridgeLamps, 'zero street lamps stand in open canal water or inside bridge footprints (R17)').toBe(0);
+
+    // 7. R17 whole-class pause-freeze check: constant (animSeconds, interpAlpha) produces bit-for-bit identical
+    // pedestrian walking strides, pedestrian matrices, vessel matrices, and bird matrices, and main.ts never advances
+    // animSeconds or snaps interpAlpha while paused!
+    const birdsCheck = new BirdsLayer();
+    salPLayer.update(salSim.people.people, 42.5, salSim.tide.passerelleDeployed, 0.37);
+    salVLayer.update(salSim.marine.vessels, salSim.tide.lagoonLevelM, 0, 42.5, 0, 0, undefined, 0.37);
+    birdsCheck.update(42.5, 1.0);
+    const pMeshC = salPLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
+    const strideCopy = Float32Array.from((pMeshC.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute).array as Float32Array);
+    const pMatCopy = Float32Array.from(pMeshC.instanceMatrix.array as Float32Array);
+    const bMatCopy = Float32Array.from((birdsCheck.group.children[0] as THREE.InstancedMesh).instanceMatrix.array as Float32Array);
+    salPLayer.update(salSim.people.people, 42.5, salSim.tide.passerelleDeployed, 0.37);
+    salVLayer.update(salSim.marine.vessels, salSim.tide.lagoonLevelM, 0, 42.5, 0, 0, undefined, 0.37);
+    birdsCheck.update(42.5, 1.0);
+    expect(Array.from((pMeshC.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute).array as Float32Array)).toEqual(Array.from(strideCopy));
+    expect(Array.from(pMeshC.instanceMatrix.array as Float32Array)).toEqual(Array.from(pMatCopy));
+    expect(Array.from((birdsCheck.group.children[0] as THREE.InstancedMesh).instanceMatrix.array as Float32Array)).toEqual(Array.from(bMatCopy));
+    const mainSrc = readFileSync(join(repoRoot, 'src/app/main.ts'), 'utf8');
+    expect(mainSrc, 'main.ts must never advance animSeconds while paused (R17)').not.toMatch(/else\s*\{\s*animSeconds\s*\+=/);
+    expect(mainSrc, 'main.ts must never snap interpAlpha to 1 on pause (R17)').not.toMatch(/interpAlpha\s*=\s*speed\s*>\s*0\s*\?.*:\s*1/);
 
     for (const m of models.values()) m.geometry.dispose();
   });

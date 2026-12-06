@@ -86,8 +86,12 @@ function addArchedSpan(
       u1,
       vW,
     );
-    // Side stone arch fascia + parapet wall
+    // Side stone arch fascia + solid 3D parapet walls (outer face, inner face, top coping, and abutment end caps —
+    // zero back-face-culled floating coping ribbons from any viewing angle, R17!)
     const sideCol = tint(parapetCol, 0.90);
+    const innerCol = tint(parapetCol, 0.84);
+    const innerHW = hw - paraW;
+    // Outer parapet faces (-n and +n)
     builder.quad(
       ax - nx * hw,
       ay - ny * hw,
@@ -126,10 +130,49 @@ function addArchedSpan(
       segL * 0.25,
       (deckThick + paraH) * 0.25,
     );
-    // Parapet top coping (upward +Y normal on both sides)
+    // Inner parapet faces (+n for -side wall, -n for +side wall)
+    builder.quad(
+      bx - nx * innerHW,
+      by - ny * innerHW,
+      z1,
+      ax - nx * innerHW,
+      ay - ny * innerHW,
+      z0,
+      ax - nx * innerHW,
+      ay - ny * innerHW,
+      z0 + paraH,
+      bx - nx * innerHW,
+      by - ny * innerHW,
+      z1 + paraH,
+      innerCol,
+      0,
+      0,
+      segL * 0.25,
+      paraH * 0.25,
+    );
+    builder.quad(
+      ax + nx * innerHW,
+      ay + ny * innerHW,
+      z0,
+      bx + nx * innerHW,
+      by + ny * innerHW,
+      z1,
+      bx + nx * innerHW,
+      by + ny * innerHW,
+      z1 + paraH,
+      ax + nx * innerHW,
+      ay + ny * innerHW,
+      z0 + paraH,
+      innerCol,
+      0,
+      0,
+      segL * 0.25,
+      paraH * 0.25,
+    );
+    // Parapet top coping (upward +Y normal on both sides) & closed abutment end caps
     for (const side of [-1, 1]) {
-      const lo = side === 1 ? hw - paraW : -hw;
-      const hi = side === 1 ? hw : -(hw - paraW);
+      const lo = side === 1 ? innerHW : -hw;
+      const hi = side === 1 ? hw : -innerHW;
       builder.quad(
         ax + nx * lo,
         ay + ny * lo,
@@ -148,6 +191,90 @@ function addArchedSpan(
         0,
         u1,
         0.2,
+      );
+      if (i === 0) {
+        builder.quad(
+          ax + nx * hi,
+          ay + ny * hi,
+          z0 - deckThick,
+          ax + nx * lo,
+          ay + ny * lo,
+          z0 - deckThick,
+          ax + nx * lo,
+          ay + ny * lo,
+          z0 + paraH,
+          ax + nx * hi,
+          ay + ny * hi,
+          z0 + paraH,
+          sideCol,
+          0,
+          0,
+          0.12,
+          (deckThick + paraH) * 0.25,
+        );
+      }
+      if (i === segments - 1) {
+        builder.quad(
+          bx + nx * lo,
+          by + ny * lo,
+          z1 - deckThick,
+          bx + nx * hi,
+          by + ny * hi,
+          z1 - deckThick,
+          bx + nx * hi,
+          by + ny * hi,
+          z1 + paraH,
+          bx + nx * lo,
+          by + ny * lo,
+          z1 + paraH,
+          sideCol,
+          0,
+          0,
+          0.12,
+          (deckThick + paraH) * 0.25,
+        );
+      }
+    }
+    if (i === 0) {
+      builder.quad(
+        ax + nx * innerHW,
+        ay + ny * innerHW,
+        z0 - deckThick,
+        ax - nx * innerHW,
+        ay - ny * innerHW,
+        z0 - deckThick,
+        ax - nx * innerHW,
+        ay - ny * innerHW,
+        z0,
+        ax + nx * innerHW,
+        ay + ny * innerHW,
+        z0,
+        sideCol,
+        0,
+        0,
+        vW,
+        deckThick * 0.25,
+      );
+    }
+    if (i === segments - 1) {
+      builder.quad(
+        bx - nx * innerHW,
+        by - ny * innerHW,
+        z1 - deckThick,
+        bx + nx * innerHW,
+        by + ny * innerHW,
+        z1 - deckThick,
+        bx + nx * innerHW,
+        by + ny * innerHW,
+        z1,
+        bx - nx * innerHW,
+        by - ny * innerHW,
+        z1,
+        sideCol,
+        0,
+        0,
+        vW,
+        deckThick * 0.25,
       );
     }
   }
@@ -280,27 +407,45 @@ function addArchedSpan(
     }
   }
 
-  // Ponte dell'Accademia warm timber truss ribs & cross-bracing
+  // Ponte dell'Accademia arched Venetian timber truss ribs & balustrade posts following the true arch curve
   if (br.style === 'accademia') {
     const timber = rgb(0x744d32);
     const timberDark = rgb(0x563924);
     const heading = Math.atan2(dy, dx);
-    const mx = (br.x0 + br.x1) / 2;
-    const my = (br.y0 + br.y1) / 2;
-    const peakZ = baseZ + 0.25 + br.arch;
     for (const side of [-1, 1]) {
-      builder.box(mx + nx * side * (hw - 0.3), my + ny * side * (hw - 0.3), peakZ - 1.2, peakZ + 1.35, len * 0.74, 0.48, heading, timber, timberDark);
+      const ox = nx * side * (hw - 0.14);
+      const oy = ny * side * (hw - 0.14);
+      for (let k = 1; k < segments; k += 1) {
+        const tk = k / segments;
+        const px = br.x0 + dx * tk + ox;
+        const py = br.y0 + dy * tk + oy;
+        const zk = archAt(tk);
+        builder.box(px, py, zk - deckThick - 0.55, zk + paraH + 0.32, 0.34, 0.36, heading, timberDark, timber);
+      }
+      // Arched upper handrail chord seated across the timber posts
+      for (let k = 0; k < segments; k += 1) {
+        const t0 = k / segments;
+        const t1 = (k + 1) / segments;
+        const mx = br.x0 + dx * ((t0 + t1) * 0.5) + ox;
+        const my = br.y0 + dy * ((t0 + t1) * 0.5) + oy;
+        const zm = (archAt(t0) + archAt(t1)) * 0.5;
+        builder.box(mx, my, zm + paraH + 0.08, zm + paraH + 0.32, len / segments + 0.18, 0.32, heading, timber, timber);
+      }
     }
   }
 
-  // Ponte della Costituzione modern crimson-red steel arch ribs
+  // Ponte della Costituzione modern crimson-red steel arch spine seated beneath the glass arch
   if (br.style === 'costituzione') {
     const steel = rgb(0x9e322e);
     const heading = Math.atan2(dy, dx);
-    const mx = (br.x0 + br.x1) / 2;
-    const my = (br.y0 + br.y1) / 2;
-    const peakZ = baseZ + 0.25 + br.arch;
-    builder.box(mx, my, peakZ - 1.4, peakZ - 0.3, len * 0.85, br.width * 0.5, heading, steel, steel);
+    for (let k = 1; k < segments - 1; k += 1) {
+      const t0 = k / segments;
+      const t1 = (k + 1) / segments;
+      const mx = br.x0 + dx * ((t0 + t1) * 0.5);
+      const my = br.y0 + dy * ((t0 + t1) * 0.5);
+      const zm = (archAt(t0) + archAt(t1)) * 0.5;
+      builder.box(mx, my, zm - deckThick - 0.85, zm - deckThick, len / segments + 0.12, br.width * 0.56, heading, steel, steel);
+    }
   }
 }
 

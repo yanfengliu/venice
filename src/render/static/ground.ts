@@ -20,6 +20,7 @@ import {
   istrianStoneTextures,
   parkGroundTextures,
   pavingTexture,
+  timberDeckTextures,
 } from '../textures.ts';
 
 const SURFACE_COLOR: Record<SurfaceKind, RGB> = {
@@ -384,11 +385,6 @@ export function buildGround(
       }
     }
   }
-  // Wooden/stone piers along outer lagoon shores
-  const pierTimber = rgb(0x8c7b65);
-  for (const line of land.piers) {
-    ribbonPolyline(wallBuilder, line, 2.2, () => 1.35, pierTimber, 0.25);
-  }
   const embPbr = embankmentTextures();
   const wallMesh = new THREE.Mesh(
     wallBuilder.build(),
@@ -405,6 +401,108 @@ export function buildGround(
   wallMesh.receiveShadow = true;
   wallMesh.name = 'venice-embankments';
   group.add(wallMesh);
+
+  // ---- Pass 4b: Real 3D weathered timber marina & boat-club piers on submerged oak pilings (R17) ----
+  // Never dump horizontal piers into wallBuilder (vertical embankment algae/brick texture)!
+  const pierBuilder = new MeshBuilder();
+  const pierDeckCol = rgb(0xc8b498);
+  const pierBeamCol = rgb(0x7c674f);
+  const pilingCol = rgb(0x63503c);
+  const pilingWetCol = rgb(0x2f3529);
+  const PIER_W = 2.1;
+  const PIER_BOT = 0.84;
+  const PIER_TOP = 1.08;
+  for (const line of land.piers) {
+    if (line.length < 4) continue;
+    const nPts = line.length / 2;
+    for (let k = 0; k < nPts - 1; k += 1) {
+      const ax = line[k * 2];
+      const ay = line[k * 2 + 1];
+      const bx = line[(k + 1) * 2];
+      const by = line[(k + 1) * 2 + 1];
+      const segLen = Math.hypot(bx - ax, by - ay);
+      if (segLen < 0.4) continue;
+      const ux = (bx - ax) / segLen;
+      const uy = (by - ay) / segLen;
+      const nx = -uy;
+      const ny = ux;
+      const ang = Math.atan2(uy, ux);
+      const mx = (ax + bx) * 0.5;
+      const my = (ay + by) * 0.5;
+      // Solid 3D planked timber deck box (closed top, sides, and ends!)
+      pierBuilder.box(mx, my, PIER_BOT, PIER_TOP, segLen, PIER_W, ang, pierBeamCol, pierDeckCol, 0.42);
+      // Submerged oak pilings & mooring bollard heads along both sides of the pier
+      const pileSpans = Math.max(1, Math.round(segLen / 4.5));
+      const pileHalfW = PIER_W * 0.5 - 0.16;
+      for (let p = 0; p <= pileSpans; p += 1) {
+        if (k > 0 && p === 0) continue; // avoid duplicating shared joint pilings
+        const t = p / pileSpans;
+        const px = ax + (bx - ax) * t;
+        const py = ay + (by - ay) * t;
+        for (const side of [-1, 1]) {
+          const ox = px + nx * side * pileHalfW;
+          const oy = py + ny * side * pileHalfW;
+          pierBuilder.cylinder(ox, oy, -1.8, 0.55, 0.16, 0.145, 6, pilingWetCol, pilingWetCol);
+          pierBuilder.cylinder(ox, oy, 0.55, 1.38, 0.145, 0.125, 6, pilingCol, pierDeckCol);
+        }
+      }
+    }
+    // Solid 10-sided timber junction pads with planar plank UVs (no radial pinwheel!) at every bend & touching joint
+    const emitCornerPad = (cx: number, cy: number): void => {
+      const r = PIER_W * 0.52;
+      const segs = 10;
+      const zTop = PIER_TOP + 0.003;
+      const uvS = 0.42;
+      for (let s = 0; s < segs; s += 1) {
+        const a0 = (s / segs) * Math.PI * 2;
+        const a1 = ((s + 1) / segs) * Math.PI * 2;
+        const x0 = cx + Math.cos(a0) * r;
+        const y0 = cy + Math.sin(a0) * r;
+        const x1 = cx + Math.cos(a1) * r;
+        const y1 = cy + Math.sin(a1) * r;
+        pierBuilder.quad(x0, y0, PIER_BOT, x1, y1, PIER_BOT, x1, y1, zTop, x0, y0, zTop, pierBeamCol, 0, 0, 0.4, 0.2);
+        pierBuilder.tri(
+          cx,
+          cy,
+          zTop,
+          x0,
+          y0,
+          zTop,
+          x1,
+          y1,
+          zTop,
+          pierDeckCol,
+          cx * uvS,
+          cy * uvS,
+          x0 * uvS,
+          y0 * uvS,
+          x1 * uvS,
+          y1 * uvS,
+        );
+      }
+    };
+    for (let k = 1; k < nPts - 1; k += 1) {
+      emitCornerPad(line[k * 2], line[k * 2 + 1]);
+    }
+    if (Math.hypot(line[0] - line[(nPts - 1) * 2], line[1] - line[(nPts - 1) * 2 + 1]) < PIER_W) {
+      emitCornerPad(line[0], line[1]);
+    }
+  }
+  const timberPbr = timberDeckTextures();
+  const piersMesh = new THREE.Mesh(
+    pierBuilder.build(),
+    enhanceVeniceMaterial(
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        map: timberPbr.map,
+      }),
+      { macroStrength: 0.16, hueDrift: 0.03, key: 'ground-timber-piers' },
+    ),
+  );
+  piersMesh.renderOrder = 6;
+  piersMesh.receiveShadow = true;
+  piersMesh.name = 'venice-timber-piers';
+  group.add(piersMesh);
 
   // ---- Pass 5: Acqua Alta raised wooden passerelle walkways -------------------------------
   const passBuilder = new MeshBuilder();
@@ -576,6 +674,6 @@ export function buildGround(
   return {
     group,
     passerelleMesh,
-    opaqueOccluders: [slabMesh, coverMesh, parkMesh, wallMesh, passerelleMesh, polesMesh],
+    opaqueOccluders: [slabMesh, coverMesh, parkMesh, wallMesh, piersMesh, passerelleMesh, polesMesh],
   };
 }

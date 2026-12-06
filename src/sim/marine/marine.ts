@@ -4262,13 +4262,26 @@ export class MarineSim {
       if (matchIdx !== -1 && uProgOk && vDistToUDe + u.edgeProgressM >= minClearS) {
         uPtsCached = this.sweptZonePoses(u, zoneId);
         // Sample only `v`'s near-zone approach poses BEFORE entering `uDe` (entry onto `uDe` itself is tandem following!)
+        // When `u` is already moving down the shared exit (`uAlreadyOnExit`) and `v` is >= minClearS upstream,
+        // skip the final 14 m merge elbow right at the shared joint where `u` will have long departed before `v` arrives.
+        const trimElbow =
+          uAlreadyOnExit &&
+          u.edgeProgressM >= 12 &&
+          u.groundSpeedMs >= 0.8 &&
+          vDistToUDe >= minClearS + 10 &&
+          v.kind !== 'emergency' &&
+          sv.maxSpeedMs <= su.maxSpeedMs + 0.25 &&
+          uDe.edge.width >= 22
+            ? 14
+            : 0;
         const vPrePts: { x: number; y: number; heading: number }[] = [];
         for (let idx = vStart; idx < matchIdx; idx += 1) {
           const re = v.route[idx];
+          const sEndPre = idx === matchIdx - 1 ? Math.max(0, re.edge.length - trimElbow) : re.edge.length;
           const s0 = idx === vStart ? Math.max(v.edgeProgressM, re.edge.length - 68) : 0;
           const lat = this.starboardOf(re);
-          for (let s = s0; s < re.edge.length; s += 6) vPrePts.push(this.net.sampleDirected(re, s, lat));
-          vPrePts.push(this.net.sampleDirected(re, re.edge.length, lat));
+          for (let s = s0; s < sEndPre; s += 6) vPrePts.push(this.net.sampleDirected(re, s, lat));
+          if (sEndPre >= s0) vPrePts.push(this.net.sampleDirected(re, sEndPre, lat));
         }
         let preConflict = false;
         for (const p of vPrePts) {
@@ -5081,12 +5094,25 @@ export class MarineSim {
           }
         }
       }
+      if (v.mergeWaypoints.length > 1) {
+        const nextWp = v.mergeWaypoints[1];
+        if (
+          this.findYieldBlocker(v, nextWp.x, nextWp.y, nextWp.heading) === -1 &&
+          this.isHullInOpenWater(nextWp.x, nextWp.y, nextWp.heading, spec.lengthM, spec.beamM, 0.15) &&
+          this.isHullClearOfBridges(nextWp.x, nextWp.y, nextWp.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM) &&
+          this.canStartMerge(v, nextWp, dt, tide.lagoonLevelM)
+        ) {
+          v.mergeWaypoints.shift();
+          v.mergeBlockedTicks = 0;
+          return;
+        }
+      }
       if (v.mergeWaypoints.length < 3) {
         const cnFrom = this.net.nodes[curDe.from];
         const perpX = distM > 1e-3 ? -dy / distM : -Math.sin(v.heading);
         const perpY = distM > 1e-3 ? dx / distM : Math.cos(v.heading);
         const detourCands: { x: number; y: number; heading: number }[] = [];
-        if (cnFrom && Math.hypot(cnFrom.x - v.x, cnFrom.y - v.y) > 4) {
+        if (cnFrom && v.mergeWaypoints.length === 1 && Math.hypot(cnFrom.x - v.x, cnFrom.y - v.y) > 4) {
           detourCands.push({ x: cnFrom.x, y: cnFrom.y, heading: tgt.heading });
         }
         for (const offset of [16, -16, 24, -24, 34, -34]) {

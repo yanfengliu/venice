@@ -351,6 +351,43 @@ async function start(): Promise<void> {
       vessels: vesselLayer.renderedCount(),
       ...peopleLayer.renderedCount(),
     }),
+    pauseAudit: () => {
+      const pMesh = peopleLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh | undefined;
+      const stride = pMesh?.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute | undefined;
+      const sampleStrides: [number, number][] = [];
+      const samplePeoplePos: [number, number, number][] = [];
+      const m4 = new THREE.Matrix4();
+      if (pMesh && stride) {
+        const lim = Math.min(pMesh.count, 16);
+        for (let i = 0; i < lim; i += 1) {
+          sampleStrides.push([stride.getX(i), stride.getY(i)]);
+          pMesh.getMatrixAt(i, m4);
+          samplePeoplePos.push([m4.elements[12], m4.elements[13], m4.elements[14]]);
+        }
+      }
+      const bMesh = birdsLayer.group.children[0] as THREE.InstancedMesh | undefined;
+      const sampleBirds: [number, number, number][] = [];
+      if (bMesh) {
+        const lim = Math.min(bMesh.count, 8);
+        for (let i = 0; i < lim; i += 1) {
+          bMesh.getMatrixAt(i, m4);
+          sampleBirds.push([m4.elements[12], m4.elements[13], m4.elements[14]]);
+        }
+      }
+      const waterMesh = world.group.getObjectByName('venice-lagoon-water') as THREE.Mesh | undefined;
+      const waterTime = waterMesh ? Number((waterMesh.material as THREE.ShaderMaterial).uniforms?.uTime?.value ?? 0) : 0;
+      const vesselsSample = sim.marine.vessels.slice(0, 8).map((v) => vesselLayer.renderedPositionOf(v.id));
+      return {
+        speed,
+        animSeconds,
+        interpAlpha: Math.min(1, Math.max(0, owed / CONFIG.dt)),
+        waterTime,
+        sampleStrides,
+        samplePeoplePos,
+        sampleBirds,
+        vesselsSample,
+      };
+    },
     pickAt: (clientX: number, clientY: number) =>
       pickEntity(
         sim,
@@ -391,14 +428,13 @@ async function start(): Promise<void> {
       }
       if (ran === maxSteps) owed = 0;
       animSeconds += dt * Math.min(speed, 12);
-    } else {
-      animSeconds += dt * 0.25;
     }
 
-    const interpAlpha = speed > 0 ? Math.min(1, Math.max(0, owed / CONFIG.dt)) : 1;
+    const interpAlpha = Math.min(1, Math.max(0, owed / CONFIG.dt));
+    const simDt = speed > 0 ? dt : 0;
     camera.update(dt);
     const v = camera.view();
-    stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, dt);
+    stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, simDt);
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
     const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera, interpAlpha);
     peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha);

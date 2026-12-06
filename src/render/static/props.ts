@@ -4,7 +4,7 @@
 
 import * as THREE from 'three';
 import { pointInFlatRing } from '../../shared/geo.ts';
-import type { BuildingData, Canals, Land, Places } from '../../shared/layout.ts';
+import type { BuildingData, Canals, Land, Places, Streets } from '../../shared/layout.ts';
 import { resolvePontoons } from '../../shared/pontoons.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import type { TideSim } from '../../sim/water/tide.ts';
@@ -83,9 +83,103 @@ export function buildProps(
   places: Places,
   land?: Land,
   buildings?: readonly BuildingData[],
+  streets?: Streets,
 ): PropsWorld {
   const group = new THREE.Group();
   group.name = 'venice-props';
+
+  // Fast bbox prefilters for buildings, islands, canal cutouts, and bridges so ZERO street lamps
+  // or wellheads ever stand in open canal water, inside facades, or inside bridge parapets (R17)!
+  const makePolyBox = (outer: readonly number[], holes: readonly (readonly number[])[] = []) => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let k = 0; k < outer.length; k += 2) {
+      const bx = outer[k], by = outer[k + 1];
+      if (bx < x0) x0 = bx;
+      if (bx > x1) x1 = bx;
+      if (by < y0) y0 = by;
+      if (by > y1) y1 = by;
+    }
+    return { x0, y0, x1, y1, outer, holes };
+  };
+  const inPolyBox = (px: number, py: number, bb: { x0: number; y0: number; x1: number; y1: number; outer: readonly number[]; holes: readonly (readonly number[])[] }): boolean => {
+    if (px < bb.x0 || px > bb.x1 || py < bb.y0 || py > bb.y1) return false;
+    if (!pointInFlatRing(px, py, bb.outer)) return false;
+    for (let h = 0; h < bb.holes.length; h += 1) {
+      if (pointInFlatRing(px, py, bb.holes[h])) return false;
+    }
+    return true;
+  };
+  const bBoxes = (buildings ?? []).map((b) => makePolyBox(b.poly, b.holes ?? []));
+  const islBoxes = (land?.islands ?? []).map((isl) => makePolyBox(isl.poly.outer, isl.poly.holes ?? []));
+  const cutBoxes = (land?.canalCutouts ?? []).map((cut) => makePolyBox(cut.outer, cut.holes ?? []));
+  const brFootprints = (streets?.bridges ?? []).map((br) => {
+    const dx = br.x1 - br.x0;
+    const dy = br.y1 - br.y0;
+    const len = Math.hypot(dx, dy) || 1;
+    const pad = 0.85;
+    const halfW = br.width * 0.5 + pad;
+    return {
+      x0: br.x0,
+      y0: br.y0,
+      dx,
+      dy,
+      len,
+      halfW,
+      pad,
+      minX: Math.min(br.x0, br.x1) - halfW - pad,
+      maxX: Math.max(br.x0, br.x1) + halfW + pad,
+      minY: Math.min(br.y0, br.y1) - halfW - pad,
+      maxY: Math.max(br.y0, br.y1) + halfW + pad,
+    };
+  });
+  const inAnyBuilding = (px: number, py: number): boolean => {
+    for (let i = 0; i < bBoxes.length; i += 1) {
+      if (inPolyBox(px, py, bBoxes[i])) return true;
+    }
+    return false;
+  };
+  const onDryIslandPt = (px: number, py: number): boolean => {
+    if (islBoxes.length === 0) return true;
+    let onIsl = false;
+    for (let i = 0; i < islBoxes.length; i += 1) {
+      if (inPolyBox(px, py, islBoxes[i])) {
+        onIsl = true;
+        break;
+      }
+    }
+    if (!onIsl) return false;
+    for (let i = 0; i < cutBoxes.length; i += 1) {
+      if (inPolyBox(px, py, cutBoxes[i])) return false;
+    }
+    return true;
+  };
+  const onAnyBridge = (px: number, py: number): boolean => {
+    for (let i = 0; i < brFootprints.length; i += 1) {
+      const b = brFootprints[i];
+      if (px < b.minX || px > b.maxX || py < b.minY || py > b.maxY) continue;
+      const proj = ((px - b.x0) * b.dx + (py - b.y0) * b.dy) / b.len;
+      if (proj < -b.pad || proj > b.len + b.pad) continue;
+      const perp = Math.abs(-(px - b.x0) * b.dy + (py - b.y0) * b.dx) / b.len;
+      if (perp <= b.halfW) return true;
+    }
+    return false;
+  };
+  const isValidLampSpot = (px: number, py: number): boolean => {
+    if (!onDryIslandPt(px, py)) return false;
+    if (
+      !onDryIslandPt(px + 0.65, py) ||
+      !onDryIslandPt(px - 0.65, py) ||
+      !onDryIslandPt(px, py + 0.65) ||
+      !onDryIslandPt(px, py - 0.65)
+    ) {
+      return false;
+    }
+    if (inAnyBuilding(px, py) || inAnyBuilding(px + 0.35, py) || inAnyBuilding(px - 0.35, py) || inAnyBuilding(px, py + 0.35) || inAnyBuilding(px, py - 0.35)) {
+      return false;
+    }
+    if (onAnyBridge(px, py)) return false;
+    return true;
+  };
 
   // ---- Venetian wrought-iron harbour & campo lanterns -------------------------------------
   const poleBuilder = new MeshBuilder();
@@ -95,30 +189,12 @@ export function buildProps(
   for (let i = 0; i < places.lamps.length; i += 2) {
     const x = places.lamps[i];
     const y = places.lamps[i + 1];
+    if (!isValidLampSpot(x, y)) continue;
     const z = elevationAt(x, y);
     poleBuilder.cylinder(x, y, z, z + 3.7, 0.11, 0.07, 5, iron, iron);
     poleBuilder.box(x, y, z + 3.6, z + 3.8, 0.55, 0.55, 0, iron, iron);
     globeBuilder.box(x, y, z + 3.8, z + 4.35, 0.42, 0.42, 0, warmGlobe, warmGlobe);
   }
-  // Fast bbox prefilter for buildings used by campo wellheads & Giardinetti Reali trees (R22)
-  const bBoxes = (buildings ?? []).map((b) => {
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let k = 0; k < b.poly.length; k += 2) {
-      const bx = b.poly[k], by = b.poly[k + 1];
-      if (bx < x0) x0 = bx;
-      if (bx > x1) x1 = bx;
-      if (by < y0) y0 = by;
-      if (by > y1) y1 = by;
-    }
-    return { x0, y0, x1, y1, poly: b.poly };
-  });
-  const inAnyBuilding = (px: number, py: number): boolean => {
-    for (let i = 0; i < bBoxes.length; i += 1) {
-      const bb = bBoxes[i];
-      if (px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1 && pointInFlatRing(px, py, bb.poly)) return true;
-    }
-    return false;
-  };
   // Carved Istrian stone Venetian wellheads (vere da pozzo) in major campi!
   const istrianWell = rgb(0xe4ddd0);
   const bronzeLid = rgb(0x4f6152);
