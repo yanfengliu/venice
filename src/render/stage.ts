@@ -1,17 +1,21 @@
-// Stage: WebGL2 Metal-accelerated renderer, procedural Venetian Sky PMREM IBL, Canaletto sky
-// shader, soft shadows, sun + terracotta bounce fill lighting, golden-hour atmosphere, starry
-// night sky, lagoon caigo fog and rain particles.
+// Stage: WebGL2 Metal-accelerated renderer, 3-cascade directional CSM shadows, stencil-safe
+// depth-buffer SSAO + nocturnal bloom + FXAA + AgX tone mapping pipeline, procedural Venetian
+// Sky PMREM IBL, Canaletto sky shader, sun + terracotta bounce fill lighting, golden-hour
+// atmosphere, starry night sky, lagoon caigo fog and rain particles.
 
 import * as THREE from 'three';
+import { CSM } from 'three/addons/csm/CSM.js';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { daylight, goldenHour, sunAt } from '../shared/sun.ts';
 import type { WeatherState } from '../sim/water/weather.ts';
+import { PostPipeline } from './post.ts';
 
 const DEG = Math.PI / 180;
 const tmpNightZenith = new THREE.Vector3();
 const tmpCaigoAdd = new THREE.Vector3();
 const tmpWarmSun = new THREE.Color();
 const tmpGoldSun = new THREE.Color(0xff964a);
+const tmpMoonCol = new THREE.Color(0x88a8dc);
 const tmpSkyDay = new THREE.Color();
 const tmpSkyGold = new THREE.Color(0xf6b680);
 const tmpSkyNight = new THREE.Color(0x1f3250);
@@ -21,6 +25,7 @@ const tmpFogClear = new THREE.Color();
 const tmpFogGold = new THREE.Color(0xe3a878);
 const tmpFogCaigo = new THREE.Color(0xd2dde4);
 const tmpFogNight = new THREE.Color(0x0b1523);
+const tmpLightDir = new THREE.Vector3();
 
 export function hazeFor(weather: WeatherState): number {
   const vis = THREE.MathUtils.clamp((15 - weather.visibilityKm) / 14.3, 0, 1);
@@ -99,10 +104,11 @@ export class Stage {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene = new THREE.Scene();
   readonly camera: THREE.PerspectiveCamera;
-  readonly sun = new THREE.DirectionalLight(0xfff4df, 3.0);
-  readonly hemisphere = new THREE.HemisphereLight(0xc2daff, 0x7c6652, 1.15);
+  readonly csm: CSM;
+  readonly hemisphere = new THREE.HemisphereLight(0xc2daff, 0x7c6652, 1.12);
   readonly sky = new Sky();
   readonly fog = new THREE.FogExp2(0xc4d8e8, 0.000058);
+  readonly post: PostPipeline;
 
   day = 1;
   golden = 0;
@@ -113,6 +119,7 @@ export class Stage {
   private readonly envGolden: THREE.WebGLRenderTarget;
   private readonly envNight: THREE.WebGLRenderTarget;
   private readonly reflectiveMats: THREE.MeshStandardMaterial[] = [];
+  private readonly csmMats = new Set<THREE.Material>();
   private activeEnv: 'day' | 'golden' | 'night' = 'day';
   private readonly stars: THREE.Points;
   private readonly rainPoints: THREE.Points;
@@ -120,32 +127,28 @@ export class Stage {
   private readonly listeners: (() => void)[] = [];
   private readonly resizeCallbacks: ((w: number, h: number) => void)[] = [];
   private shadowFrame = 0;
-  private lastShadowX = Number.NaN;
-  private lastShadowY = Number.NaN;
-  private lastShadowSpan = Number.NaN;
+  private lastShadowCamKey = '';
   private lastShadowSun = Number.NaN;
   private atmosphereInitialized = false;
 
   constructor(options: StageOptions) {
     this.renderer = new THREE.WebGLRenderer({
       canvas: options.canvas,
-      antialias: true,
+      antialias: false,
       stencil: true,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: options.preserveDrawingBuffer ?? false,
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.82;
+    this.renderer.toneMapping = THREE.AgXToneMapping;
+    this.renderer.toneMappingExposure = 0.96;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
 
-    // Pre-bake 3 Venetian sky PMREM environments once at startup (~8 ms) and bind ONLY to reflective
-    // MeshStandardMaterial hero meshes (metallic domes, lacquered vessels, trains) — NEVER globally via
-    // scene.environment, which forces all 1M matte Lambert/Phong triangles to sample CubeUV PMREM!
+    // Pre-bake 3 Venetian sky PMREM environments once at startup (~8 ms) and bind selectively to hero reflective PBR meshes
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     pmrem.compileEquirectangularShader();
     this.envDay = bakeSkyEnvironment(pmrem, 0x3b78ba, 0xd8e6f0, 0x7c634c, 0xfff3d8, [0.45, 0.68, -0.55]);
@@ -167,13 +170,32 @@ export class Stage {
     this.sky.material.needsUpdate = true;
     this.scene.add(this.sky);
 
-    this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
-    this.sun.shadow.bias = -0.00025;
-    this.sun.shadow.normalBias = 0.35;
-    this.sun.shadow.camera.near = 50;
-    this.sun.shadow.camera.far = 6000;
-    this.scene.add(this.sun, this.sun.target, this.hemisphere);
+    // 3-cascade directional CSM: razor-sharp street shadows (0..115 m), piazza/canal (115..450 m) & wide lagoon (450..1850 m)
+    this.csm = new CSM({
+      camera: this.camera,
+      parent: this.scene,
+      cascades: 3,
+      maxFar: 1850,
+      mode: 'custom',
+      customSplitsCallback: (_cascades, _near, _far, breaks) => {
+        breaks.push(0.062, 0.245, 1.0);
+      },
+      shadowMapSize: 1536,
+      lightNear: 1,
+      lightFar: 3200,
+      lightMargin: 360,
+      lightDirection: new THREE.Vector3(-0.4, -0.6, 0.5).normalize(),
+      lightIntensity: 3.75,
+      shadowBias: -0.00018,
+    });
+    this.csm.fade = true;
+    const cascadeBiases = [-0.00012, -0.00022, -0.00040];
+    const cascadeNormalBiases = [0.06, 0.20, 0.48];
+    for (let i = 0; i < this.csm.lights.length; i += 1) {
+      this.csm.lights[i].shadow.bias = cascadeBiases[i] ?? -0.00025;
+      this.csm.lights[i].shadow.normalBias = cascadeNormalBiases[i] ?? 0.30;
+    }
+    this.scene.add(this.hemisphere);
 
     this.stars = makeStars();
     this.scene.add(this.stars);
@@ -182,6 +204,10 @@ export class Stage {
     this.rainPoints = points;
     this.rainMat = material;
     this.scene.add(this.rainPoints);
+
+    const db = new THREE.Vector2();
+    this.renderer.getDrawingBufferSize(db);
+    this.post = new PostPipeline(db.x || 1280, db.y || 720);
 
     this.resize();
     const onResize = (): void => this.resize();
@@ -212,14 +238,20 @@ export class Stage {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
+    this.csm.updateFrustums();
     for (let i = 0; i < this.resizeCallbacks.length; i += 1) {
       this.resizeCallbacks[i](w, h);
     }
   }
 
-  /** Bind pre-baked Venetian Sky PMREM to reflective MeshStandardMaterial meshes (respecting skipEnvMap & envScale). */
+  forceShadowUpdate(): void {
+    this.lastShadowCamKey = '';
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
+  /** Chain 3-cascade CSM onto every lit material (preserving custom onBeforeCompile hooks) and bind selective PMREM. */
   bindReflectiveMaterials(root: THREE.Object3D): void {
-    const seen = new Set<THREE.MeshStandardMaterial>(this.reflectiveMats);
+    const seenRefl = new Set<THREE.MeshStandardMaterial>(this.reflectiveMats);
     const tex =
       this.activeEnv === 'night'
         ? this.envNight.texture
@@ -230,8 +262,28 @@ export class Stage {
       if (!(obj instanceof THREE.Mesh)) return;
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const m of mats) {
-        if (m instanceof THREE.MeshStandardMaterial && !m.userData.skipEnvMap && !seen.has(m)) {
-          seen.add(m);
+        if (
+          (m instanceof THREE.MeshStandardMaterial ||
+            m instanceof THREE.MeshLambertMaterial ||
+            m instanceof THREE.MeshPhongMaterial) &&
+          !this.csmMats.has(m)
+        ) {
+          this.csmMats.add(m);
+          const prevCompile = m.onBeforeCompile;
+          const prevKey = m.customProgramCacheKey ? m.customProgramCacheKey.bind(m) : null;
+          this.csm.setupMaterial(m);
+          const csmCompile = m.onBeforeCompile;
+          m.onBeforeCompile = (shader, renderer) => {
+            csmCompile(shader, renderer);
+            prevCompile(shader, renderer);
+          };
+          if (prevKey) {
+            m.customProgramCacheKey = () => `csm3-${prevKey()}`;
+          }
+          m.needsUpdate = true;
+        }
+        if (m instanceof THREE.MeshStandardMaterial && !m.userData.skipEnvMap && !seenRefl.has(m)) {
+          seenRefl.add(m);
           const scale = typeof m.userData.envScale === 'number' ? m.userData.envScale : 1.0;
           m.envMap = tex;
           m.envMapIntensity = 0.85 * scale;
@@ -242,13 +294,13 @@ export class Stage {
     });
   }
 
-  /** Update sun, Canaletto sky, IBL environment, fog, night stars, rain and shadow frustum centred on camera focus. */
+  /** Update sun, 3-cascade CSM, Canaletto sky, IBL environment, fog, night stars and rain. */
   updateAtmosphere(
     secondsOfDay: number,
     weather: WeatherState,
     focusX: number,
     focusY: number,
-    distance: number,
+    _distance: number,
     dt: number,
     snap = false,
   ): void {
@@ -262,7 +314,7 @@ export class Stage {
 
     // Three.js world vector toward sun: (east, up, -north)
     const sx = pos.dir[0];
-    const sy = Math.max(0.02, pos.dir[2]);
+    const sy = Math.max(0.06, pos.dir[2]);
     const sz = -pos.dir[1];
 
     // Swap pre-baked Venetian Sky PMREM strictly on reflective hero materials across day / golden hour / night
@@ -278,72 +330,67 @@ export class Stage {
       m.envMapIntensity = envIntensity * scale;
     }
 
-    // Sky shader uniforms
+    // Sky shader uniforms (with gentle Adriatic clouds synced to weather)
     const u = this.sky.material.uniforms;
     u.turbidity.value = 3.2 + this.haze * 9.0 + this.golden * 3.8;
     u.rayleigh.value = 1.65 + this.golden * 1.45 - this.haze * 0.7;
     u.mieCoefficient.value = 0.0045 + this.haze * 0.02 + this.golden * 0.0065;
     u.mieDirectionalG.value = 0.84;
     u.sunPosition.value.set(sx, Math.max(-0.08, pos.dir[2]), sz).multiplyScalar(1000);
-    u.skyGain.value = THREE.MathUtils.lerp(0.14, 0.80, this.day) * (1 - this.haze * 0.22);
+    if (u.cloudCoverage) u.cloudCoverage.value = THREE.MathUtils.clamp(weather.clouds * 0.42, 0, 0.55);
+    if (u.cloudDensity) u.cloudDensity.value = 0.35;
+    u.skyGain.value = THREE.MathUtils.lerp(0.14, 0.82, this.day) * (1 - this.haze * 0.22);
     tmpNightZenith.set(0.015, 0.028, 0.062).multiplyScalar(1 - this.day);
     tmpCaigoAdd.set(0.45, 0.49, 0.52).multiplyScalar(this.haze * this.day * 0.42);
     u.skyAdd.value.copy(tmpNightZenith).add(tmpCaigoAdd);
 
-    // Directional sun / moon light — refresh shadow map immediately on camera/sun movement, or every 20th frame (3 Hz) when stationary
-    const sunSpan = THREE.MathUtils.clamp(distance * 1.15, 240, 2100);
-    const spanChanged = !(Math.abs(sunSpan - this.lastShadowSpan) < 2.0);
-    if (spanChanged) {
-      this.sun.shadow.camera.left = -sunSpan;
-      this.sun.shadow.camera.right = sunSpan;
-      this.sun.shadow.camera.top = sunSpan;
-      this.sun.shadow.camera.bottom = -sunSpan;
-      this.sun.shadow.camera.updateProjectionMatrix();
-      this.lastShadowSpan = sunSpan;
-    }
-
+    // 3-cascade CSM directional sunlight / moonlight (CSM.lightDirection points FROM light TOWARD ground)
+    let lightIntensity: number;
     if (pos.elevation > -4 * DEG) {
-      this.sun.position.set(focusX + sx * 1800, sy * 1800, -focusY + sz * 1800);
-      this.sun.target.position.set(focusX, 0, -focusY);
+      tmpLightDir.set(-sx, -sy, -sz).normalize();
       tmpWarmSun.setHex(0xfff4e0).lerp(tmpGoldSun, this.golden * 0.88);
-      this.sun.color.copy(tmpWarmSun);
-      this.sun.intensity = THREE.MathUtils.lerp(0.28, 3.35, this.day) * (1 - weather.clouds * 0.54);
+      lightIntensity = THREE.MathUtils.lerp(0.35, 3.85, this.day) * (1 - weather.clouds * 0.52);
     } else {
-      // Cool silver-blue moonlight at night
-      this.sun.position.set(focusX - 900, 1200, -focusY + 700);
-      this.sun.target.position.set(focusX, 0, -focusY);
-      this.sun.color.setHex(0x88a8dc);
-      this.sun.intensity = 0.52;
+      tmpLightDir.set(0.55, -0.74, -0.39).normalize();
+      tmpWarmSun.copy(tmpMoonCol);
+      lightIntensity = 0.56;
+    }
+    this.csm.lightDirection.copy(tmpLightDir);
+    for (let i = 0; i < this.csm.lights.length; i += 1) {
+      this.csm.lights[i].color.copy(tmpWarmSun);
+      this.csm.lights[i].intensity = lightIntensity;
     }
 
     this.shadowFrame += 1;
-    const sunKey = sx * 3 + sy * 5 + sz * 7;
+    this.camera.updateMatrixWorld();
+    const cm = this.camera.matrixWorld.elements;
+    const camKey = `${Math.round(cm[12] * 4)},${Math.round(cm[13] * 4)},${Math.round(cm[14] * 4)},${Math.round(cm[8] * 400)},${Math.round(cm[9] * 400)},${Math.round(cm[10] * 400)}`;
+    const sunKey = tmpLightDir.x * 3 + tmpLightDir.y * 5 + tmpLightDir.z * 7;
     if (
-      spanChanged ||
-      !(Math.abs(focusX - this.lastShadowX) < 1.5 && Math.abs(focusY - this.lastShadowY) < 1.5) ||
+      camKey !== this.lastShadowCamKey ||
       !(Math.abs(sunKey - this.lastShadowSun) < 0.004) ||
       this.shadowFrame % 30 === 0
     ) {
+      this.csm.update();
       this.renderer.shadowMap.needsUpdate = true;
-      this.lastShadowX = focusX;
-      this.lastShadowY = focusY;
+      this.lastShadowCamKey = camKey;
       this.lastShadowSun = sunKey;
     }
 
-    // Hemisphere ambient fill (rich Adriatic sky overhead + warm Venetian terracotta/stone bounce)
-    tmpSkyDay.setHex(0xc2dcf8).lerp(tmpSkyGold, this.golden * 0.58);
+    // Hemisphere ambient fill calibrated for AgX: crisp cool Adriatic shadow fill without washing out sunlit Canaletto contrast
+    tmpSkyDay.setHex(0xb6d6f6).lerp(tmpSkyGold, this.golden * 0.58);
     this.hemisphere.color.copy(tmpSkyNight).lerp(tmpSkyDay, this.day);
     this.hemisphere.groundColor.copy(tmpGndNight).lerp(tmpGndDay, this.day);
-    this.hemisphere.intensity = THREE.MathUtils.lerp(0.46, 1.18, this.day);
+    this.hemisphere.intensity = THREE.MathUtils.lerp(0.34, 0.78, this.day);
 
-    // Balanced ACES Filmic exposure: crisp sunlit warm highlights without washing out Venetian plaster pigments
-    this.renderer.toneMappingExposure = THREE.MathUtils.lerp(1.42, 0.84, this.day);
+    // Calibrated AgX exposure: rich sunlit Venetian ochre & deep sculptural shadows without clipping highlights
+    this.renderer.toneMappingExposure = THREE.MathUtils.lerp(1.48, 0.88, this.day);
 
-    // Subtle Mediterranean aerial perspective haze blends distant islands & lagoon seamlessly
-    tmpFogClear.setHex(0xc8dceb).lerp(tmpFogGold, this.golden * 0.68);
+    // Mediterranean aerial perspective haze blends distant islands & lagoon seamlessly
+    tmpFogClear.setHex(0xc8dceb).lerp(tmpFogGold, this.golden * 0.72);
     tmpFogClear.lerp(tmpFogCaigo, this.haze);
     this.fog.color.copy(tmpFogNight).lerp(tmpFogClear, this.day);
-    this.fog.density = 0.000062 + Math.pow(this.haze, 2.2) * 0.00145;
+    this.fog.density = 0.000066 + Math.pow(this.haze, 2.2) * 0.00145;
 
     // Stars fade in cleanly at night
     const starMat = this.stars.material as THREE.PointsMaterial;
@@ -368,8 +415,14 @@ export class Stage {
     }
   }
 
+  render(nightBloom: number): { calls: number; triangles: number } {
+    return this.post.render(this.renderer, this.scene, this.camera, nightBloom);
+  }
+
   dispose(): void {
     for (const off of this.listeners) off();
+    this.post.dispose();
+    this.csm.dispose();
     this.envDay.dispose();
     this.envGolden.dispose();
     this.envNight.dispose();

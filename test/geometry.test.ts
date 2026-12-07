@@ -3194,6 +3194,13 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(stepHaze(clearHaze, caigoHaze, 0, true), 'explicit initial snap initializes weather haze cleanly').toBe(caigoHaze);
     const stageSrc = readFileSync(join(repoRoot, 'src/render/stage.ts'), 'utf8');
     expect(stageSrc, 'stage.ts must not snap haze to target when dt === 0 (R17)').not.toMatch(/dt\s*>\s*0\s*\?\s*dt\s*\*\s*2\.5\s*:\s*1/);
+    expect(stageSrc, 'stage.ts uses 3-cascade CSM shadows (M2)').toMatch(/cascades:\s*3/);
+    expect(stageSrc, 'stage.ts uses AgXToneMapping (M2)').toContain('AgXToneMapping');
+    const postSrc = readFileSync(join(repoRoot, 'src/render/post.ts'), 'utf8');
+    expect(postSrc, 'post.ts uses DepthStencilFormat DepthTexture so canal-stencil-mask is preserved (M2)').toContain('DepthStencilFormat');
+    for (const m of postSrc.matchAll(/smoothstep\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,/g)) {
+      expect(Number(m[1]), `reversed smoothstep(${m[1]}, ${m[2]}) in post.ts`).toBeLessThan(Number(m[2]));
+    }
     const birdsCheck = new BirdsLayer();
     salPLayer.update(salSim.people.people, 42.5, salSim.tide.passerelleDeployed, 0.37);
     salVLayer.update(salSim.marine.vessels, salSim.tide.lagoonLevelM, 0, 42.5, 0, 0, undefined, 0.37);

@@ -34,6 +34,7 @@ export interface StaticWorld {
     hiddenObjects?: readonly THREE.Object3D[],
     stationaryStride?: number,
   ): { calls: number; triangles: number };
+  setLinearWater(enabled: boolean): void;
   resize(width: number, height: number): void;
   dispose(): void;
 }
@@ -63,14 +64,17 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
     update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes, exposure): void {
       const nightStrength = Math.max(0, Math.min(1, 1 - day * 1.15 + golden * 0.35));
       // Warm Venetian palazzo window lights & gentle Palazzo Ducale floodlight fade in at night
-      buildings.wallMaterial.emissiveIntensity = nightStrength * 0.92;
-      if (buildings.ducaleMaterial) buildings.ducaleMaterial.emissiveIntensity = nightStrength * 0.085;
+      buildings.wallMaterial.emissiveIntensity = nightStrength * 1.45;
+      if (buildings.ducaleMaterial) buildings.ducaleMaterial.emissiveIntensity = nightStrength * 0.11;
       ground.passerelleMesh.visible = tide.passerelleDeployed;
       props.update(tide, nightStrength);
       water.update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes, exposure);
     },
     renderReflection(renderer, scene, camera, hiddenObjects, stationaryStride): { calls: number; triangles: number } {
       return water.renderReflection(renderer, scene, camera, hiddenObjects, stationaryStride);
+    },
+    setLinearWater(enabled): void {
+      water.setLinearOutput(enabled);
     },
     resize(width, height): void {
       water.resize(width, height);

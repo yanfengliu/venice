@@ -366,7 +366,9 @@ export function buildProps(
       pontoons.position.y = tide.lagoonLevelM;
       moseGates.position.y = -2.4 + tide.moseElevation * 3.5;
       lanternGlowMat.opacity = 0.18 + nightStrength * 0.82;
+      lanternGlowMat.color.setHex(0xffd27a).multiplyScalar(1 + nightStrength * 2.1);
       pierGlowMat.opacity = 0.15 + nightStrength * 0.85;
+      pierGlowMat.color.setHex(0xffe49a).multiplyScalar(1 + nightStrength * 1.35);
     },
   };
 }

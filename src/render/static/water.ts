@@ -23,6 +23,7 @@ export interface WakeEmitter {
 
 export interface WaterLayer {
   mesh: THREE.Mesh;
+  setLinearOutput(enabled: boolean): void;
   update(
     seconds: number,
     tide: TideSim,
@@ -74,6 +75,7 @@ const FRAG = /* glsl */ `
   uniform sampler2D uReflectionMap;
   uniform float uHasReflection;
   uniform float uExposure;
+  uniform float uLinearOutput;
   uniform vec4 uWakes[${MAX_WAKES}];
   uniform vec2 uWakeDirs[${MAX_WAKES}];
   uniform vec4 uWakeBounds;
@@ -131,6 +133,10 @@ const FRAG = /* glsl */ `
   vec3 linearToSrgb(vec3 c) {
     vec3 s = max(c, vec3(0.0));
     return mix(s * 12.92, 1.055 * pow(s, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), s));
+  }
+
+  vec3 srgbToLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
   }
 
   // Orthonormal golden-angle-like rotations so successive octaves never align or tile
@@ -346,13 +352,19 @@ const FRAG = /* glsl */ `
       reflMask = smoothstep(0.08, 0.62, reflTex.a) * edgeFade;
       // Un-premultiply linear HDR radiance to eliminate dark silhouette halos on sky/building edges
       vec3 reflLinear = reflTex.rgb / max(reflTex.a, 0.08);
-      vec3 reflSrgb = linearToSrgb(acesFilmic(reflLinear * uExposure));
-      // Subtle lagoon emerald-teal tinting keeps reflected masonry anchored inside the water rather than pasted on top
-      reflScene = mix(reflSrgb, reflSrgb * vec3(0.84, 0.93, 0.90), 0.26 * uDay);
-      // Warm luminous palazzo windows & street lanterns shimmer cleanly across dark night ripples
-      float reflLum = dot(reflSrgb, vec3(0.299, 0.587, 0.114));
-      nightReflShimmer =
-        reflSrgb * smoothstep(0.20, 0.68, reflLum) * nightFactor * (0.62 + 0.38 * rippleSlope) * reflMask * 1.22;
+      if (uLinearOutput > 0.5) {
+        // Stay in true linear HDR so final AgX composite + nocturnal bloom apply identically to land & water reflections!
+        reflScene = mix(reflLinear, reflLinear * vec3(0.76, 0.90, 0.86), 0.24 * uDay);
+        float reflLum = dot(reflLinear, vec3(0.2126, 0.7152, 0.0722));
+        nightReflShimmer =
+          reflLinear * smoothstep(0.18, 0.75, reflLum) * nightFactor * (0.62 + 0.38 * rippleSlope) * reflMask * 1.18;
+      } else {
+        vec3 reflSrgb = linearToSrgb(acesFilmic(reflLinear * uExposure));
+        reflScene = mix(reflSrgb, reflSrgb * vec3(0.84, 0.93, 0.90), 0.26 * uDay);
+        float reflLum = dot(reflSrgb, vec3(0.299, 0.587, 0.114));
+        nightReflShimmer =
+          reflSrgb * smoothstep(0.20, 0.68, reflLum) * nightFactor * (0.62 + 0.38 * rippleSlope) * reflMask * 1.22;
+      }
     }
 
     // Blend sky + real planar architecture reflections with calm-canal Fresnel response:
@@ -360,7 +372,6 @@ const FRAG = /* glsl */ `
     float calmFactor = 1.0 - clamp(uWaveHeight * 1.05, 0.0, 0.34);
     float archFresnel = clamp(mix(0.24, 0.88, pow(1.0 - ndv, 1.85)) * calmFactor, 0.20, 0.88);
     float envBlend = mix(clamp(fresnel * 0.86, 0.0, 0.88), archFresnel, reflMask);
-    vec3 envRefl = mix(skyRefl, reflScene, reflMask);
 
     // Organic moonlight glint + subtle nocturnal ambient canal warmth (real reflected lanterns dominate when enabled)
     float nightGlow = exp(-distCenter * 1.35) * nightFactor;
@@ -369,10 +380,6 @@ const FRAG = /* glsl */ `
     float moonSpec = (pow(max(dot(N, Hmoon), 0.0), 140.0) * 0.48 + pow(max(dot(N, Hmoon), 0.0), 18.0) * 0.06) * nightFactor * (1.0 - uHaze * 0.6);
     float lanternBand = smoothstep(0.42, 0.86, foamNoise) * (0.35 + 0.65 * rippleSlope);
     float fallbackGlow = 1.0 - 0.72 * uHasReflection;
-    vec3 lanternTint =
-      vec3(1.0, 0.64, 0.28) * nightGlow * (0.04 + 0.16 * lanternBand) * (0.35 + fresnel) * fallbackGlow +
-      nightReflShimmer +
-      vec3(0.68, 0.82, 1.0) * moonSpec;
 
     // Dual-lobe GGX-like sun specular: crisp dancing micro-sparkles + soft broad solar sheen (NEVER a grid!)
     vec3 L = normalize(vec3(uSunDir.x, max(0.03, uSunDir.z), -uSunDir.y));
@@ -383,21 +390,44 @@ const FRAG = /* glsl */ `
     float sparkle = pow(ndh, tightPow) * 1.45;
     float broadSheen = pow(ndh, 24.0) * 0.14;
     vec3 sunTint = mix(vec3(1.0, 0.96, 0.86), vec3(1.0, 0.64, 0.28), uGolden);
-    vec3 specular = sunTint * (sparkle + broadSheen) * sunVis;
-
-    vec3 color = mix(baseCol, envRefl, envBlend) + specular + lanternTint;
 
     // White aerated foam crests from wakes and brisk Bora chop
     float windChop = smoothstep(0.16, 0.34, uWaveHeight) * smoothstep(0.62, 0.92, chopVal) * smoothstep(0.45, 0.82, foamNoise) * 0.42;
     vec3 foamCol = mix(vec3(0.28, 0.34, 0.40), vec3(0.93, 0.96, 0.96), uDay);
     foamCol = mix(foamCol, vec3(0.98, 0.82, 0.64), uGolden * 0.45);
-    color = mix(color, foamCol, clamp(foam + windChop, 0.0, 0.86));
+    float foamAmt = clamp(foam + windChop, 0.0, 0.86);
 
-    // Exponential scene fog matching Stage FogExp2
-    float fogFactor = 1.0 - exp(-pow(camDist * uFogDensity, 2.0));
-    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
-
-    gl_FragColor = vec4(color, 0.98);
+    vec3 color;
+    if (uLinearOutput > 0.5) {
+      // Keep deep midnight-sapphire lagoon water at night (linear space needs gentle night lift & zero heavy orange fallback!)
+      vec3 nightBaseLin = mix(vec3(0.0022, 0.0065, 0.0155), vec3(0.0042, 0.0110, 0.0240), clamp(siltVal * 0.7 + chopVal * 0.3, 0.0, 1.0));
+      vec3 baseLin = mix(nightBaseLin, srgbToLinear(dayBase), smoothstep(0.0, 1.0, uDay));
+      vec3 skyLin = srgbToLinear(skyRefl);
+      vec3 envReflLin = mix(skyLin, reflScene, reflMask);
+      vec3 specLin = srgbToLinear(sunTint) * (sparkle * 1.85 + broadSheen * 0.95) * sunVis;
+      vec3 lantLin =
+        srgbToLinear(vec3(1.0, 0.64, 0.28)) * nightGlow * (0.003 + 0.010 * lanternBand) * (0.35 + fresnel) * fallbackGlow +
+        nightReflShimmer * 1.15 +
+        srgbToLinear(vec3(0.68, 0.82, 1.0)) * moonSpec * 1.15;
+      color = mix(baseLin, envReflLin, envBlend) + specLin + lantLin;
+      color = mix(color, srgbToLinear(foamCol), foamAmt);
+      // Exponential scene fog matching Stage FogExp2 directly in linear space
+      float fogFactor = 1.0 - exp(-pow(camDist * uFogDensity, 2.0));
+      color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
+      gl_FragColor = vec4(max(color, vec3(0.0)), 1.0);
+    } else {
+      vec3 envRefl = mix(skyRefl, reflScene, reflMask);
+      vec3 specular = sunTint * (sparkle + broadSheen) * sunVis;
+      vec3 lanternTint =
+        vec3(1.0, 0.64, 0.28) * nightGlow * (0.04 + 0.16 * lanternBand) * (0.35 + fresnel) * fallbackGlow +
+        nightReflShimmer +
+        vec3(0.68, 0.82, 1.0) * moonSpec;
+      color = mix(baseCol, envRefl, envBlend) + specular + lanternTint;
+      color = mix(color, foamCol, foamAmt);
+      float fogFactor = 1.0 - exp(-pow(camDist * uFogDensity, 2.0));
+      color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
+      gl_FragColor = vec4(color, 0.98);
+    }
   }
 `;
 
@@ -463,6 +493,7 @@ export function createWaterLayer(): WaterLayer {
       uTextureMatrix: { value: textureMatrix },
       uHasReflection: { value: 0 },
       uExposure: { value: 0.84 },
+      uLinearOutput: { value: 0 },
       uWakes: { value: wakesData },
       uWakeDirs: { value: wakeDirsData },
       uWakeBounds: { value: new THREE.Vector4(1, 1, -1, -1) },
@@ -490,6 +521,9 @@ export function createWaterLayer(): WaterLayer {
 
   return {
     mesh,
+    setLinearOutput(enabled): void {
+      material.uniforms.uLinearOutput.value = enabled ? 1 : 0;
+    },
     resize(width, height): void {
       syncTargetSize(width, height);
     },
