@@ -2928,6 +2928,26 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             }
           }
         }
+        // Also check the final 59/60 -> 1.0 interval so steepest >15 mm frames at the tick end are never skipped (R22).
+        pPl.update(pSim.people.people, sec + 1, pSim.tide.passerelleDeployed, 1);
+        const idsAt1 = pMeshPar.userData.personIds as number[];
+        for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+          const pid = idsAt1[idxI];
+          pMeshPar.getMatrixAt(idxI, m4Par);
+          const wz1 = m4Par.elements[13];
+          const prevZVal = prevZPar.get(pid);
+          if (prevZVal !== undefined) {
+            const dzFrame = Math.abs(wz1 - prevZVal);
+            if (dzFrame > 0.06) full45sVertJumps += 1;
+            if (dzFrame > 0.015) {
+              const curBest = secSteepByPid.get(pid);
+              if (!curBest || dzFrame > curBest.dz) {
+                secSteepByPid.set(pid, { sub: 60, dz: dzFrame });
+              }
+            }
+          }
+          prevZPar.set(pid, wz1);
+        }
         for (const [candPid, cand] of secSteepByPid) {
           const zAt = (a: number): number | null => {
             pPl.update(pSim.people.people, sec + a, pSim.tide.passerelleDeployed, a);
@@ -3163,6 +3183,17 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const mainSrc = readFileSync(join(repoRoot, 'src/app/main.ts'), 'utf8');
     expect(mainSrc, 'main.ts must never advance animSeconds while paused (R17)').not.toMatch(/else\s*\{\s*animSeconds\s*\+=/);
     expect(mainSrc, 'main.ts must never snap interpAlpha to 1 on pause (R17)').not.toMatch(/interpAlpha\s*=\s*speed\s*>\s*0\s*\?.*:\s*1/);
+
+    // 8. R22 VesselLayer exact -pi heading wrap parity with MarineSim.sweptHullsOverlap (`angleDiff` maps -pi -> +pi)
+    const testV = { ...salSim.marine.vessels[0], x: 0, y: 0, heading: 0, heaveM: 0, pitchRad: 0, rollRad: 0, wakeIntensity: 0, waterSpeedMs: 0 };
+    const parityLayer = new VesselLayer(models);
+    parityLayer.capturePrev([testV]);
+    parityLayer.update([{ ...testV, heading: -Math.PI }], 0, 0, 0, 0, 0, undefined, 0.5);
+    const parityMesh = parityLayer.group.getObjectByName(`vessels-${testV.kind}`) as THREE.InstancedMesh;
+    const parityMat = new THREE.Matrix4();
+    parityMesh.getMatrixAt(0, parityMat);
+    // vh = +pi/2 => yaw = vh + pi/2 = pi => local +z maps to -z (elements[10] === -1), NOT +z (+1)
+    expect(parityMat.elements[10], 'VesselLayer -pi rotation must sweep +pi matching MarineSim sweptHullsOverlap (R22)').toBeCloseTo(-1, 5);
 
     for (const m of models.values()) m.geometry.dispose();
   });

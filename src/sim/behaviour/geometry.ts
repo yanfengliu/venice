@@ -7,6 +7,10 @@ export function angleDiff(a: number, b: number): number {
   return d;
 }
 
+export function lerpAngle(a: number, b: number, t: number): number {
+  return a + angleDiff(b, a) * t;
+}
+
 export function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }

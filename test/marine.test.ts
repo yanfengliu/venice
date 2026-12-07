@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { project } from '../src/shared/geo.ts';
 import { resolvePontoons, vaporettoHullPontoonDistance } from '../src/shared/pontoons.ts';
 import { CONFIG } from '../src/sim/config.ts';
-import { angleDiff } from '../src/sim/behaviour/geometry.ts';
+import { angleDiff, lerpAngle } from '../src/sim/behaviour/geometry.ts';
 import { hullsOverlap } from '../src/sim/marine/marine.ts';
 import { specFor, stepHydrodynamics } from '../src/sim/marine/physics.ts';
 import { Sim } from '../src/sim/sim.ts';
@@ -179,10 +179,10 @@ function countSubTickHullOverlaps(
         const f = sub / nSub;
         const ax = aInterp ? pa.x + (a.x - pa.x) * f : a.x;
         const ay = aInterp ? pa.y + (a.y - pa.y) * f : a.y;
-        const ah = aInterp ? pa.h + aDh * f : a.heading;
+        const ah = aInterp ? lerpAngle(pa.h, a.heading, f) : a.heading;
         const bx = bInterp ? pb.x + (b.x - pb.x) * f : b.x;
         const by = bInterp ? pb.y + (b.y - pb.y) * f : b.y;
-        const bh = bInterp ? pb.h + bDh * f : b.heading;
+        const bh = bInterp ? lerpAngle(pb.h, b.heading, f) : b.heading;
         if (hullsOverlap(ax, ay, ah, sa.lengthM, sa.beamM, bx, by, bh, sb.lengthM, sb.beamM, 0)) {
           overlaps += 1;
           break;
@@ -193,26 +193,54 @@ function countSubTickHullOverlaps(
   return overlaps;
 }
 
-/** Update docked legal-launch blocked duration tracker; preserves streak across short retry-resets (dwell <= 5 s) so
- *  route-clearing starvation (e.g. pre-fix Veritas 2 #76 331 s denial loop) cannot evade the < 180 s gate (R21). */
+interface BlockedLaunchState {
+  streak: number;
+  prevDwell: number;
+  prevStops: number;
+  prevNodeId: number;
+}
+
+/** Update docked legal-launch blocked duration tracker; catches BOTH route-retaining FIFO launch waits (`route.length > 0 && dwell <= 0`)
+ *  AND route-clearing retry-backoff loops (e.g. pre-fix Veritas 2 #76 331 s denial loop where dwell jumps from <=1 up to 3..5 s with zero progress, R21/R22). */
 function trackDockedBlockedLaunch(
-  v: { id: number; kind: string; state: string; route: readonly unknown[]; dwellRemainingS: number; berthSlotId: number; scheduledLegPending?: boolean },
-  tracker: Map<number, number>,
+  v: {
+    id: number;
+    kind: string;
+    state: string;
+    nodeId: number;
+    route: readonly unknown[];
+    dwellRemainingS: number;
+    berthSlotId: number;
+    stopsCompleted: number;
+    idleGlideTarget: unknown;
+    scheduledLegPending?: boolean;
+  },
+  tracker: Map<number, BlockedLaunchState>,
 ): number {
   if (v.state !== 'docked') {
     tracker.delete(v.id);
     return 0;
   }
-  const active = tracker.get(v.id) ?? 0;
+  const prev = tracker.get(v.id);
+  const active = prev?.streak ?? 0;
   const readyWithRoute = v.route.length > 0 && v.dwellRemainingS <= 0;
-  const retryingShortDwell = active > 0 && v.dwellRemainingS <= 5 && !(v.kind === 'gondola' && v.berthSlotId === -1 && v.route.length === 0);
-  if (readyWithRoute || retryingShortDwell) {
-    const next = active + 1;
-    tracker.set(v.id, next);
-    return next;
-  }
-  tracker.delete(v.id);
-  return 0;
+  const retryBackoffReset =
+    prev !== undefined &&
+    prev.prevNodeId === v.nodeId &&
+    prev.prevDwell <= 1 &&
+    v.dwellRemainingS > prev.prevDwell &&
+    v.dwellRemainingS <= 5 &&
+    v.stopsCompleted === prev.prevStops;
+  const continuingBackoff =
+    active > 0 && v.dwellRemainingS <= 5 && !(v.kind === 'gondola' && v.berthSlotId === -1 && v.route.length === 0);
+  const next = readyWithRoute || retryBackoffReset || continuingBackoff ? active + 1 : 0;
+  tracker.set(v.id, {
+    streak: next,
+    prevDwell: v.dwellRemainingS,
+    prevStops: v.stopsCompleted,
+    prevNodeId: v.nodeId,
+  });
+  return next;
 }
 
 describe('Venice marine traffic and hydrodynamics', async () => {
@@ -336,7 +364,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const people = sim.people.people;
     const wasWaitingIds = new Set<number>();
     const prevPose7 = new Map<number, { x: number; y: number; h: number }>();
-    const blockedLaunch7 = new Map<number, number>();
+    const blockedLaunch7 = new Map<number, BlockedLaunchState>();
     let subTickHullOverlaps7 = 0;
     let inTransitClearanceViolations7 = 0;
     let maxBlockedLaunchS7 = 0;
@@ -1311,7 +1339,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       let subTickHullOverlapsN = 0;
       let inTransitClearanceViolations = 0;
       let maxBlockedLaunchS = 0;
-      const blockedLaunchS = new Map<number, number>();
+      const blockedLaunchS = new Map<number, BlockedLaunchState>();
       const prevPoseN = new Map<number, { x: number; y: number; h: number }>();
       for (let t = 0; t < 24 * 3600; t += 1) {
         prevPoseN.clear();
@@ -1364,7 +1392,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     simDef.warmUp(WARM_UP_S - 1);
     const lastPos = new Map<number, { x: number; y: number; still: number }>();
     const prevPose = new Map<number, { x: number; y: number; h: number }>();
-    const blockedLaunch = new Map<number, number>();
+    const blockedLaunch = new Map<number, BlockedLaunchState>();
     let maxUnderwayStillS = 0;
     let maxBlockedLaunchS = 0;
     let subTickHullOverlaps = 0;
@@ -1412,4 +1440,30 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       expect(simDef.marine.actvScheduleCompletionRate(line), `11:30 opening line ${line}`).toBeGreaterThanOrEqual(0.95);
     }
   }, 120_000);
+
+  it('keeps angle interpolation parity at +-pi and catches route-clearing launch-denial loops (R22)', () => {
+    expect(lerpAngle(0, -Math.PI, 0.5)).toBeCloseTo(Math.PI / 2, 10);
+    expect(lerpAngle(0.7, 0.7 - Math.PI, 0.5)).toBeCloseTo(0.7 + Math.PI / 2, 10);
+    // Reproduce pre-fix Veritas 2 #76 starvation (111 denials over 331 s where each denial cleared `route = []` and reset `dwellRemainingS = 3`)
+    const tracker = new Map<number, BlockedLaunchState>();
+    const v = {
+      id: 76,
+      kind: 'wasteBarge',
+      state: 'docked',
+      nodeId: 12,
+      route: [] as unknown[],
+      dwellRemainingS: 1,
+      berthSlotId: 10,
+      stopsCompleted: 4,
+      idleGlideTarget: null,
+    };
+    let peak = 0;
+    trackDockedBlockedLaunch(v, tracker);
+    for (let sec = 0; sec < 333; sec += 1) {
+      v.dwellRemainingS = sec % 3 === 0 ? 3 : 3 - (sec % 3);
+      const cur = trackDockedBlockedLaunch(v, tracker);
+      if (cur > peak) peak = cur;
+    }
+    expect(peak, 'route-clearing retry-backoff loop must trip < 180 s gate').toBeGreaterThanOrEqual(331);
+  });
 });

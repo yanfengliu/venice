@@ -3,6 +3,7 @@
 // pitch, roll, night cabin glow and live wake emitters fed into the GLSL lagoon water shader.
 
 import * as THREE from 'three';
+import { lerpAngle } from '../../sim/behaviour/geometry.ts';
 import type { Vessel } from '../../sim/marine/marine.ts';
 import type { VesselClass } from '../../sim/marine/physics.ts';
 import { flatModelMaterial, glowingModelMaterial, type Models } from '../models/library.ts';
@@ -35,13 +36,6 @@ interface PrevVesselPose {
   heaveM: number;
   pitchRad: number;
   rollRad: number;
-}
-
-function lerpAngle(a: number, b: number, t: number): number {
-  let d = b - a;
-  while (d > Math.PI) d -= Math.PI * 2;
-  while (d < -Math.PI) d += Math.PI * 2;
-  return a + d * t;
 }
 
 export class VesselLayer {
