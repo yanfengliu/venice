@@ -3002,6 +3002,7 @@ export class PeopleLayer {
                 } else {
                   const zStart = entry.prevRz;
                   const zEnd = rz;
+                  const knotGaitAmp = Math.max(0.30, moving ? Math.min(1, p.speedMs / 1.25) * gaitScale : 0.30);
                   const knots = [zStart, zStart, zStart, zStart, zEnd];
                   const knotSurf = [zStart, zStart, zStart, zStart, zEnd];
                   for (let ki = 1; ki <= 3; ki += 1) {
@@ -3012,25 +3013,44 @@ export class PeopleLayer {
                     knotSurf[ki] = surfC;
                     const linZ = zStart + (zEnd - zStart) * uC;
                     let req = Math.max(linZ, surfC <= Math.max(zStart, zEnd) + 0.20 ? surfC : linZ);
-                    const cZ0 = this.bridgeDeckFloorZ(qxC, qyC, req, qhC, s, 0.30, undefined, true);
+                    const cZ0 = this.bridgeDeckFloorZ(qxC, qyC, req, qhC, s, knotGaitAmp, undefined, true);
                     if (cZ0 > req) req = cZ0;
                     knots[ki] = req;
                   }
                   for (const u of [0.06, 0.12, 0.18]) {
                     const [qx, qy, qh] = sampleXYH(u);
                     const baseL = zStart + (knots[1] - zStart) * (u * 4);
-                    const cZ = this.bridgeDeckFloorZ(qx, qy, baseL, qh, s, 0.30, undefined, true);
+                    const cZ = this.bridgeDeckFloorZ(qx, qy, baseL, qh, s, knotGaitAmp, undefined, true);
                     if (cZ > baseL) {
                       const need = zStart + (cZ - zStart) / (u * 4);
                       const cap1 = knotSurf[1] + 0.26;
                       if (need > knots[1] && need <= Math.min(cZ + 0.18, cap1)) knots[1] = need;
                     }
                   }
+                  // Also cover interior segments [0.25, 0.50] and [0.50, 0.75] at full pedestrian gait amplitude so a
+                  // swung shoe grazing a bridge abutment mid-segment never relies on a discontinuous render-time floor lift (R21).
+                  for (const [u, ka, kb] of [
+                    [0.33, 1, 2],
+                    [0.42, 1, 2],
+                    [0.58, 2, 3],
+                    [0.67, 2, 3],
+                  ] as const) {
+                    const [qx, qy, qh] = sampleXYH(u);
+                    const fSeg = (u - ka * 0.25) * 4;
+                    const baseM = knots[ka] + (knots[kb] - knots[ka]) * fSeg;
+                    const cZ = this.bridgeDeckFloorZ(qx, qy, baseM, qh, s, knotGaitAmp, undefined, false);
+                    if (cZ > baseM) {
+                      const capA = knotSurf[ka] + 0.26;
+                      const capB = knotSurf[kb] + 0.26;
+                      if (cZ > knots[ka] && cZ <= capA) knots[ka] = cZ;
+                      if (cZ > knots[kb] && cZ <= capB) knots[kb] = cZ;
+                    }
+                  }
                   for (const u of [0.82, 0.88, 0.94]) {
                     const [qx, qy, qh] = sampleXYH(u);
                     const w3 = (1 - u) * 4;
                     const baseR = zEnd + (knots[3] - zEnd) * w3;
-                    const cZ = this.bridgeDeckFloorZ(qx, qy, baseR, qh, s, 0.30, undefined, true);
+                    const cZ = this.bridgeDeckFloorZ(qx, qy, baseR, qh, s, knotGaitAmp, undefined, true);
                     if (cZ > baseR) {
                       const need = zEnd + (cZ - zEnd) / w3;
                       const cap3 = knotSurf[3] + 0.26;
@@ -3484,7 +3504,13 @@ export class PeopleLayer {
                 : entry.bsTimes !== null && clampedAlpha <= entry.bsTimes[15];
             let fNow = bsStepZNow !== null ? bsStepZNow : this.bridgeDeckFloorZ(drawX, drawY, elevationAt(drawX, drawY), drawH, s, 0, undefined, false, linRefZ);
             if (onBridgeSide && fNow < entry.bsZHi) fNow = entry.bsZHi;
-            drawZ = fNow + entry.zK1 * (1 - clampedAlpha) + entry.zK2 * clampedAlpha;
+            // Decay any sub-millimeter endpoint offset (zK1/zK2) to 0 well before the abutment step boundary so a
+            // negative zK1/zK2 never pulls drawZ 1 mm below bsZHi right as shoes cross proj = 0 / len (R21).
+            const k1End = entry.bridgeStep === -2 && entry.bsTimes ? Math.max(0.05, entry.bsTimes[15] * 0.5) : 1;
+            const wK1 = clampedAlpha < k1End ? 1 - clampedAlpha / k1End : 0;
+            const k2Start = entry.bridgeStep === 2 && entry.bsTimes ? Math.min(0.95, 1 - (1 - entry.bsTimes[1]) * 0.5) : 0;
+            const wK2 = clampedAlpha > k2Start ? (clampedAlpha - k2Start) / Math.max(1e-6, 1 - k2Start) : 0;
+            drawZ = fNow + entry.zK1 * wK1 + entry.zK2 * wK2;
           }
           drawShScale = 0;
         } else {

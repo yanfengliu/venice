@@ -2828,9 +2828,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             }
           }
         }
-        let secSteepDz = 0;
-        let secSteepSub = -1;
-        let secSteepPid = -1;
+        // Collect EVERY person's steepest > 15 mm 60 Hz frame in this second so a 28 mm jump on one pedestrian
+        // can never hide behind a steeper smooth stair climb on another pedestrian (R21).
+        const secSteepByPid = new Map<number, { sub: number; dz: number }>();
         for (let sub = 0; sub < 60; sub += 1) {
           const alpha = sub / 60;
           pPl.update(pSim.people.people, sec + alpha, pSim.tide.passerelleDeployed, alpha);
@@ -2844,10 +2844,11 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             if (prevZVal !== undefined) {
               const dzFrame = Math.abs(wz0 - prevZVal);
               if (dzFrame > 0.06) full45sVertJumps += 1;
-              if (sub > 0 && dzFrame > secSteepDz) {
-                secSteepDz = dzFrame;
-                secSteepSub = sub;
-                secSteepPid = pid;
+              if (sub > 0 && dzFrame > 0.015) {
+                const curBest = secSteepByPid.get(pid);
+                if (!curBest || dzFrame > curBest.dz) {
+                  secSteepByPid.set(pid, { sub, dz: dzFrame });
+                }
               }
             }
             prevZPar.set(pid, wz0);
@@ -2927,17 +2928,17 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             }
           }
         }
-        if (secSteepDz > 0.012 && secSteepPid >= 0) {
+        for (const [candPid, cand] of secSteepByPid) {
           const zAt = (a: number): number | null => {
             pPl.update(pSim.people.people, sec + a, pSim.tide.passerelleDeployed, a);
             const idsQ = pMeshPar.userData.personIds as number[];
-            const ii = idsQ.indexOf(secSteepPid);
+            const ii = idsQ.indexOf(candPid);
             if (ii < 0) return null;
             pMeshPar.getMatrixAt(ii, m4Par);
             return m4Par.elements[13];
           };
-          let lo = (secSteepSub - 1) / 60;
-          let hi = secSteepSub / 60;
+          let lo = (cand.sub - 1) / 60;
+          let hi = cand.sub / 60;
           let zLo = zAt(lo);
           let zHi = zAt(hi);
           if (zLo !== null && zHi !== null) {

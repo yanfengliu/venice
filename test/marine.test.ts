@@ -150,6 +150,71 @@ function decodedMeshPontoonDistance(
   return best;
 }
 
+/** Count 60 Hz renderer-interpolated sub-tick vessel hull overlaps across moving/rotating pairs (R20/R21). */
+function countSubTickHullOverlaps(
+  vessels: readonly { id: number; kind: Parameters<typeof specFor>[0]; x: number; y: number; heading: number }[],
+  prevPose: Map<number, { x: number; y: number; h: number }>,
+  full60Hz: boolean,
+): number {
+  let overlaps = 0;
+  for (let i = 0; i < vessels.length; i += 1) {
+    const a = vessels[i];
+    const pa = prevPose.get(a.id)!;
+    const aMove = Math.hypot(a.x - pa.x, a.y - pa.y);
+    const aDh = angleDiff(a.heading, pa.h);
+    const aActive = aMove >= 0.05 || Math.abs(aDh) >= 0.02;
+    const aInterp = aMove <= 18;
+    const sa = specFor(a.kind);
+    for (let j = i + 1; j < vessels.length; j += 1) {
+      const b = vessels[j];
+      if (Math.abs(a.x - b.x) > 36 || Math.abs(a.y - b.y) > 36) continue;
+      const pb = prevPose.get(b.id)!;
+      const bMove = Math.hypot(b.x - pb.x, b.y - pb.y);
+      const bDh = angleDiff(b.heading, pb.h);
+      if (!aActive && bMove < 0.05 && Math.abs(bDh) < 0.02) continue;
+      const bInterp = bMove <= 18;
+      const sb = specFor(b.kind);
+      const nSub = full60Hz || Math.abs(aDh) > 0.35 || Math.abs(bDh) > 0.35 ? 60 : 8;
+      for (let sub = 1; sub < nSub; sub += 1) {
+        const f = sub / nSub;
+        const ax = aInterp ? pa.x + (a.x - pa.x) * f : a.x;
+        const ay = aInterp ? pa.y + (a.y - pa.y) * f : a.y;
+        const ah = aInterp ? pa.h + aDh * f : a.heading;
+        const bx = bInterp ? pb.x + (b.x - pb.x) * f : b.x;
+        const by = bInterp ? pb.y + (b.y - pb.y) * f : b.y;
+        const bh = bInterp ? pb.h + bDh * f : b.heading;
+        if (hullsOverlap(ax, ay, ah, sa.lengthM, sa.beamM, bx, by, bh, sb.lengthM, sb.beamM, 0)) {
+          overlaps += 1;
+          break;
+        }
+      }
+    }
+  }
+  return overlaps;
+}
+
+/** Update docked legal-launch blocked duration tracker; preserves streak across short retry-resets (dwell <= 5 s) so
+ *  route-clearing starvation (e.g. pre-fix Veritas 2 #76 331 s denial loop) cannot evade the < 180 s gate (R21). */
+function trackDockedBlockedLaunch(
+  v: { id: number; kind: string; state: string; route: readonly unknown[]; dwellRemainingS: number; berthSlotId: number; scheduledLegPending?: boolean },
+  tracker: Map<number, number>,
+): number {
+  if (v.state !== 'docked') {
+    tracker.delete(v.id);
+    return 0;
+  }
+  const active = tracker.get(v.id) ?? 0;
+  const readyWithRoute = v.route.length > 0 && v.dwellRemainingS <= 0;
+  const retryingShortDwell = active > 0 && v.dwellRemainingS <= 5 && !(v.kind === 'gondola' && v.berthSlotId === -1 && v.route.length === 0);
+  if (readyWithRoute || retryingShortDwell) {
+    const next = active + 1;
+    tracker.set(v.id, next);
+    return next;
+  }
+  tracker.delete(v.id);
+  return 0;
+}
+
 describe('Venice marine traffic and hydrodynamics', async () => {
   const layout = await loadDiskLayout();
   const vaporettoMeshHull = loadVaporettoMeshFootprint();
@@ -270,12 +335,21 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     const vById = new Map(sim.marine.vessels.map((v) => [v.id, v]));
     const people = sim.people.people;
     const wasWaitingIds = new Set<number>();
+    const prevPose7 = new Map<number, { x: number; y: number; h: number }>();
+    const blockedLaunch7 = new Map<number, number>();
+    let subTickHullOverlaps7 = 0;
+    let inTransitClearanceViolations7 = 0;
+    let maxBlockedLaunchS7 = 0;
     for (let s = 0; s < 24 * 3600; s += 1) {
       wasWaitingIds.clear();
       for (let pi = 0; pi < people.length; pi += 1) {
         if (people[pi].state === 'waiting-vaporetto') wasWaitingIds.add(people[pi].id);
       }
+      prevPose7.clear();
+      for (const v of sim.marine.vessels) prevPose7.set(v.id, { x: v.x, y: v.y, h: v.heading });
       sim.step();
+      const lvl7 = sim.tide.lagoonLevelM;
+      subTickHullOverlaps7 += countSubTickHullOverlaps(sim.marine.vessels, prevPose7, s < 300);
       for (let pi = 0; pi < people.length; pi += 1) {
         if (wasWaitingIds.has(people[pi].id) && people[pi].state === 'riding-vaporetto') {
           const boat = vById.get(people[pi].ridingVesselId ?? -1);
@@ -299,6 +373,14 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       for (let i = 0; i < sim.marine.vessels.length; i += 1) {
         const v = sim.marine.vessels[i];
         const spec = specFor(v.kind);
+        if (v.state === 'underway' && v.routeIndex < v.route.length) {
+          const ed = v.route[v.routeIndex].edge;
+          if (ed.clearance < 50 && ed.clearance - lvl7 < spec.airDraftM + 0.15 - 1e-6) {
+            inTransitClearanceViolations7 += 1;
+          }
+        }
+        const bl7 = trackDockedBlockedLaunch(v, blockedLaunch7);
+        if (bl7 > maxBlockedLaunchS7) maxBlockedLaunchS7 = bl7;
         const d = Math.hypot(v.x - prevX[i], v.y - prevY[i]);
         // F37/F31: EVERY tick of EVERY vessel obeys strict <= maxSpeedMs (zero 5 mm slop!) and exact groundSpeedMs === d / dt!
         const cap = spec.maxSpeedMs + 1e-6;
@@ -341,6 +423,9 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     }
     expect(bacinoTrackedRides, 'Bacino Orseolo serves tracked passenger rides').toBeGreaterThanOrEqual(1);
     expect(sim.marine.totalCollisions).toBe(0);
+    expect(subTickHullOverlaps7, 'seed 7 zero 60 Hz sub-tick interpolated vessel hull overlaps (R20/R21)').toBe(0);
+    expect(inTransitClearanceViolations7, 'seed 7 in-transit every-tick bridge clearance >= 150 mm (R20/R21)').toBe(0);
+    expect(maxBlockedLaunchS7, 'seed 7 max docked legal-launch blocked seconds < 180 s (R20/R21)').toBeLessThan(180);
     expect(sim.marine.maxWaitSeconds).toBeLessThan(180);
     expect(sim.marine.maxYieldSeconds).toBeLessThan(180);
     expect(sim.marine.maxStallSeconds).toBeLessThan(180);
@@ -1223,12 +1308,17 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         }
         origDelivN?.(v, destWharfId, manifest);
       };
+      let subTickHullOverlapsN = 0;
       let inTransitClearanceViolations = 0;
       let maxBlockedLaunchS = 0;
       const blockedLaunchS = new Map<number, number>();
+      const prevPoseN = new Map<number, { x: number; y: number; h: number }>();
       for (let t = 0; t < 24 * 3600; t += 1) {
+        prevPoseN.clear();
+        for (const v of simN.marine.vessels) prevPoseN.set(v.id, { x: v.x, y: v.y, h: v.heading });
         simN.step();
         const lvl = simN.tide.lagoonLevelM;
+        subTickHullOverlapsN += countSubTickHullOverlaps(simN.marine.vessels, prevPoseN, t < 300);
         for (const v of simN.marine.vessels) {
           if (v.state === 'underway' && v.routeIndex < v.route.length) {
             const ed = v.route[v.routeIndex].edge;
@@ -1236,19 +1326,15 @@ describe('Venice marine traffic and hydrodynamics', async () => {
               inTransitClearanceViolations += 1;
             }
           }
-          if (v.state === 'docked' && v.route.length > 0 && v.dwellRemainingS <= 0) {
-            const s = (blockedLaunchS.get(v.id) ?? 0) + 1;
-            blockedLaunchS.set(v.id, s);
-            if (s > maxBlockedLaunchS) maxBlockedLaunchS = s;
-          } else {
-            blockedLaunchS.delete(v.id);
-          }
+          const bl = trackDockedBlockedLaunch(v, blockedLaunchS);
+          if (bl > maxBlockedLaunchS) maxBlockedLaunchS = bl;
         }
       }
       expect(simN.marine.totalCollisions, `seed ${seed} collisions`).toBe(0);
+      expect(subTickHullOverlapsN, `seed ${seed} zero 60 Hz sub-tick interpolated vessel hull overlaps (R20/R21)`).toBe(0);
       expect(simN.marine.clearanceViolations, `seed ${seed} clearance`).toBe(0);
       expect(inTransitClearanceViolations, `seed ${seed} in-transit every-tick bridge clearance >= 150 mm (R20)`).toBe(0);
-      expect(maxBlockedLaunchS, `seed ${seed} max docked legal-launch blocked seconds < 180 s (R20)`).toBeLessThan(180);
+      expect(maxBlockedLaunchS, `seed ${seed} max docked legal-launch blocked seconds < 180 s (R20/R21)`).toBeLessThan(180);
       expect(offshoreBoardings, `seed ${seed} independent decoded 3D mesh offshore boardings`).toBe(0);
       expect(totalLoads, `seed ${seed} cargo loads`).toBeGreaterThanOrEqual(80);
       expect(overflowLoads, `seed ${seed} overflow-slip cargo loads`).toBe(0);
@@ -1284,49 +1370,11 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     let subTickHullOverlaps = 0;
     let inTransitClearanceViolations = 0;
     for (let t = 0; t < 24 * 3600; t += 1) {
-      const check60Hz = t < 600;
-      const checkCoarse = !check60Hz && t % 15 === 0;
-      if (check60Hz || checkCoarse) {
-        prevPose.clear();
-        for (const v of simDef.marine.vessels) prevPose.set(v.id, { x: v.x, y: v.y, h: v.heading });
-      }
+      prevPose.clear();
+      for (const v of simDef.marine.vessels) prevPose.set(v.id, { x: v.x, y: v.y, h: v.heading });
       simDef.step();
       const lvl = simDef.tide.lagoonLevelM;
-      if (check60Hz || checkCoarse) {
-        const vs = simDef.marine.vessels;
-        const nSub = check60Hz ? 60 : 4;
-        for (let i = 0; i < vs.length; i += 1) {
-          const a = vs[i];
-          const pa = prevPose.get(a.id)!;
-          const aMove = Math.hypot(a.x - pa.x, a.y - pa.y);
-          const aDh = angleDiff(a.heading, pa.h);
-          const aInterp = aMove <= 18;
-          const sa = specFor(a.kind);
-          for (let j = i + 1; j < vs.length; j += 1) {
-            const b = vs[j];
-            if (Math.abs(a.x - b.x) > 36 || Math.abs(a.y - b.y) > 36) continue;
-            const pb = prevPose.get(b.id)!;
-            const bMove = Math.hypot(b.x - pb.x, b.y - pb.y);
-            const bDh = angleDiff(b.heading, pb.h);
-            if (aMove < 0.05 && Math.abs(aDh) < 0.02 && bMove < 0.05 && Math.abs(bDh) < 0.02) continue;
-            const bInterp = bMove <= 18;
-            const sb = specFor(b.kind);
-            for (let sub = 1; sub < nSub; sub += 1) {
-              const f = sub / nSub;
-              const ax = aInterp ? pa.x + (a.x - pa.x) * f : a.x;
-              const ay = aInterp ? pa.y + (a.y - pa.y) * f : a.y;
-              const ah = aInterp ? pa.h + aDh * f : a.heading;
-              const bx = bInterp ? pb.x + (b.x - pb.x) * f : b.x;
-              const by = bInterp ? pb.y + (b.y - pb.y) * f : b.y;
-              const bh = bInterp ? pb.h + bDh * f : b.heading;
-              if (hullsOverlap(ax, ay, ah, sa.lengthM, sa.beamM, bx, by, bh, sb.lengthM, sb.beamM, 0)) {
-                subTickHullOverlaps += 1;
-                break;
-              }
-            }
-          }
-        }
-      }
+      subTickHullOverlaps += countSubTickHullOverlaps(simDef.marine.vessels, prevPose, t < 600);
       for (const v of simDef.marine.vessels) {
         if (v.state === 'underway' && v.routeIndex < v.route.length) {
           const ed = v.route[v.routeIndex].edge;
@@ -1334,13 +1382,8 @@ describe('Venice marine traffic and hydrodynamics', async () => {
             inTransitClearanceViolations += 1;
           }
         }
-        if (v.state === 'docked' && v.route.length > 0 && v.dwellRemainingS <= 0) {
-          const s = (blockedLaunch.get(v.id) ?? 0) + 1;
-          blockedLaunch.set(v.id, s);
-          if (s > maxBlockedLaunchS) maxBlockedLaunchS = s;
-        } else {
-          blockedLaunch.delete(v.id);
-        }
+        const bl = trackDockedBlockedLaunch(v, blockedLaunch);
+        if (bl > maxBlockedLaunchS) maxBlockedLaunchS = bl;
         if (v.state === 'underway' || v.state === 'waiting-rio') {
           const prev = lastPos.get(v.id);
           if (prev && Math.hypot(v.x - prev.x, v.y - prev.y) < 0.05) {

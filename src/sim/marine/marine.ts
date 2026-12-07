@@ -3786,7 +3786,7 @@ export class MarineSim {
       }
     }
     if (bestPocket) {
-      if (bestPocket.dist <= 0.05) {
+      if (bestPocket.dist <= 0.05 && Math.abs(angleDiff(bestPocket.heading, v.heading)) <= 0.15) {
         v.x = bestPocket.x;
         v.y = bestPocket.y;
         v.heading = bestPocket.heading;
@@ -7568,7 +7568,19 @@ export class MarineSim {
       hv.edgeProgressM = revS;
       hv.nodeId = revDe.from;
       const rPose = this.net.sampleDirected(revDe, revS, 0);
-      hv.heading = rPose.heading;
+      // Never spin 180° in place through an adjacent vessel's 60 Hz interpolated hull (R21): if the swept turn
+      // overlaps any nearby craft, keep current heading and back astern until clear via the underway turn guard!
+      let canTurnInPlace = true;
+      for (const other of this.vessels) {
+        if (other.id === hv.id) continue;
+        if (this.sweptHullsOverlap(hv, hv.x, hv.y, rPose.heading, other, 0.08)) {
+          canTurnInPlace = false;
+          break;
+        }
+      }
+      if (canTurnInPlace) {
+        hv.heading = rPose.heading;
+      }
       hv.waterSpeedMs = 0;
       hv.groundSpeedMs = 0;
       hv.wakeIntensity = 0;
