@@ -71,22 +71,88 @@ try {
   await page.waitForFunction(() => window.__venice?.ready === true, null, { timeout: 120_000 });
   await page.keyboard.press('h'); // hide HUD for pure geometry inspection
   await page.click('[data-speed="0"]').catch(() => {});
-  await page.keyboard.press(' '); // pause cleanly
 
-  // Dynamically locate a live vaporetto, gondola, and walking porter/pedestrian cluster for real actor closeups
+  // Dynamically locate a live vaporetto, gondola, and an unobstructed Centro Storico cart-bearing porter for real actor closeups
   const targets = await page.evaluate(() => {
     const sim = window.__venice.sim();
+    const hasCentroPorter = () =>
+      sim.people.people.some(
+        (p) =>
+          p.role === 'porter' &&
+          (p.state === 'porter-delivering' || p.state === 'porter-to-wharf') &&
+          p.x > -1500 &&
+          p.x < 1500,
+      );
+    for (let step = 0; step < 5 && !hasCentroPorter(); step += 1) {
+      window.advanceTime(60_000);
+    }
     const vap = sim.marine.vessels.find((v) => v.kind === 'vaporetto' && v.state === 'underway') ?? sim.marine.vessels.find((v) => v.kind === 'vaporetto');
     const gond = sim.marine.vessels.find((v) => v.kind === 'gondola' && v.state === 'underway') ?? sim.marine.vessels.find((v) => v.kind === 'gondola');
     const cargo = sim.marine.vessels.find((v) => v.kind === 'cargoBarge' && v.state === 'underway') ?? sim.marine.vessels.find((v) => v.kind === 'cargoBarge');
-    const porter = sim.people.people.find((p) => p.role === 'porter' && p.state === 'walking') ?? sim.people.people.find((p) => p.state === 'walking');
+    const bBoxes = (sim.layout?.buildings ?? []).map((b) => {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      const poly = b.poly ?? [];
+      for (let i = 0; i < poly.length; i += 2) {
+        const bx = poly[i], by = poly[i + 1];
+        if (bx < minX) minX = bx;
+        if (bx > maxX) maxX = bx;
+        if (by < minY) minY = by;
+        if (by > maxY) maxY = by;
+      }
+      return { minX: minX - 1.5, maxX: maxX + 1.5, minY: minY - 1.5, maxY: maxY + 1.5, h: (b.h ?? 12) + 3.5 };
+    });
+    const clearBearingFor = (px, py, dist, tiltDeg) => {
+      const horiz = dist * Math.cos((tiltDeg * Math.PI) / 180);
+      const vert = dist * Math.sin((tiltDeg * Math.PI) / 180);
+      for (const bearing of [40, 130, 220, 310, 0, 90, 180, 270]) {
+        const rad = (bearing * Math.PI) / 180;
+        const dx = Math.sin(rad) * horiz;
+        const dy = -Math.cos(rad) * horiz;
+        let blocked = false;
+        for (let k = 1; k <= 8 && !blocked; k += 1) {
+          const t = k / 8;
+          const sx = px + dx * t;
+          const sy = py + dy * t;
+          const sz = 1.4 + vert * t;
+          for (let j = 0; j < bBoxes.length; j += 1) {
+            const bb = bBoxes[j];
+            if (sx >= bb.minX && sx <= bb.maxX && sy >= bb.minY && sy <= bb.maxY && sz <= bb.h + 1.5) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+        if (!blocked) return bearing;
+      }
+      return null;
+    };
+    const inCentro = (p) => p.x > -1500 && p.x < 1500;
+    const porterPool = [
+      ...sim.people.people.filter((p) => p.role === 'porter' && p.state === 'porter-delivering' && inCentro(p)),
+      ...sim.people.people.filter((p) => p.role === 'porter' && p.state === 'porter-to-wharf' && inCentro(p)),
+      ...sim.people.people.filter((p) => p.role === 'porter' && (p.state === 'porter-delivering' || p.state === 'porter-to-wharf')),
+      ...sim.people.people.filter((p) => p.role === 'porter' && p.state === 'walking'),
+      ...sim.people.people.filter((p) => p.state === 'walking'),
+    ];
+    let porterView = { x: 440, y: -380, bearing: 40, state: 'fallback', id: -1 };
+    for (const p of porterPool) {
+      const b = clearBearingFor(p.x, p.y, 18, 30);
+      if (b !== null) {
+        porterView = { x: p.x, y: p.y, bearing: b, state: p.state, id: p.id };
+        break;
+      }
+    }
+    if (porterView.state === 'fallback' && porterPool[0]) {
+      porterView = { x: porterPool[0].x, y: porterPool[0].y, bearing: 40, state: porterPool[0].state, id: porterPool[0].id };
+    }
     return {
       vap: vap ? { x: vap.x, y: vap.y } : { x: 263, y: 20 },
       gond: gond ? { x: gond.x, y: gond.y } : { x: 480, y: -420 },
       cargo: cargo ? { x: cargo.x, y: cargo.y } : { x: -400, y: -700 },
-      porter: porter ? { x: porter.x, y: porter.y } : { x: 440, y: -380 },
+      porter: porterView,
     };
   });
+  console.log(`  porter target: #${targets.porter.id} (${targets.porter.state}) at (${targets.porter.x.toFixed(1)}, ${targets.porter.y.toFixed(1)}) bearing=${targets.porter.bearing}`);
 
   const shots = [
     { name: '01-bridge-paglia', view: { x: 664, y: -428, h: 2.5, distance: 34, tilt: 28, bearing: 165 } },
@@ -95,7 +161,7 @@ try {
     { name: '04-marina-piers', view: { x: -440, y: -912, h: 1.5, distance: 45, tilt: 32, bearing: 25 } },
     { name: '05-cafe-san-marco', view: { x: 446, y: -356, h: 1.8, distance: 30, tilt: 28, bearing: 30 } },
     { name: '06-market-rialto', view: { x: 112, y: 245, h: 2.0, distance: 22, tilt: 30, bearing: 30 } },
-    { name: '07-people-and-porter', view: { x: targets.porter.x, y: targets.porter.y, h: 1.4, distance: 18, tilt: 22, bearing: 40 } },
+    { name: '07-people-and-porter', view: { x: targets.porter.x, y: targets.porter.y, h: 1.4, distance: 18, tilt: 30, bearing: targets.porter.bearing } },
     { name: '08-vaporetto-and-water', view: { x: targets.vap.x, y: targets.vap.y, h: 2.0, distance: 34, tilt: 20, bearing: 50 } },
     { name: '09-gondola-and-rio', view: { x: targets.gond.x, y: targets.gond.y, h: 1.6, distance: 22, tilt: 22, bearing: 30 } },
     { name: '10-palazzo-waterline', view: { x: 270, y: 12, h: 7.0, distance: 46, tilt: 16, bearing: 55 } },

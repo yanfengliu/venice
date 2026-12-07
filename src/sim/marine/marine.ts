@@ -4426,6 +4426,8 @@ export class MarineSim {
           const rDir: 1 | -1 = wExit.reversed ? -1 : 1;
           if (rLock && rLock.dir !== rDir && !(rLock.holders.size === 1 && rLock.holders.has(wv.id))) continue;
         }
+        // Never let an earlier waiter `wv` hold back `v` when `v` itself is blocking `wv`'s exit lane entry (prevents 2-craft self-deadlock, R19)!
+        if (wExit && this.findLaneEntryBlocker(wv, wExit) === v.id) continue;
         // If `wv` has already waited >= 15 s and its exit is NOT stuck on an opposing rio or a long-stalled craft
         // (>= 25 s), reserve the next turn for `wv` even while a moving craft clears `wExit` (prevents smaller craft
         // from repeatedly cutting ahead of 24 m vaporetti waiting on `edge 37`, F31!).
@@ -4629,6 +4631,7 @@ export class MarineSim {
   private buildDeparturePlan(
     v: Vessel,
     lagoonLevelM: number,
+    preferPeelOut = false,
   ): {
     targetRouteIndex: number;
     mergeS: number;
@@ -4647,6 +4650,7 @@ export class MarineSim {
       bx: number,
       by: number,
       bh: number,
+      hullMargin = 0.15,
     ): boolean => {
       const dx = bx - ax;
       const dy = by - ay;
@@ -4661,7 +4665,7 @@ export class MarineSim {
           if (u.id === v.id || u.state === 'underway') continue;
           const su = specFor(u.kind);
           if (Math.abs(px - u.x) > 36 || Math.abs(py - u.y) > 36) continue;
-          if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.15)) {
+          if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, hullMargin)) {
             return false;
           }
         }
@@ -4672,12 +4676,12 @@ export class MarineSim {
       return true;
     };
 
-    const pathClearStatic = (wps: { x: number; y: number; heading: number }[]): boolean => {
+    const pathClearStatic = (wps: { x: number; y: number; heading: number }[], hullMargin = 0.15): boolean => {
       let ax = v.x;
       let ay = v.y;
       let ah = v.heading;
       for (const wp of wps) {
-        if (!segClearStatic(ax, ay, ah, wp.x, wp.y, wp.heading)) return false;
+        if (!segClearStatic(ax, ay, ah, wp.x, wp.y, wp.heading, hullMargin)) return false;
         ax = wp.x;
         ay = wp.y;
         ah = wp.heading;
@@ -4707,15 +4711,17 @@ export class MarineSim {
       // Target s1 = 0 FIRST (inside our exclusively held junction box, 25+ m clear of opposing-lane stop lines!)
       // so open-quay departures never cut diagonally across a vessel stopped at `edgeSafeStopS`!
       const s1Cands = [0, Math.min(maxS1, 10)];
-      for (const s1 of s1Cands) {
-        const mp = this.net.sampleDirected(de1, s1, this.starboardOf(de1));
-        if (Math.hypot(mp.x - v.x, mp.y - v.y) > 66) continue;
-        if (pathClearStatic([mp])) {
-          return { targetRouteIndex: 1, mergeS: s1, waypoints: [mp], bypassZone: false };
+      if (!preferPeelOut) {
+        for (const s1 of s1Cands) {
+          const mp = this.net.sampleDirected(de1, s1, this.starboardOf(de1));
+          if (Math.hypot(mp.x - v.x, mp.y - v.y) > 66) continue;
+          if (pathClearStatic([mp], 0.15)) {
+            return { targetRouteIndex: 1, mergeS: s1, waypoints: [mp], bypassZone: false };
+          }
         }
       }
-      // Tier-2 peel-out for open-quay spurs (e.g. Vallaresso / San Zaccaria beside quay-flush pontoon & aux taxis):
-      // pull straight forward/sideways keeping berth heading until clear of quay furniture, then turn onto `de1`!
+      // Tier-2 peel-out for open-quay spurs (e.g. Vallaresso / San Zaccaria / Arsenale beside quay-flush pontoon):
+      // pull straight forward/sideways keeping berth heading until clear of quay furniture & sibling berths, then turn onto `de1`!
       const fx = Math.cos(v.heading);
       const fy = Math.sin(v.heading);
       const nx = -fy;
@@ -4731,14 +4737,16 @@ export class MarineSim {
         { x: v.x - fx * 18, y: v.y - fy * 18, heading: v.heading },
       ];
       for (const wpOut of outPivots) {
+        if (!segClearStatic(v.x, v.y, v.heading, wpOut.x, wpOut.y, wpOut.heading, 0.45)) continue;
         for (const s1 of s1Cands) {
           const mp = this.net.sampleDirected(de1, s1, this.starboardOf(de1));
           if (Math.hypot(mp.x - wpOut.x, mp.y - wpOut.y) > 74) continue;
-          if (pathClearStatic([wpOut, mp])) {
+          if (segClearStatic(wpOut.x, wpOut.y, wpOut.heading, mp.x, mp.y, mp.heading, 0.45)) {
             return { targetRouteIndex: 1, mergeS: s1, waypoints: [wpOut, mp], bypassZone: false };
           }
         }
       }
+      if (preferPeelOut) return null;
     }
 
     // 2. Normal forward merge on `route[0]` (eliminates backward backtracking to s=0!)
@@ -4773,6 +4781,9 @@ export class MarineSim {
     }
     if (!sCands.includes(0)) sCands.push(0);
     if (maxS0 >= 12 && sCands.every((x) => Math.abs(x - 12) > 2)) sCands.push(12);
+    if (v.berthSlotId === -1 && this.isSingleDir(de0.edge) && maxS0 >= 8 && sCands.every((x) => Math.abs(x - 8) > 2)) {
+      sCands.push(8);
+    }
 
     const lat0 = this.starboardOf(de0);
     // Tier 1: direct 1-segment merge chord
@@ -4799,13 +4810,26 @@ export class MarineSim {
       peelChains.push([center0]);
       if (slotPeel) peelChains.push([slotPeel, center0]);
     }
-    // Also allow peeling straight waterward perpendicular to the berth (clears adjacent quay pontoons cleanly!)
-    const pxN = -Math.sin(v.heading);
-    const pyN = Math.cos(v.heading);
+    // Also allow peeling straight waterward perpendicular or longitudinally along `v.heading` and via adjacent open rio arms
+    // (handles tight narrow-rio T-junction pockets like node 211 / Rio dei Fuseri where `s = 0` touches the corner bank, R19!).
+    const fxN = Math.cos(v.heading);
+    const fyN = Math.sin(v.heading);
+    const pxN = -fyN;
+    const pyN = fxN;
     for (const off of [8, -8, 12, -12, 16, -16]) {
       const wpOut = { x: v.x + pxN * off, y: v.y + pyN * off, heading: v.heading };
       peelChains.push([wpOut]);
       if (cnPivot) peelChains.push([wpOut, cnPivot]);
+    }
+    if (v.berthSlotId === -1 && this.isSingleDir(de0.edge)) {
+      for (const off of [4, -4]) {
+        peelChains.push([{ x: v.x + fxN * off, y: v.y + fyN * off, heading: v.heading }]);
+      }
+      for (const adj of this.net.adj[v.nodeId] ?? []) {
+        if (adj.edgeId === de0.edgeId && adj.reversed === de0.reversed) continue;
+        if (adj.edge.length < 6) continue;
+        peelChains.push([this.net.sampleDirected(adj, 6, 0)]);
+      }
     }
     for (const chain of peelChains) {
       for (const s0 of sCands) {
@@ -4815,6 +4839,62 @@ export class MarineSim {
         if (pathClearStatic(wps)) {
           return { targetRouteIndex: 0, mergeS: s0, waypoints: wps, bypassZone: false };
         }
+      }
+    }
+    // Tier 3 (R19): Displaced off-slot craft in a tight narrow-rio T-junction (e.g. node 211 / Rio dei Fuseri)
+    // where a 10.8 m gondola rotating at `s = 0` clips the 0.2 m OBB corner margin even though underway traffic
+    // rounds the same junction centerline cleanly. Verify stationary-hull clearance, bridge clearance & open-water
+    // centerline onto the first fully wet `s` along `de0`!
+    if (v.berthSlotId === -1 && this.isSingleDir(de0.edge)) {
+      const tier3S = [8, 12, 4, 0, 16].filter((s) => s <= maxS0);
+      for (const s0 of tier3S) {
+        const mp = this.net.sampleDirected(de0, s0, lat0);
+        if (!this.hullCornersInOpenWater(mp.x, mp.y, mp.heading, spec.lengthM, spec.beamM, 0.05)) continue;
+        if (!this.isHullClearOfBridges(mp.x, mp.y, mp.heading, spec.lengthM, spec.beamM, spec.airDraftM, lagoonLevelM)) {
+          continue;
+        }
+        const wps =
+          cn && Math.hypot(cn.x - v.x, cn.y - v.y) > 2.5 && Math.hypot(cn.x - mp.x, cn.y - mp.y) > 2.5
+            ? [{ x: cn.x, y: cn.y, heading: Math.atan2(mp.y - v.y, mp.x - v.x) }, mp]
+            : [mp];
+        let ok = true;
+        let ax = v.x;
+        let ay = v.y;
+        let ah = v.heading;
+        for (const wp of wps) {
+          const dx = wp.x - ax;
+          const dy = wp.y - ay;
+          const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 3.0));
+          for (let k = 1; k <= steps; k += 1) {
+            const t = k / steps;
+            const px = ax + dx * t;
+            const py = ay + dy * t;
+            const ph = this.interpObbHeading(ah, wp.heading, t);
+            if (!this.isPointInOpenWater(px, py)) {
+              ok = false;
+              break;
+            }
+            if (!this.isHullClearOfBridges(px, py, ph, spec.lengthM, spec.beamM, spec.airDraftM, lagoonLevelM)) {
+              ok = false;
+              break;
+            }
+            for (const u of this.vessels) {
+              if (u.id === v.id || u.state === 'underway') continue;
+              const su = specFor(u.kind);
+              if (Math.abs(px - u.x) > 36 || Math.abs(py - u.y) > 36) continue;
+              if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.15)) {
+                ok = false;
+                break;
+              }
+            }
+            if (!ok) break;
+          }
+          if (!ok) break;
+          ax = wp.x;
+          ay = wp.y;
+          ah = wp.heading;
+        }
+        if (ok) return { targetRouteIndex: 0, mergeS: s0, waypoints: wps, bypassZone: false };
       }
     }
     return null;
@@ -5078,10 +5158,10 @@ export class MarineSim {
           ? Math.max(0, Math.min(curDe.edge.length - 4, (this.edgeSafeStopS.get(this.deKey(curDe)) ?? 0) - 2))
           : Math.max(0, curDe.edge.length - 4);
       const lat = this.starboardOf(curDe);
-      if (stopCap > v.mergeTargetS + 6) {
-        for (const ds of [16, 28, 42]) {
+      if (stopCap > v.mergeTargetS + 4) {
+        for (const ds of [8, 16, 28, 42]) {
           const altS = Math.min(stopCap, v.mergeTargetS + ds);
-          if (altS <= v.mergeTargetS + 4) continue;
+          if (altS <= v.mergeTargetS + 3) continue;
           const altPose = this.net.sampleDirected(curDe, altS, lat);
           if (
             this.findYieldBlocker(v, altPose.x, altPose.y, altPose.heading) === -1 &&
@@ -5114,8 +5194,11 @@ export class MarineSim {
         const perpX = distM > 1e-3 ? -dy / distM : -Math.sin(v.heading);
         const perpY = distM > 1e-3 ? dx / distM : Math.cos(v.heading);
         const detourCands: { x: number; y: number; heading: number }[] = [];
-        if (cnFrom && v.mergeWaypoints.length === 1 && Math.hypot(cnFrom.x - v.x, cnFrom.y - v.y) > 4) {
-          detourCands.push({ x: cnFrom.x, y: cnFrom.y, heading: tgt.heading });
+        if (cnFrom && v.mergeWaypoints.length === 1) {
+          const dFrom = Math.hypot(cnFrom.x - v.x, cnFrom.y - v.y);
+          if (dFrom > 4 && dFrom <= 45) {
+            detourCands.push({ x: cnFrom.x, y: cnFrom.y, heading: tgt.heading });
+          }
         }
         for (const offset of [16, -16, 24, -24, 34, -34]) {
           detourCands.push({ x: blk.x + perpX * offset, y: blk.y + perpY * offset, heading: tgt.heading });
@@ -5749,8 +5832,30 @@ export class MarineSim {
           }
           if (v.kind === 'vaporetto') v.scheduledLegPending = true;
           // Verify departure plan, lane entry clearance, dynamic crossing gap, junction box token, edge legality & rio lock (F31, F37).
-          const depPlan = v.route.length > 0 ? this.buildDeparturePlan(v, tide.lagoonLevelM) : null;
-          const targetDe = depPlan ? v.route[depPlan.targetRouteIndex] : v.route[0];
+          let depPlan = v.route.length > 0 ? this.buildDeparturePlan(v, tide.lagoonLevelM) : null;
+          // If a displaced non-vaporetto at a tight rio T-junction cannot geometrically peel onto `route[0]`,
+          // try alternate exit arms (up to 3 blocked edges) so it departs cleanly via an open arm instead of looping (R19)!
+          if (depPlan === null && v.kind !== 'vaporetto' && v.route.length > 0 && v.berthSlotId === -1) {
+            const destNode = v.route[v.route.length - 1].to;
+            const origRoute = v.route;
+            const avoidEdges = new Set(this.closedEdges);
+            avoidEdges.add(v.route[0].edgeId);
+            for (let attempt = 0; attempt < 3 && depPlan === null; attempt += 1) {
+              const altRoute = this.net.findRoute(v.nodeId, destNode, {
+                airDraftM: spec.airDraftM,
+                beamM: spec.beamM,
+                lagoonLevelM: tide.lagoonLevelM,
+                preferRio: v.kind === 'gondola',
+                closedEdges: avoidEdges,
+              });
+              if (!altRoute || altRoute.length === 0) break;
+              v.route = altRoute;
+              depPlan = this.buildDeparturePlan(v, tide.lagoonLevelM);
+              if (depPlan === null) avoidEdges.add(altRoute[0].edgeId);
+            }
+            if (depPlan === null) v.route = origRoute;
+          }
+          let targetDe = depPlan ? v.route[depPlan.targetRouteIndex] : v.route[0];
           const baseLaunch = this.launchJunctionFor(v, v.route);
           const launchZone = depPlan?.bypassZone ? -1 : baseLaunch.zoneId;
           const launchExitDe = baseLaunch.exitDe;
@@ -5769,10 +5874,24 @@ export class MarineSim {
             v.route.length === 0 ||
             this.net.canPass(v.route[0].edge, spec.airDraftM, spec.beamM, tide.lagoonLevelM, this.closedEdges);
           // Always invoke isLaneEntryClear when merging near s=0 (preserves F4 negative-control hooks & entry clearance!)
-          const mergeBlockerId =
+          let mergeBlockerId =
             v.route.length > 0 && depPlan !== null
               ? this.findMergeCorridorBlocker(v, targetDe, depPlan.mergeS, depPlan.waypoints, tide.lagoonLevelM)
               : -2;
+          // If an open-quay direct merge chord clips a sibling gliding/berthed hull, immediately switch to a
+          // perpendicular waterward peel-out (Arsenale / Vallaresso / San Zaccaria) without slowing normal ticks.
+          if (mergeBlockerId !== -1 && depPlan !== null && depPlan.targetRouteIndex === 1 && depPlan.waypoints.length === 1) {
+            const peelPlan = this.buildDeparturePlan(v, tide.lagoonLevelM, true);
+            if (peelPlan !== null) {
+              const peelDe = v.route[peelPlan.targetRouteIndex];
+              const peelBlocker = this.findMergeCorridorBlocker(v, peelDe, peelPlan.mergeS, peelPlan.waypoints, tide.lagoonLevelM);
+              if (peelBlocker === -1) {
+                depPlan = peelPlan;
+                targetDe = peelDe;
+                mergeBlockerId = -1;
+              }
+            }
+          }
           const entryClear =
             v.route.length === 0 ||
             (depPlan !== null &&
@@ -5991,44 +6110,46 @@ export class MarineSim {
           v.edgeProgressM <= 0.1
             ? this.launchJunctionFor(v, v.route.slice(v.routeIndex))
             : { zoneId: -1, exitDe: null };
-        const midEdgeClear = (): boolean => {
-          if (v.edgeProgressM <= 0.1) return this.isLaneEntryClear(v, de);
-          const rp = this.net.sampleDirected(de, v.edgeProgressM, this.starboardOf(de));
-          for (const u of this.vessels) {
-            if (u.id === v.id) continue;
-            const su = specFor(u.kind);
-            if (Math.abs(rp.x - u.x) > 34 || Math.abs(rp.y - u.y) > 34) continue;
-            if (hullsOverlap(rp.x, rp.y, rp.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.45)) {
-              return false;
-            }
-          }
-          // Wait until our next single-dir exit (if any) is also unblocked so we don't immediately re-enter the same cycle
-          const nextExit = v.routeIndex + 1 < v.route.length ? v.route[v.routeIndex + 1] : null;
-          if (nextExit && this.isSingleDir(nextExit.edge)) {
-            const nl = this.rioLocks.get(nextExit.edgeId);
-            const nd: 1 | -1 = nextExit.reversed ? -1 : 1;
-            if (nl && nl.dir !== nd) return false;
-          }
-          return true;
-        };
-        // On tight narrow-rio corners (e.g. e273@0 entering Bacino Orseolo from n210), s=0 can have a
-        // stern corner touching the junction bank while s=3..12 m sits cleanly in open water — advance the
-        // merge target `rioReentryS` to the first open-water, bridge-clear point on `de` so merge never aborts in a loop!
+        // On tight narrow-rio corners (e.g. e273@0 entering Bacino Orseolo from n210, or e218@0 at n211), s=0 can have
+        // a stern corner touching the junction bank or a docked craft sitting behind `v` while s=3..12 m sits cleanly in
+        // open water — advance `rioReentryS` to the first clear open-water, bridge-clear point on `de` so merge never locks!
         const rioGeoStop = this.edgeSafeStopS.get(this.deKey(de));
         const rioMaxS =
           rioGeoStop !== undefined && rioGeoStop > 2 ? Math.min(de.edge.length - 4, rioGeoStop) : Math.max(0, de.edge.length - 4);
         let rioReentryS = v.edgeProgressM;
         let rioReentryPose = this.net.sampleDirected(de, rioReentryS, this.starboardOf(de));
+        const reentryPoseBlocked = (px: number, py: number, ph: number): boolean => {
+          for (const u of this.vessels) {
+            if (u.id === v.id) continue;
+            const su = specFor(u.kind);
+            if (Math.abs(px - u.x) > 34 || Math.abs(py - u.y) > 34) continue;
+            if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.45)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const entryBlockedBehind =
+          v.waitSeconds >= 6 &&
+          this.isSingleDir(de.edge) &&
+          (v.edgeProgressM <= 0.1
+            ? !this.isLaneEntryClear(v, de)
+            : reentryPoseBlocked(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading));
         if (
+          entryBlockedBehind ||
           !this.isHullInOpenWater(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading, spec.lengthM, spec.beamM, 0.15) ||
           !this.isHullClearOfBridges(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
         ) {
           for (const ds of [3, 6, 9, 12, -3, -6]) {
             const sTry = clamp(v.edgeProgressM + ds, 0, rioMaxS);
+            if (entryBlockedBehind && sTry <= Math.max(1.0, v.edgeProgressM + 0.5)) continue;
             const pTry = this.net.sampleDirected(de, sTry, this.starboardOf(de));
             if (
               this.isHullInOpenWater(pTry.x, pTry.y, pTry.heading, spec.lengthM, spec.beamM, 0.15) &&
-              this.isHullClearOfBridges(pTry.x, pTry.y, pTry.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
+              this.isHullClearOfBridges(pTry.x, pTry.y, pTry.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM) &&
+              (!entryBlockedBehind ||
+                (!reentryPoseBlocked(pTry.x, pTry.y, pTry.heading) &&
+                  this.findMergeCorridorBlocker(v, de, sTry, [pTry], tide.lagoonLevelM) === -1))
             ) {
               rioReentryS = sTry;
               rioReentryPose = pTry;
@@ -6065,6 +6186,30 @@ export class MarineSim {
           }
         }
         rioWaypoints.push(rioReentryPose);
+        const midEdgeClear = (): boolean => {
+          if (rioReentryS <= 1.0 && v.edgeProgressM <= 0.1) return this.isLaneEntryClear(v, de);
+          if (v.edgeProgressM <= 0.1 && rioReentryS > 1.0) {
+            if (this.findMergeCorridorBlocker(v, de, rioReentryS, rioWaypoints, tide.lagoonLevelM) !== -1) return false;
+          } else {
+            const rp = this.net.sampleDirected(de, rioReentryS, this.starboardOf(de));
+            for (const u of this.vessels) {
+              if (u.id === v.id) continue;
+              const su = specFor(u.kind);
+              if (Math.abs(rp.x - u.x) > 34 || Math.abs(rp.y - u.y) > 34) continue;
+              if (hullsOverlap(rp.x, rp.y, rp.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.45)) {
+                return false;
+              }
+            }
+          }
+          // Wait until our next single-dir exit (if any) is also unblocked so we don't immediately re-enter the same cycle
+          const nextExit = v.routeIndex + 1 < v.route.length ? v.route[v.routeIndex + 1] : null;
+          if (nextExit && this.isSingleDir(nextExit.edge)) {
+            const nl = this.rioLocks.get(nextExit.edgeId);
+            const nd: 1 | -1 = nextExit.reversed ? -1 : 1;
+            if (nl && nl.dir !== nd) return false;
+          }
+          return true;
+        };
         if (
           this.net.canPass(de.edge, spec.airDraftM, spec.beamM, tide.lagoonLevelM, this.closedEdges) &&
           midEdgeClear() &&
@@ -6367,6 +6512,15 @@ export class MarineSim {
           if (v.backRemainingM <= 0) {
             v.yieldHoldS = v.backedThisCycle >= 4 ? 10 : 0;
             v.backedThisCycle = 0;
+            // On narrow single-direction rii, release held junction box once backed behind its stop-line so
+            // `tryAcquireJunction` re-verifies exit clearance & allows in-place convoy reversal instead of yo-yoing forever (R19)!
+            if (v.heldRioEdge !== -1 && v.heldJunctionZone !== -1 && v.routeIndex < v.route.length) {
+              const bDe = v.route[v.routeIndex];
+              const stopS = this.edgeSafeStopS.get(this.deKey(bDe));
+              if (this.nodeZone[bDe.to] === v.heldJunctionZone && (stopS === undefined || v.edgeProgressM <= stopS + 1.0)) {
+                this.releaseJunction(v);
+              }
+            }
           }
           v.wakeIntensity = 0;
           continue;
@@ -6542,10 +6696,24 @@ export class MarineSim {
           }
           const exitDe = this.zoneExitEdge(v, v.routeIndex + 1, toZone);
           if (!this.tryAcquireJunction(v, toZone, exitDe)) {
+            // Wake/evict any stationary non-vaporetto craft sitting across `exitDe`'s lane entry (R19)!
+            if (v.stallSeconds >= 12 && exitDe && !this.canEnterExit(v, exitDe)) {
+              const exitBlkId = this.findLaneEntryBlocker(v, exitDe);
+              const exitBlk = exitBlkId !== -1 ? this.vesselById.get(exitBlkId) : undefined;
+              if (exitBlk && exitBlk.kind !== 'vaporetto') {
+                if (exitBlk.state === 'idle' && exitBlk.kind === 'waterTaxi' && exitBlk.bookedPersonId === null) {
+                  this.evictIdleTaxiFromLane(exitBlk, tide.lagoonLevelM);
+                } else if (exitBlk.state === 'docked' || exitBlk.state === 'waiting-rio' || exitBlk.state === 'waiting-berth') {
+                  if (exitBlk.state === 'docked' && exitBlk.dwellRemainingS > 0) exitBlk.dwellRemainingS = 0;
+                  if (exitBlk.idleGlideTarget === null || v.stallSeconds % 10 === 2) {
+                    this.startBerthGlide(exitBlk, tide.lagoonLevelM);
+                  }
+                }
+              }
+            }
             // If blocked >= 45 s waiting for a congested single-direction rio exit, try rerouting around it first;
             // if we are in a multi-gondola rio swap cycle (we hold `v.heldRioEdge` while `exitDe` is held by another
-            // stalled craft), pull cleanly into a bankside passing pocket (`waiting-rio`) and release our rio lock so
-            // the oncoming craft glides past and breaks the 2-way or N-way cycle with zero collisions (F31)!
+            // stalled craft or blocked by a parked craft at `de.to`), reverse the convoy in place (0.00 m jump, R19)!
             if (v.stallSeconds >= 45 && exitDe && this.isSingleDir(exitDe.edge) && !this.canEnterExit(v, exitDe)) {
               const altClosed = new Set(this.closedEdges);
               altClosed.add(exitDe.edgeId);
@@ -6584,93 +6752,23 @@ export class MarineSim {
               } else if (v.stallSeconds >= 50 && v.heldRioEdge !== -1) {
                 const exLock = this.rioLocks.get(exitDe.edgeId);
                 const exDir: 1 | -1 = exitDe.reversed ? -1 : 1;
+                let shouldReverse = false;
                 if (exLock && exLock.dir !== exDir) {
-                  let holderStalled = false;
                   for (const hid of exLock.holders) {
                     const hu = this.vesselById.get(hid);
                     if (hu && hu.stallSeconds >= 15) {
-                      holderStalled = true;
+                      shouldReverse = true;
                       break;
                     }
                   }
-                  if (holderStalled || v.stallSeconds >= 75) {
-                    // F37: Break narrow-rio mutual standoff (or long >500 m opposing rio wait with no forward bypass)
-                    // by physically reversing the entire stalled convoy on `de` onto `revDe` in place (0.00 m jump,
-                    // identical spacing!). Both convoys then travel the SAME direction down `de` to `de.from`!
-                    const curLock = this.rioLocks.get(de.edgeId);
-                    const revDe = (this.net.adj[de.to] ?? []).find(
-                      (a) => a.edgeId === de.edgeId && a.reversed !== de.reversed,
-                    );
-                    if (revDe && this.isSingleDir(de.edge)) {
-                      const convoyIds = curLock ? [...curLock.holders] : [v.id];
-                      const convoy: Vessel[] = [];
-                      let canReverseConvoy = convoyIds.includes(v.id);
-                      for (const cid of convoyIds) {
-                        const hv = this.vesselById.get(cid);
-                        if (
-                          !hv ||
-                          hv.state !== 'underway' ||
-                          hv.routeIndex >= hv.route.length ||
-                          hv.heldJunctionZone !== -1
-                        ) {
-                          canReverseConvoy = false;
-                          break;
-                        }
-                        const hDe = hv.route[hv.routeIndex];
-                        if (hDe.edgeId !== de.edgeId || hDe.reversed !== de.reversed) {
-                          canReverseConvoy = false;
-                          break;
-                        }
-                        convoy.push(hv);
-                      }
-                      if (canReverseConvoy && convoy.length > 0) {
-                        const backClosed = new Set(this.closedEdges);
-                        backClosed.add(de.edgeId);
-                        for (const hv of convoy) {
-                          this.releaseRioLock(hv);
-                          this.releaseJunction(hv);
-                          this.removeJunctionWaiter(hv, toZone);
-                        }
-                        for (const hv of convoy) {
-                          const hSpec = specFor(hv.kind);
-                          const revS = clamp(de.edge.length - hv.edgeProgressM, 0, de.edge.length);
-                          const backEnd = hv.route[hv.route.length - 1]?.to ?? de.from;
-                          let backTail = this.net.findRoute(de.from, backEnd, {
-                            airDraftM: hSpec.airDraftM,
-                            beamM: hSpec.beamM,
-                            lagoonLevelM: tide.lagoonLevelM,
-                            preferWide: true,
-                            closedEdges: backClosed,
-                          });
-                          if (!backTail && hv.kind === 'gondola') {
-                            const stazio = this.net.stazioById.get(hv.homeId);
-                            if (stazio) {
-                              backTail = this.net.findRoute(de.from, stazio.canalNode, {
-                                airDraftM: hSpec.airDraftM,
-                                beamM: hSpec.beamM,
-                                lagoonLevelM: tide.lagoonLevelM,
-                                preferWide: true,
-                                closedEdges: backClosed,
-                              });
-                            }
-                          }
-                          this.acquireRioLock(hv, revDe);
-                          hv.route = backTail && backTail.length > 0 ? [revDe, ...backTail] : [revDe];
-                          hv.routeIndex = 0;
-                          hv.edgeProgressM = revS;
-                          hv.nodeId = revDe.from;
-                          const rPose = this.net.sampleDirected(revDe, revS, 0);
-                          hv.heading = rPose.heading;
-                          hv.waterSpeedMs = 0;
-                          hv.groundSpeedMs = 0;
-                          hv.wakeIntensity = 0;
-                          hv.waitSeconds = 0;
-                          hv.stallSeconds = 0;
-                          this.totalBridgeReroutes += 1;
-                        }
-                        continue;
-                      }
-                    }
+                  if (v.stallSeconds >= 75) shouldReverse = true;
+                } else if (v.stallSeconds >= 70 && !this.canEnterExit(v, exitDe)) {
+                  // Stationary/docked blocker in `exitDe` with no opposing rio lock: back out in place to break mutual hold (R19)!
+                  shouldReverse = true;
+                }
+                if (shouldReverse) {
+                  if (this.reverseStalledRioConvoy(v, de, toZone, tide.lagoonLevelM)) {
+                    continue;
                   }
                 }
               }
@@ -6943,6 +7041,7 @@ export class MarineSim {
             (blocker.idleGlideTarget === null || v.yieldSeconds % 5 === 4)
           ) {
             // Smoothly glide/retarget a waiting/docked craft clear of an oncoming underway vessel at <= maxSpeedMs (F31, F37)
+            if (blocker.state === 'docked' && blocker.dwellRemainingS > 0) blocker.dwellRemainingS = 0;
             this.startBerthGlide(blocker, tide.lagoonLevelM);
           }
           const blockerClearing = blocker ? blocker.yieldHoldS > 0 || blocker.backRemainingM > 0 : false;
@@ -6967,7 +7066,8 @@ export class MarineSim {
             blocker.heldJunctionZone === -1 &&
             blocker.stallSeconds >= 6 &&
             blocker.edgeProgressM >= 4.0 &&
-            crossEdge;
+            crossEdge &&
+            v.yieldSeconds < 16;
           const politeBackBlocker =
             blocker &&
             blocker.state === 'underway' &&
@@ -6984,10 +7084,28 @@ export class MarineSim {
             blocker.backRemainingM = Math.min(18, blocker.edgeProgressM);
             blocker.backedThisCycle = 0;
             blocker.yieldSeconds = 0;
+          } else if (
+            v.heldRioEdge !== -1 &&
+            blocker &&
+            (blocker.state === 'docked' || blocker.state === 'waiting-rio') &&
+            blocker.kind !== 'vaporetto' &&
+            v.stallSeconds >= 25 &&
+            this.reverseStalledRioConvoy(v, curDe, this.nodeZone[curDe.to], tide.lagoonLevelM, true)
+          ) {
+            // Reversed cleanly in place onto `revDe` to release `curDe`'s rio lock for the parked junction craft (R19)!
           } else if (shouldBack && !holderBlockedByWaiter) {
-            v.backRemainingM = Math.min(18, prevProgress);
-            v.backedThisCycle = 0;
-            v.yieldSeconds = 0;
+            if (
+              v.heldRioEdge !== -1 &&
+              blocker &&
+              (blocker.state === 'docked' || blocker.state === 'waiting-rio') &&
+              blocker.kind !== 'vaporetto'
+            ) {
+              // Do not yo-yo 18 m back-and-forth against a parked craft on a narrow rio; let stallSeconds reach 25 s and reverse cleanly!
+            } else {
+              v.backRemainingM = Math.min(18, prevProgress);
+              v.backedThisCycle = 0;
+              v.yieldSeconds = 0;
+            }
           }
         } else {
           if (v.routeIndex > prevRouteIdx) {
@@ -7167,6 +7285,81 @@ export class MarineSim {
     v.dwellRemainingS = 30;
   }
 
+  /** F37/R19: Reverse a stalled single-direction rio convoy in place onto `revDe` (0.00 m jump, identical spacing)
+   *  to break opposing standoffs or parked-craft junction deadlocks without collisions. */
+  private reverseStalledRioConvoy(
+    v: Vessel,
+    de: DirectedEdge,
+    toZone: number,
+    lagoonLevelM: number,
+    allowLeadJunction = false,
+  ): boolean {
+    const curLock = this.rioLocks.get(de.edgeId);
+    const revDe = (this.net.adj[de.to] ?? []).find((a) => a.edgeId === de.edgeId && a.reversed !== de.reversed);
+    if (!revDe || !this.isSingleDir(de.edge)) return false;
+    const convoyIds = curLock ? [...curLock.holders] : [v.id];
+    const convoy: Vessel[] = [];
+    if (!convoyIds.includes(v.id)) return false;
+    for (const cid of convoyIds) {
+      const hv = this.vesselById.get(cid);
+      const zoneOk = hv !== undefined && (hv.heldJunctionZone === -1 || (allowLeadJunction && hv.id === v.id));
+      if (!hv || hv.state !== 'underway' || hv.routeIndex >= hv.route.length || !zoneOk) {
+        return false;
+      }
+      const hDe = hv.route[hv.routeIndex];
+      if (hDe.edgeId !== de.edgeId || hDe.reversed !== de.reversed) return false;
+      convoy.push(hv);
+    }
+    if (convoy.length === 0) return false;
+    const backClosed = new Set(this.closedEdges);
+    backClosed.add(de.edgeId);
+    for (const hv of convoy) {
+      this.releaseRioLock(hv);
+      this.releaseJunction(hv);
+      if (toZone !== -1) this.removeJunctionWaiter(hv, toZone);
+    }
+    for (const hv of convoy) {
+      const hSpec = specFor(hv.kind);
+      const revS = clamp(de.edge.length - hv.edgeProgressM, 0, de.edge.length);
+      const backEnd = hv.route[hv.route.length - 1]?.to ?? de.from;
+      let backTail = this.net.findRoute(de.from, backEnd, {
+        airDraftM: hSpec.airDraftM,
+        beamM: hSpec.beamM,
+        lagoonLevelM,
+        preferWide: true,
+        closedEdges: backClosed,
+      });
+      if (!backTail && hv.kind === 'gondola') {
+        const stazio = this.net.stazioById.get(hv.homeId);
+        if (stazio) {
+          backTail = this.net.findRoute(de.from, stazio.canalNode, {
+            airDraftM: hSpec.airDraftM,
+            beamM: hSpec.beamM,
+            lagoonLevelM,
+            preferWide: true,
+            closedEdges: backClosed,
+          });
+        }
+      }
+      this.acquireRioLock(hv, revDe);
+      hv.route = backTail && backTail.length > 0 ? [revDe, ...backTail] : [revDe];
+      hv.routeIndex = 0;
+      hv.edgeProgressM = revS;
+      hv.nodeId = revDe.from;
+      const rPose = this.net.sampleDirected(revDe, revS, 0);
+      hv.heading = rPose.heading;
+      hv.waterSpeedMs = 0;
+      hv.groundSpeedMs = 0;
+      hv.wakeIntensity = 0;
+      hv.yieldingTo = -1;
+      hv.yieldSeconds = 0;
+      hv.waitSeconds = 0;
+      hv.stallSeconds = 0;
+      this.totalBridgeReroutes += 1;
+    }
+    return true;
+  }
+
   private berthForVessel(v: Vessel): { key: string; cap: number } | null {
     if (v.kind === 'vaporetto') {
       const pierId = v.stopIds[v.stopCursor];
@@ -7287,9 +7480,11 @@ export class MarineSim {
         v.activeFareEur = 0;
         this.cb.onGondolaDropoff?.(v, pid, v.nodeId, fare, completed);
       }
+      const homeStDone = this.net.stazioById.get(v.homeId);
+      const atHomeDone = !homeStDone || v.nodeId === homeStDone.canalNode;
       v.state = 'docked';
       if (!alreadyMoored) this.startBerthGlide(v, lagoonLevelM);
-      v.dwellRemainingS = CONFIG.marine.classes.gondola.dwellSeconds + this.rng.range(10, 40);
+      v.dwellRemainingS = atHomeDone ? CONFIG.marine.classes.gondola.dwellSeconds + this.rng.range(10, 40) : 2;
       return;
     }
 

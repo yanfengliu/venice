@@ -2735,67 +2735,143 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const a = f - i0;
         return b.baseZ + 0.25 + bridgeArchOffset(i0 / b.segs, b.br.arch) * (1 - a) + bridgeArchOffset((i0 + 1) / b.segs, b.br.arch) * a;
       };
-      let parapetPenetrations = 0;
+    let parapetPenetrations = 0;
       let deckPenetrations = 0;
+      let crossTickOver1mm = 0;
+      let rollingRigidSlides = 0;
+      const CELL = 24;
+      const bGrid = new Map<string, (typeof brInfo)[number][]>();
+      for (const b of brInfo) {
+        const pad = b.outerHW + 1.2;
+        const x0 = Math.floor((Math.min(b.br.x0, b.br.x1) - pad) / CELL);
+        const x1 = Math.floor((Math.max(b.br.x0, b.br.x1) + pad) / CELL);
+        const y0 = Math.floor((Math.min(b.br.y0, b.br.y1) - pad) / CELL);
+        const y1 = Math.floor((Math.max(b.br.y0, b.br.y1) + pad) / CELL);
+        for (let gx = x0; gx <= x1; gx += 1) {
+          for (let gy = y0; gy <= y1; gy += 1) {
+            const k = `${gx},${gy}`;
+            let arr = bGrid.get(k);
+            if (!arr) {
+              arr = [];
+              bGrid.set(k, arr);
+            }
+            arr.push(b);
+          }
+        }
+      }
       const pMeshPar = pPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
       const pStride = pMeshPar.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
       const m4Par = new THREE.Matrix4();
+      const evalParBody = (e: readonly number[], gPhase: number, gAmp: number): Float64Array => {
+        const out = new Float64Array(bodyVerts.length * 3);
+        const gSin = gAmp > 0.0001 ? Math.sin(gPhase) : 0;
+        const gSwing = gSin * 0.44 * gAmp;
+        const cL = Math.cos(gSwing);
+        const sPos = Math.sin(gSwing);
+        const armA = gSwing * 0.72;
+        const cA = Math.cos(armA);
+        const sAPos = Math.sin(armA);
+        for (let vi = 0; vi < bodyVerts.length; vi += 1) {
+          const vx = bodyVerts[vi][0];
+          const origY = bodyVerts[vi][1];
+          let ty = origY;
+          let tz = bodyVerts[vi][2];
+          if (gAmp > 0.0001) {
+            if (origY < 0.80 && Math.abs(vx) > 0.02) {
+              const sL = vx < 0 ? sPos : -sPos;
+              const dy = origY - 0.80;
+              ty = Math.max(0, 0.80 + dy * cL - tz * sL);
+              tz = dy * sL + tz * cL;
+            } else if (origY >= 0.74 && origY <= 1.32 && Math.abs(vx) > 0.20) {
+              const sA = vx < 0 ? -sAPos : sAPos;
+              const dy = origY - 1.30;
+              ty = 1.30 + dy * cA - tz * sA;
+              tz = dy * sA + tz * cA;
+            }
+            if (origY >= 0.80) ty += Math.abs(gSin) * 0.032 * gAmp;
+          }
+          out[vi * 3] = e[0] * vx + e[4] * ty + e[8] * tz + e[12];
+          out[vi * 3 + 1] = -(e[2] * vx + e[6] * ty + e[10] * tz + e[14]);
+          out[vi * 3 + 2] = e[1] * vx + e[5] * ty + e[9] * tz + e[13];
+        }
+        return out;
+      };
+      const rollHist = new Map<number, { x: number; y: number; amp: number; walk: boolean }[]>();
+      const isWalkPar = (st: string): boolean =>
+        st === 'walking' || st === 'porter-to-wharf' || st === 'porter-delivering' || st === 'exiting';
+      let prevEndVerts = new Map<number, Float64Array>();
+      // Full 60 Hz 45 s replay (all 2,700 frames x all bridges x all 216 body verts, 0.5 mm slab threshold,
+      // plus cross-tick 0.999999 -> capturePrev() -> step() -> 0.000001 continuity & rolling 60-frame gait scan, R19!)
       for (let sec = 0; sec < 45; sec += 1) {
-        const dense = sec <= 2 || (sec >= 11 && sec <= 14) || (sec >= 31 && sec <= 34);
-        const N = dense ? 60 : 8;
-        for (let sub = 0; sub < N; sub += 1) {
-          const alpha = sub / N;
-          pPl.update(pSim.people.people, sec + alpha, pSim.tide.passerelleDeployed, alpha);
+        const byIdPar = new Map(pSim.people.people.map((p) => [p.id, p]));
+        if (sec > 0) {
+          pPl.update(pSim.people.people, sec + 0.000001, pSim.tide.passerelleDeployed, 0.000001);
+          const idsStart = pMeshPar.userData.personIds as number[];
           for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+            const pv = prevEndVerts.get(idsStart[idxI]);
+            if (!pv) continue;
+            pMeshPar.getMatrixAt(idxI, m4Par);
+            const cv = evalParBody(m4Par.elements, pStride.getX(idxI), pStride.getY(idxI));
+            for (let k = 0; k < cv.length; k += 3) {
+              if (Math.hypot(cv[k] - pv[k], cv[k + 1] - pv[k + 1], cv[k + 2] - pv[k + 2]) > 0.001) {
+                crossTickOver1mm += 1;
+                break;
+              }
+            }
+          }
+        }
+        for (let sub = 0; sub < 60; sub += 1) {
+          const alpha = sub / 60;
+          pPl.update(pSim.people.people, sec + alpha, pSim.tide.passerelleDeployed, alpha);
+          const idsNow = pMeshPar.userData.personIds as number[];
+          for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+            const pid = idsNow[idxI];
             pMeshPar.getMatrixAt(idxI, m4Par);
             const e = m4Par.elements;
             const wx0 = e[12], wy0 = -e[14];
             const gPhase = pStride.getX(idxI), gAmp = pStride.getY(idxI);
-            const gSin = gAmp > 0.0001 ? Math.sin(gPhase) : 0;
-            const gSwing = gSin * 0.44 * gAmp;
-            const cL = Math.cos(gSwing), sPos = Math.sin(gSwing);
-            const armA = gSwing * 0.72, cA = Math.cos(armA), sAPos = Math.sin(armA);
-            for (let bi = 0; bi < brInfo.length; bi += 1) {
-              const b = brInfo[bi];
+            const po = byIdPar.get(pid);
+            let histArr = rollHist.get(pid);
+            if (!histArr) {
+              histArr = [];
+              rollHist.set(pid, histArr);
+            }
+            histArr.push({ x: wx0, y: wy0, amp: gAmp, walk: po ? isWalkPar(po.state) : false });
+            if (histArr.length > 60) histArr.shift();
+            if (histArr.length === 60 && histArr.every((f) => f.walk)) {
+              if (Math.hypot(histArr[59].x - histArr[0].x, histArr[59].y - histArr[0].y) > 0.8) {
+                let mA = 0;
+                for (let fi = 0; fi < 60; fi += 1) if (histArr[fi].amp > mA) mA = histArr[fi].amp;
+                if (mA < 0.05) rollingRigidSlides += 1;
+              }
+            }
+            const bList = bGrid.get(`${Math.floor(wx0 / CELL)},${Math.floor(wy0 / CELL)}`);
+            if (!bList) continue;
+            let bv: Float64Array | null = null;
+            for (let bi = 0; bi < bList.length; bi += 1) {
+              const b = bList[bi];
               const projC = ((wx0 - b.br.x0) * b.dx + (wy0 - b.br.y0) * b.dy) / b.len;
               if (projC < -0.7 || projC > b.len + 0.7) continue;
               const perpC = Math.abs(-(wx0 - b.br.x0) * b.dy + (wy0 - b.br.y0) * b.dx) / b.len;
               if (perpC > b.outerHW + 0.7) continue;
+              if (!bv) bv = evalParBody(e, gPhase, gAmp);
               let hitP = false;
               let hitD = false;
               for (let vi = 0; vi < bodyVerts.length; vi += 1) {
-                const vx = bodyVerts[vi][0];
-                const origY = bodyVerts[vi][1];
-                let ty = origY;
-                let tz = bodyVerts[vi][2];
-                if (gAmp > 0.0001) {
-                  if (origY < 0.80 && Math.abs(vx) > 0.02) {
-                    const sL = vx < 0 ? sPos : -sPos;
-                    const dy = origY - 0.80;
-                    ty = Math.max(0, 0.80 + dy * cL - tz * sL);
-                    tz = dy * sL + tz * cL;
-                  } else if (origY >= 0.74 && origY <= 1.32 && Math.abs(vx) > 0.20) {
-                    const sA = vx < 0 ? -sAPos : sAPos;
-                    const dy = origY - 1.30;
-                    ty = 1.30 + dy * cA - tz * sA;
-                    tz = dy * sA + tz * cA;
-                  }
-                  if (origY >= 0.80) ty += Math.abs(gSin) * 0.032 * gAmp;
-                }
-                const wx = e[0] * vx + e[4] * ty + e[8] * tz + e[12];
-                const wy = -(e[2] * vx + e[6] * ty + e[10] * tz + e[14]);
-                const wz = e[1] * vx + e[5] * ty + e[9] * tz + e[13];
+                const wx = bv[vi * 3];
+                const wy = bv[vi * 3 + 1];
+                const wz = bv[vi * 3 + 2];
                 const proj = ((wx - b.br.x0) * b.dx + (wy - b.br.y0) * b.dy) / b.len;
-                if (proj <= 0.005 || proj >= b.len - 0.005) continue;
+                if (proj <= 0.002 || proj >= b.len - 0.002) continue;
                 const perp = Math.abs(-(wx - b.br.x0) * b.dy + (wy - b.br.y0) * b.dx) / b.len;
                 if (perp >= b.outerHW - 0.002) continue;
                 const dz = deckZ(b, proj);
                 if (perp > b.innerHW + 0.002) {
-                  if (wz >= dz - b.deckThick + 0.005 && wz <= dz + b.paraH - 0.005) {
+                  if (wz >= dz - b.deckThick + 0.002 && wz <= dz + b.paraH - 0.002) {
                     hitP = true;
                     break;
                   }
-                } else if (wz >= dz - b.deckThick + 0.005 && wz <= dz - 0.02) {
+                } else if (wz >= dz - b.deckThick + 0.002 && wz <= dz - 0.0005) {
                   hitD = true;
                 }
               }
@@ -2804,11 +2880,20 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             }
           }
         }
+        pPl.update(pSim.people.people, sec + 0.999999, pSim.tide.passerelleDeployed, 0.999999);
+        prevEndVerts = new Map<number, Float64Array>();
+        const idsEnd = pMeshPar.userData.personIds as number[];
+        for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+          pMeshPar.getMatrixAt(idxI, m4Par);
+          prevEndVerts.set(idsEnd[idxI], evalParBody(m4Par.elements, pStride.getX(idxI), pStride.getY(idxI)));
+        }
         pPl.capturePrev();
         pSim.step();
       }
-      expect(parapetPenetrations, 'zero animated pedestrian vertices penetrate any solid bridge parapet across 45 s (no height skip, R17/R18)').toBe(0);
-      expect(deckPenetrations, 'zero animated pedestrian vertices penetrate any solid bridge deck slab across 45 s (R18)').toBe(0);
+      expect(parapetPenetrations, 'zero animated pedestrian vertices penetrate any solid bridge parapet across all 2,700 frames (R17/R18/R19)').toBe(0);
+      expect(deckPenetrations, 'zero animated pedestrian vertices penetrate >0.5 mm into any solid bridge deck slab across all 2,700 frames (R18/R19)').toBe(0);
+      expect(crossTickOver1mm, 'zero continuing walkers exceed 1 mm decoded body-vertex step across alpha=0.999999 -> capturePrev() -> step() -> 0.000001 (R19)').toBe(0);
+      expect(rollingRigidSlides, 'zero rolling 60-frame walking windows move >0.8 m with maxAmp < 0.05 across 45 s (R19)').toBe(0);
     }
 
     // 5. R17 whole-class marina timber pier integrity: piers are a dedicated 3D timber mesh with solid 24 cm

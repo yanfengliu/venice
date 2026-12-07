@@ -456,6 +456,52 @@ describe('Venice OSM layout', async () => {
       }
     }
     expect(belowBridgeDeckEdges).toBe(0);
+    // R19: zero non-bridge street edges pierce ANY final published bridge slab [dz - deckThick, dz]
+    // (catches post-pass ordering bugs where later bridge span extensions overlap calle edges like edge 6396!).
+    let nonBridgeSlabPiercings = 0;
+    for (let ei = 0; ei < layout.streets.edges.length; ei += 1) {
+      const e = layout.streets.edges[ei];
+      if (e.kind === 'bridge' || walkNet.edgeBridgeIdx[ei] !== -1) continue;
+      const ax = walkNet.x(e.a);
+      const ay = walkNet.y(e.a);
+      const bx = walkNet.x(e.b);
+      const by = walkNet.y(e.b);
+      const minX = Math.min(ax, bx) - 1;
+      const maxX = Math.max(ax, bx) + 1;
+      const minY = Math.min(ay, by) - 1;
+      const maxY = Math.max(ay, by) + 1;
+      const steps = Math.max(4, Math.ceil(e.length * 4));
+      let hit = false;
+      for (const br of layout.streets.bridges) {
+        const dx = br.x1 - br.x0;
+        const dy = br.y1 - br.y0;
+        const len = Math.hypot(dx, dy);
+        if (len < 1) continue;
+        const hw = br.width * 0.5;
+        if (maxX < Math.min(br.x0, br.x1) - hw || minX > Math.max(br.x0, br.x1) + hw) continue;
+        if (maxY < Math.min(br.y0, br.y1) - hw || minY > Math.max(br.y0, br.y1) + hw) continue;
+        const baseZ = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
+        const deckThick = br.style === 'rialto' ? 1.05 : 0.44;
+        for (let s = 1; s < steps; s += 1) {
+          const t = s / steps;
+          const wx = ax + (bx - ax) * t;
+          const wy = ay + (by - ay) * t;
+          const proj = ((wx - br.x0) * dx + (wy - br.y0) * dy) / len;
+          if (proj <= 0.04 || proj >= len - 0.04) continue;
+          const perp = Math.abs(-(wx - br.x0) * dy + (wy - br.y0) * dx) / len;
+          if (perp >= hw - 0.02) continue;
+          const dz = baseZ + 0.25 + bridgeArchOffset(proj / len, br.arch);
+          const ez = walkNet.elevationOnEdge(ei, t, false);
+          if (ez >= dz - deckThick + 0.02 && ez <= dz - 0.02) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) break;
+      }
+      if (hit) nonBridgeSlabPiercings += 1;
+    }
+    expect(nonBridgeSlabPiercings, 'zero non-bridge street edges pierce any final published bridge slab (R19)').toBe(0);
 
     // F2: Ponte Manin on straight Rio de San Salvador reports true low soffit (< 1.35 m) and Santa Lucia
     // rail-crossed canals publish clearance <= rendered subdivided rail soffit (0 clearance overstatement)
@@ -590,6 +636,20 @@ describe('Venice OSM layout', async () => {
     expect(doorsInsideBldg).toBe(0);
     expect(doorsPiercingOtherBldg).toBe(0);
     expect(unreachable).toBe(0);
+    // R19: Santa Lucia portal stays walk-connected to EVERY Centro Storico ACTV pier (including Guglie!) & business
+    const santaLucia = layout.streets.portals.find((p) => p.id === 'santa-lucia');
+    expect(santaLucia).toBeDefined();
+    const csComp = comp[santaLucia!.streetNode];
+    const guglie = layout.canals.piers.find((p) => p.id === 'guglie');
+    expect(guglie).toBeDefined();
+    expect(comp[guglie!.streetNode], 'Santa Lucia reaches Guglie ACTV pier on foot (R19)').toBe(csComp);
+    const walkNetConn = new WalkNet(layout.streets);
+    expect(walkNetConn.findPath(santaLucia!.streetNode, guglie!.streetNode), 'WalkNet finds route Santa Lucia -> Guglie (R19)').not.toBeNull();
+    const islandOnly = new Set(['giudecca', 'san-giorgio', 'tronchetto']);
+    const unreachableCsPiers = layout.canals.piers.filter((p) => !islandOnly.has(p.sestiere) && comp[p.streetNode] !== csComp);
+    expect(unreachableCsPiers.map((p) => p.id), 'all Centro Storico ACTV piers reachable from Santa Lucia (R19)').toEqual([]);
+    const unreachableCsBiz = layout.places.businesses.filter((b) => !islandOnly.has(b.sestiere) && comp[b.streetNode] !== csComp);
+    expect(unreachableCsBiz.length, 'all Centro Storico businesses reachable from Santa Lucia (R19)').toBe(0);
     // F7: Rialto Pescheria & Erberia stay anchored to real OSM Loggia della Pescaria & Erbaria square with close dry doors
     const pesch = layout.places.businesses.find((b) => b.id === 'rialto-pescheria')!;
     const erb = layout.places.businesses.find((b) => b.id === 'rialto-erberia')!;

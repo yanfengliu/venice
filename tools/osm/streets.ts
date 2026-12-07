@@ -994,10 +994,122 @@ export function buildStreets(
   };
   stitchComponents();
 
-  // ---- Post-pass: clear ground walking nodes & edges from all 3D low bridge solids (R17) ----
-  // Preserves the exact set of rendered `rawBridges` (zero extra stitched bridges, canals untouched!)
-  // while guaranteeing every bridge entry/exit goes straight outward along the bridge axis to a
-  // collinear landing node and zero ground nodes or ground edges pierce bridge parapets or decks.
+  // ---- Early water-support audit (F41) BEFORE bridge-solid clearance so ALL bridge spans are 100% frozen! ----
+  {
+    const keepPre = new Uint8Array(finalEdges.length).fill(1);
+    const preAdj: number[][] = Array.from({ length: coords.length }, () => []);
+    finalEdges.forEach((e, idx) => {
+      preAdj[e.a].push(idx);
+      preAdj[e.b].push(idx);
+    });
+    const stillConnPre = (skipIdx: number, start: number, goal: number): boolean => {
+      const seen = new Uint8Array(coords.length);
+      const q = [start];
+      seen[start] = 1;
+      let h = 0;
+      while (h < q.length) {
+        const u = q[h++];
+        for (const ei of preAdj[u]) {
+          if (ei === skipIdx || !keepPre[ei]) continue;
+          const ed = finalEdges[ei];
+          const v = ed.a === u ? ed.b : ed.a;
+          if (v === goal) return true;
+          if (!seen[v]) {
+            seen[v] = 1;
+            q.push(v);
+          }
+        }
+      }
+      return false;
+    };
+    let preDropped = 0;
+    let preExtended = 0;
+    let preBridged = 0;
+    for (let ei = 0; ei < finalEdges.length; ei += 1) {
+      const e = finalEdges[ei];
+      const pa = coords[e.a];
+      const pb = coords[e.b];
+      if (!segmentCrossesUnsupportedWater(pa, pb, -0.05)) continue;
+      if (stillConnPre(ei, e.a, e.b)) {
+        keepPre[ei] = 0;
+        preDropped += 1;
+      } else {
+        const mx = (pa[0] + pb[0]) * 0.5;
+        const my = (pa[1] + pb[1]) * 0.5;
+        let coveredByExtend = false;
+        for (let bi = canonicalBridges.length; bi < rawBridges.length; bi += 1) {
+          const br = rawBridges[bi];
+          const bmx = (br.x0 + br.x1) * 0.5;
+          const bmy = (br.y0 + br.y1) * 0.5;
+          if (Math.hypot(mx - bmx, my - bmy) > Math.max(6, e.length * 0.6)) continue;
+          const bdx = br.x1 - br.x0;
+          const bdy = br.y1 - br.y0;
+          const bLen = Math.hypot(bdx, bdy);
+          if (bLen < 1) continue;
+          const bux = bdx / bLen;
+          const buy = bdy / bLen;
+          const pA = (pa[0] - br.x0) * bux + (pa[1] - br.y0) * buy;
+          const pB = (pb[0] - br.x0) * bux + (pb[1] - br.y0) * buy;
+          const perpA = Math.abs(-(pa[0] - br.x0) * buy + (pa[1] - br.y0) * bux);
+          const perpB = Math.abs(-(pb[0] - br.x0) * buy + (pb[1] - br.y0) * bux);
+          const maxPerp = Math.max(perpA, perpB);
+          if (maxPerp <= Math.min(3.5, br.width * 0.5 + 1.4)) {
+            const newMin = Math.min(0, pA - 0.5, pB - 0.5);
+            const newMax = Math.max(bLen, pA + 0.5, pB + 0.5);
+            if (newMax - newMin <= bLen + 6.0) {
+              const oX0 = br.x0, oY0 = br.y0, oX1 = br.x1, oY1 = br.y1, oW = br.width;
+              br.x0 = round1(oX0 + bux * newMin);
+              br.y0 = round1(oY0 + buy * newMin);
+              br.x1 = round1(oX0 + bux * newMax);
+              br.y1 = round1(oY0 + buy * newMax);
+              br.width = round1(Math.max(oW, maxPerp * 2 + 0.4));
+              if (overlapsAnyBridge(br, bi, 0.05) === -1 && !segmentCrossesUnsupportedWater(pa, pb, -0.05)) {
+                coveredByExtend = true;
+                preExtended += 1;
+                break;
+              }
+              br.x0 = oX0; br.y0 = oY0; br.x1 = oX1; br.y1 = oY1; br.width = oW;
+            }
+          }
+        }
+        if (!coveredByExtend) {
+          if (emitStitchedBridge(pa, pb, e.length, Math.max(3.2, e.width))) {
+            e.kind = 'bridge';
+            preBridged += 1;
+          } else {
+            keepPre[ei] = 0;
+            preDropped += 1;
+          }
+        }
+      }
+    }
+    const keptPre = finalEdges.filter((_, idx) => keepPre[idx] === 1);
+    finalEdges.length = 0;
+    for (const e of keptPre) finalEdges.push(e);
+    if (preDropped > 0 || preExtended > 0 || preBridged > 0) {
+      log(`streets pre-pass water-support audit: dropped ${preDropped}, extended ${preExtended} spans, added ${preBridged} footbridges`);
+    }
+  }
+
+  // Record pre-post-pass connected components so the bridge-solid post-pass NEVER splits any previously connected bank (R19)!
+  const preNodesCount = coords.length;
+  const preParent = Int32Array.from({ length: preNodesCount }, (_, i) => i);
+  const preFind = (x: number): number => {
+    while (preParent[x] !== x) {
+      preParent[x] = preParent[preParent[x]];
+      x = preParent[x];
+    }
+    return x;
+  };
+  for (const e of finalEdges) {
+    const ra = preFind(e.a);
+    const rb = preFind(e.b);
+    if (ra !== rb) preParent[ra] = rb;
+  }
+
+  // ---- Post-pass: clear ground walking nodes & edges from all 3D low bridge solids (R17/R19) ----
+  // Runs AFTER all bridge geometries are frozen so zero ground nodes or edges ever sit inside any final bridge slab,
+  // and preserves 100% of pre-post-pass graph connectivity (zero disconnected banks like Guglie!).
   const bldgBoxesEarly = buildings.map((b) => makePolyBox(b.poly, b.holes ?? []));
   const inAnyBldgEarly = (x: number, y: number): boolean => {
     for (let i = 0; i < bldgBoxesEarly.length; i += 1) {
@@ -1071,8 +1183,23 @@ export function buildStreets(
     const steps = Math.max(4, Math.ceil(len / 0.25));
     for (let s = 0; s <= steps; s += 1) {
       const t = s / steps;
-      const hit = hitLowBridgeAt(pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t, padPerp, padProj, skipIdx);
+      const qx = pa[0] + (pb[0] - pa[0]) * t;
+      const qy = pa[1] + (pb[1] - pa[1]) * t;
+      const hit = hitLowBridgeAt(qx, qy, padPerp, padProj, skipIdx);
       if (hit !== -1) return hit;
+      // Even when departing an abutment of `skipIdx`, NEVER re-enter `skipIdx`'s own interior slab!
+      if (skipIdx !== -1 && s > 0 && s < steps) {
+        const bg = bGeoms[skipIdx];
+        if (bg.len >= 1.0 && qx >= bg.minX && qx <= bg.maxX && qy >= bg.minY && qy <= bg.maxY) {
+          const proj = ((qx - bg.br.x0) * bg.dx + (qy - bg.br.y0) * bg.dy) / bg.len;
+          if (proj > 0.04 && proj < bg.len - 0.04) {
+            const perp = Math.abs(-(qx - bg.br.x0) * bg.dy + (qy - bg.br.y0) * bg.dx) / bg.len;
+            if (perp < bg.outerHW + 0.05 && bDeckZ(bg, proj) - bg.deckThick < elevationAt(qx, qy) + 2.15) {
+              return skipIdx;
+            }
+          }
+        }
+      }
     }
     return -1;
   };
@@ -1125,14 +1252,14 @@ export function buildStreets(
         return [cx, cy];
       }
     }
-    for (const dOut of [0.75, 1.05, 1.45, 1.9, 2.4, 0.55]) {
-      for (const lat of [0, 0.3, -0.3, 0.65, -0.65, 1.0, -1.0]) {
+    for (const dOut of [0.75, 1.05, 1.45, 1.9, 2.4, 0.55, 3.0]) {
+      for (const lat of [0, 0.3, -0.3, 0.65, -0.65, 1.0, -1.0, 1.6, -1.6, 2.4, -2.4]) {
         const cx = round1(ex + ox * dOut + nx * lat);
         const cy = round1(ey + oy * dOut + ny * lat);
         if (
           onSolidGround(cx, cy) &&
           hitLowBridgeAt(cx, cy, 0.34, 0.34) === -1 &&
-          !segmentCrossesUnsupportedWater([ex, ey], [cx, cy], -0.05) &&
+          !segmentCrossesUnsupportedWater([ex, ey], [cx, cy], -0.10) &&
           hitLowBridgeSeg([ex, ey], [cx, cy], 0.30, 0.05, bi) === -1
         ) {
           return [cx, cy];
@@ -1443,6 +1570,201 @@ export function buildStreets(
     }
   }
 
+  // Guaranteed connectivity preservation (R19): reconnect EVERY endpoint pair or bank split by blockedGround
+  // via clear bridge-free dry paths (direct, 1-bend dry elbow, or shortest bank-to-bank clear link) so ZERO
+  // previously connected destinations (like Santa Lucia -> Guglie) ever disconnect!
+  const tryClearBridgeFreePath = (u: number, v: number, width: number, kind: StreetKind, skipBi = -1): boolean => {
+    const pu = coords[u];
+    const pv = coords[v];
+    if (!segmentCrossesUnsupportedWater(pu, pv, -0.10) && hitLowBridgeSeg(pu, pv, 0.30, 0.05, skipBi) === -1) {
+      pushPostEdge(u, v, width, kind);
+      ufUnite(u, v);
+      return true;
+    }
+    const dx = pv[0] - pu[0];
+    const dy = pv[1] - pu[1];
+    const d = Math.hypot(dx, dy);
+    if (d < 0.2 || d > 45) return false;
+    const ux = dx / d;
+    const uy = dy / d;
+    const nx = -uy;
+    const ny = ux;
+    // Try single-waypoint clear elbows offset laterally or along-segment around any blocking bridge abutment
+    for (const frac of [0.5, 0.3, 0.7, 0.15, 0.85, 0.0, 1.0]) {
+      const bx = pu[0] + dx * frac;
+      const by = pu[1] + dy * frac;
+      for (const off of [1.2, -1.2, 2.4, -2.4, 3.8, -3.8, 5.5, -5.5, 7.5, -7.5, 10.0, -10.0]) {
+        const cx = round1(bx + nx * off);
+        const cy = round1(by + ny * off);
+        if (!onSolidGround(cx, cy) || inAnyBldgEarly(cx, cy)) continue;
+        if (hitLowBridgeAt(cx, cy, 0.34, 0.08) !== -1) continue;
+        if (
+          !segmentCrossesUnsupportedWater(pu, [cx, cy], -0.10) &&
+          !segmentCrossesUnsupportedWater([cx, cy], pv, -0.10) &&
+          hitLowBridgeSeg(pu, [cx, cy], 0.30, 0.05, skipBi) === -1 &&
+          hitLowBridgeSeg([cx, cy], pv, 0.30, 0.05, skipBi) === -1
+        ) {
+          const mid = pushRawNode([cx, cy], 1.1);
+          protectedPostNodes.add(mid);
+          pushPostEdge(u, mid, width, kind);
+          pushPostEdge(mid, v, width, kind);
+          ufUnite(u, mid);
+          ufUnite(mid, v);
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // First pass: retry any blockedGround edge whose endpoints are still disconnected, including via bridge landings
+  let healedPairs = 0;
+  for (const e of blockedGround) {
+    if (ufFind(e.a) === ufFind(e.b)) continue;
+    const bi = hitLowBridgeSeg(coords[e.a], coords[e.b], 0.30, 0.05);
+    if (bi !== -1) {
+      const bg = bGeoms[bi];
+      const pA = ((coords[e.a][0] - bg.br.x0) * bg.dx + (coords[e.a][1] - bg.br.y0) * bg.dy) / bg.len;
+      const pB = ((coords[e.b][0] - bg.br.x0) * bg.dx + (coords[e.b][1] - bg.br.y0) * bg.dy) / bg.len;
+      const lA = pA < bg.len * 0.5 ? bLand0[bi] : bLand1[bi];
+      const lB = pB < bg.len * 0.5 ? bLand0[bi] : bLand1[bi];
+      if (ufFind(e.a) !== ufFind(lA)) tryClearBridgeFreePath(e.a, lA, e.width, e.kind);
+      if (ufFind(e.b) !== ufFind(lB)) tryClearBridgeFreePath(e.b, lB, e.width, e.kind);
+      if (ufFind(e.a) === ufFind(e.b)) {
+        healedPairs += 1;
+        continue;
+      }
+    }
+    if (tryClearBridgeFreePath(e.a, e.b, e.width, e.kind)) {
+      healedPairs += 1;
+    }
+  }
+
+  // Second pass: if ANY pre-post-pass connected component was split into multiple post-pass components,
+  // merge them iteratively via the shortest bridge-solid-clear, water-clear dry link (direct or 1-bend elbow)!
+  const activeDryNodes: number[] = [];
+  const degNow = new Int32Array(coords.length);
+  for (const e of postEdges) {
+    degNow[e.a] += 1;
+    degNow[e.b] += 1;
+  }
+  for (let i = 0; i < preNodesCount; i += 1) {
+    if (degNow[i] === 0 || bridgeEndNodeSet.has(i) || oldEndToLanding.has(i)) continue;
+    if (!onSolidGround(coords[i][0], coords[i][1])) continue;
+    if (hitLowBridgeAt(coords[i][0], coords[i][1], 0.34, 0.08) !== -1) continue;
+    activeDryNodes.push(i);
+  }
+  // Also include all bridge landing nodes (even when a landing fell back to bEnd) so split banks can attach cleanly!
+  const landingBridgeOf = new Map<number, number>();
+  for (let bi = 0; bi < bGeoms.length; bi += 1) {
+    for (const ln of [bLand0[bi], bLand1[bi]]) {
+      if (!landingBridgeOf.has(ln)) {
+        landingBridgeOf.set(ln, bi);
+        activeDryNodes.push(ln);
+      }
+    }
+  }
+  const byPreRoot = new Map<number, number[]>();
+  for (const n of activeDryNodes) {
+    const pr = n < preNodesCount ? preFind(n) : -1;
+    if (pr === -1) continue;
+    let list = byPreRoot.get(pr);
+    if (!list) {
+      list = [];
+      byPreRoot.set(pr, list);
+    }
+    list.push(n);
+  }
+  // Map landing nodes into the preRoot of their adjacent non-bridge nodes (or dominant preRoot)
+  let healedComps = 0;
+  for (const [, preNodes] of byPreRoot) {
+    if (preNodes.length < 2) continue;
+    for (let iter = 0; iter < 32; iter += 1) {
+      const subComps = new Map<number, number[]>();
+      for (const n of preNodes) {
+        const r = ufFind(n);
+        let list = subComps.get(r);
+        if (!list) {
+          list = [];
+          subComps.set(r, list);
+        }
+        list.push(n);
+      }
+      if (subComps.size <= 1) break;
+      // Pick the largest sub-component as target and reconnect every smaller split component to it
+      let mainRoot = -1;
+      let mainSize = -1;
+      for (const [r, list] of subComps) {
+        if (list.length > mainSize) {
+          mainSize = list.length;
+          mainRoot = r;
+        }
+      }
+      // Build spatial grid of all dry/landing nodes currently in mainRoot
+      const mainGrid = new Map<string, number[]>();
+      for (const n of activeDryNodes) {
+        if (ufFind(n) !== mainRoot) continue;
+        const key = `${Math.floor(coords[n][0] / 24)},${Math.floor(coords[n][1] / 24)}`;
+        let list = mainGrid.get(key);
+        if (!list) {
+          list = [];
+          mainGrid.set(key, list);
+        }
+        list.push(n);
+      }
+      let mergedAny = false;
+      for (const [r, list] of subComps) {
+        if (r === mainRoot) continue;
+        const candsPairs: { u: number; v: number; d: number; sk: number; direct: boolean; isEnd: boolean }[] = [];
+        for (const u of list) {
+          const gx = Math.floor(coords[u][0] / 24);
+          const gy = Math.floor(coords[u][1] / 24);
+          for (let dx = -2; dx <= 2; dx += 1) {
+            for (let dy = -2; dy <= 2; dy += 1) {
+              const cands = mainGrid.get(`${gx + dx},${gy + dy}`);
+              if (!cands) continue;
+              for (const v of cands) {
+                const d = dist(coords[u], coords[v]);
+                if (d >= 42) continue;
+                const sk = landingBridgeOf.get(v) ?? landingBridgeOf.get(u) ?? -1;
+                const direct =
+                  !segmentCrossesUnsupportedWater(coords[u], coords[v], -0.10) &&
+                  hitLowBridgeSeg(coords[u], coords[v], 0.30, 0.05, sk) === -1;
+                const isEnd = bridgeEndNodeSet.has(u) || bridgeEndNodeSet.has(v);
+                candsPairs.push({ u, v, d, sk, direct, isEnd });
+              }
+            }
+          }
+        }
+        candsPairs.sort((a, b) => {
+          if (a.direct !== b.direct) return a.direct ? -1 : 1;
+          if (a.isEnd !== b.isEnd) return a.isEnd ? 1 : -1;
+          return a.d - b.d;
+        });
+        const lim = Math.min(20, candsPairs.length);
+        for (let ci = 0; ci < lim; ci += 1) {
+          const cp = candsPairs[ci];
+          if (cp.direct) {
+            pushPostEdge(cp.u, cp.v, 3.4, 'calle');
+            ufUnite(cp.u, cp.v);
+            healedComps += 1;
+            mergedAny = true;
+            break;
+          }
+          if (tryClearBridgeFreePath(cp.u, cp.v, 3.4, 'calle', cp.sk)) {
+            healedComps += 1;
+            mergedAny = true;
+            break;
+          }
+        }
+      }
+      if (!mergedAny) break;
+    }
+  }
+  if (healedPairs > 0 || healedComps > 0) {
+    log(`streets bridge-solid connectivity healer: reconnected ${healedPairs} blocked pairs, ${healedComps} split components`);
+  }
+
   // Compact near-collinear degree-2 ground chains after rerouting so streets.json stays comfortably < 960 KiB
   // while keeping EVERY bridge end, outward landing node, and flank elbow intact (never recreating a bridge chord!).
   const cAdj: number[][] = Array.from({ length: coords.length }, () => []);
@@ -1646,9 +1968,7 @@ export function buildStreets(
     if (!prev || edge.length < prev.length) dedupFinal.set(key, edge);
   }
   const rawFinalEdges = [...dedupFinal.values()];
-  // Final hard invariant (F41): ZERO edges may cross unsupported open water!
-  // Any edge that still crosses water without a rendered bridge deck is dropped if redundant,
-  // or promoted to a real rendered stone BridgeData span if needed to keep the walking graph connected.
+  // Final verification (F41): drop any redundant water-clip edge without mutating frozen bridge geometries!
   const keepEdgeFlags = new Uint8Array(rawFinalEdges.length).fill(1);
   const edgeAdj: number[][] = Array.from({ length: keptCoords.length }, () => []);
   rawFinalEdges.forEach((e, idx) => {
@@ -1676,7 +1996,8 @@ export function buildStreets(
     return false;
   };
   let droppedWaterEdges = 0;
-  let bridgedWaterEdges = 0;
+  let elbowedWaterEdges = 0;
+  const extraFinalEdges: StreetEdge[] = [];
   for (let ei = 0; ei < rawFinalEdges.length; ei += 1) {
     const e = rawFinalEdges[ei];
     const pa = keptCoords[e.a];
@@ -1686,68 +2007,51 @@ export function buildStreets(
       keepEdgeFlags[ei] = 0;
       droppedWaterEdges += 1;
     } else {
-      // If a small water gap sits right next to an existing non-canonical stone bridge, seat that bridge slightly
-      // wider/longer rather than emitting a duplicate record; otherwise emit a real stone footbridge span (F41).
-      const mx = (pa[0] + pb[0]) * 0.5;
-      const my = (pa[1] + pb[1]) * 0.5;
-      let coveredByExtend = false;
-      for (let bi = canonicalBridges.length; bi < rawBridges.length; bi += 1) {
-        const br = rawBridges[bi];
-        const bmx = (br.x0 + br.x1) * 0.5;
-        const bmy = (br.y0 + br.y1) * 0.5;
-        if (Math.hypot(mx - bmx, my - bmy) > Math.max(6, e.length * 0.6)) continue;
-        const bdx = br.x1 - br.x0;
-        const bdy = br.y1 - br.y0;
-        const bLen = Math.hypot(bdx, bdy);
-        if (bLen < 1) continue;
-        const bux = bdx / bLen;
-        const buy = bdy / bLen;
-        // Project pa and pb onto bridge axis; extend only if aligned within 2.2 m laterally
-        const pA = (pa[0] - br.x0) * bux + (pa[1] - br.y0) * buy;
-        const pB = (pb[0] - br.x0) * bux + (pb[1] - br.y0) * buy;
-        const perpA = Math.abs(-(pa[0] - br.x0) * buy + (pa[1] - br.y0) * bux);
-        const perpB = Math.abs(-(pb[0] - br.x0) * buy + (pb[1] - br.y0) * bux);
-        const maxPerp = Math.max(perpA, perpB);
-        if (maxPerp <= Math.min(3.5, br.width * 0.5 + 1.4)) {
-          const newMin = Math.min(0, pA - 0.5, pB - 0.5);
-          const newMax = Math.max(bLen, pA + 0.5, pB + 0.5);
-          if (newMax - newMin <= bLen + 6.0) {
-            const oX0 = br.x0;
-            const oY0 = br.y0;
-            const oX1 = br.x1;
-            const oY1 = br.y1;
-            const oW = br.width;
-            br.x0 = round1(oX0 + bux * newMin);
-            br.y0 = round1(oY0 + buy * newMin);
-            br.x1 = round1(oX0 + bux * newMax);
-            br.y1 = round1(oY0 + buy * newMax);
-            br.width = round1(Math.max(oW, maxPerp * 2 + 0.4));
-            if (overlapsAnyBridge(br, bi, 0.05) === -1 && !segmentCrossesUnsupportedWater(pa, pb, -0.05)) {
-              coveredByExtend = true;
-              break;
-            }
-            br.x0 = oX0;
-            br.y0 = oY0;
-            br.x1 = oX1;
-            br.y1 = oY1;
-            br.width = oW;
+      // Reroute a grazing corner via a clear dry-land midpoint without mutating any frozen bridge geometry!
+      const sdx = pb[0] - pa[0];
+      const sdy = pb[1] - pa[1];
+      const slen = Math.hypot(sdx, sdy) || 1;
+      const nx = -sdy / slen;
+      const ny = sdx / slen;
+      let fixed = false;
+      for (const frac of [0.25, 0.5, 0.75, 0.12, 0.88]) {
+        const bx = pa[0] + sdx * frac;
+        const by = pa[1] + sdy * frac;
+        for (const off of [0.5, -0.5, 1.0, -1.0, 1.8, -1.8, 2.8, -2.8, 4.0, -4.0]) {
+          const cx = round1(bx + nx * off);
+          const cy = round1(by + ny * off);
+          if (!onSolidGround(cx, cy) || hitLowBridgeAt(cx, cy, 0.34, 0.08) !== -1) continue;
+          if (
+            !segmentCrossesUnsupportedWater(pa, [cx, cy], -0.05) &&
+            !segmentCrossesUnsupportedWater([cx, cy], pb, -0.05) &&
+            hitLowBridgeSeg(pa, [cx, cy], 0.30, 0.05) === -1 &&
+            hitLowBridgeSeg([cx, cy], pb, 0.30, 0.05) === -1
+          ) {
+            const midId = keptCoords.length;
+            keptCoords.push([cx, cy]);
+            const midElev = elevationAt(cx, cy);
+            nodes.push(cx, cy, midElev);
+            extraFinalEdges.push(
+              { a: e.a, b: midId, length: round1(Math.max(1, dist(pa, [cx, cy]))), width: e.width, kind: e.kind, elevation: Math.min(e.elevation, midElev) },
+              { a: midId, b: e.b, length: round1(Math.max(1, dist([cx, cy], pb))), width: e.width, kind: e.kind, elevation: Math.min(e.elevation, midElev) },
+            );
+            keepEdgeFlags[ei] = 0;
+            elbowedWaterEdges += 1;
+            fixed = true;
+            break;
           }
         }
+        if (fixed) break;
       }
-      if (!coveredByExtend) {
-        if (emitStitchedBridge(pa, pb, e.length, Math.max(3.2, e.width))) {
-          e.kind = 'bridge';
-          bridgedWaterEdges += 1;
-        } else {
-          keepEdgeFlags[ei] = 0;
-          droppedWaterEdges += 1;
-        }
+      if (!fixed) {
+        keepEdgeFlags[ei] = 0;
+        droppedWaterEdges += 1;
       }
     }
   }
-  const edges = rawFinalEdges.filter((_, idx) => keepEdgeFlags[idx] === 1);
-  if (droppedWaterEdges > 0 || bridgedWaterEdges > 0) {
-    log(`streets water-support audit: dropped ${droppedWaterEdges} redundant water-clip edges, added ${bridgedWaterEdges} stone footbridge spans`);
+  const edges = [...rawFinalEdges.filter((_, idx) => keepEdgeFlags[idx] === 1), ...extraFinalEdges];
+  if (droppedWaterEdges > 0 || elbowedWaterEdges > 0) {
+    log(`streets water-support audit: dropped ${droppedWaterEdges} redundant water-clip edges, elbowed ${elbowedWaterEdges}`);
   }
 
   const nearestNode = (target: Vec2): number => {

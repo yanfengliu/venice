@@ -1247,4 +1247,39 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       }
     }, 120_000);
   }
+
+  it('sustains 24-hour marine flow from the default 11:30 opening with zero stranded craft or rio T-junction launch deadlocks (R19)', () => {
+    const WARM_UP_S = 12 * 60;
+    const simDef = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - WARM_UP_S, weather: 'clear', moseMode: 'auto' });
+    simDef.warmUp(WARM_UP_S - 1);
+    const lastPos = new Map<number, { x: number; y: number; still: number }>();
+    let maxUnderwayStillS = 0;
+    for (let t = 0; t < 24 * 3600; t += 1) {
+      simDef.step();
+      for (const v of simDef.marine.vessels) {
+        if (v.state === 'underway' || v.state === 'waiting-rio') {
+          const prev = lastPos.get(v.id);
+          if (prev && Math.hypot(v.x - prev.x, v.y - prev.y) < 0.05) {
+            prev.still += 1;
+            if (prev.still > maxUnderwayStillS) maxUnderwayStillS = prev.still;
+          } else {
+            lastPos.set(v.id, { x: v.x, y: v.y, still: 0 });
+          }
+        } else {
+          lastPos.delete(v.id);
+        }
+      }
+    }
+    expect(simDef.marine.totalCollisions, '11:30 opening collisions').toBe(0);
+    expect(simDef.marine.clearanceViolations, '11:30 opening clearance').toBe(0);
+    expect(simDef.marine.berthCapacityViolations, '11:30 opening berthCap').toBe(0);
+    expect(simDef.marine.maxWaitSeconds, '11:30 opening maxWait').toBeLessThan(180);
+    expect(simDef.marine.maxYieldSeconds, '11:30 opening maxYield').toBeLessThan(180);
+    expect(simDef.marine.maxStallSeconds, '11:30 opening maxStall').toBeLessThan(180);
+    expect(maxUnderwayStillS, '11:30 opening max stationary underway seconds').toBeLessThan(180);
+    expect(simDef.marine.actvScheduleCompletionRate(), '11:30 opening ACTV rate').toBeGreaterThanOrEqual(0.95);
+    for (const line of ['1', '2', '4.1', '4.2'] as const) {
+      expect(simDef.marine.actvScheduleCompletionRate(line), `11:30 opening line ${line}`).toBeGreaterThanOrEqual(0.95);
+    }
+  }, 120_000);
 });
