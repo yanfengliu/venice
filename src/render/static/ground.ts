@@ -42,6 +42,8 @@ export interface GroundWorld {
   passerelleMesh: THREE.Mesh;
   /** All opaque rendered ground, paving, embankment, passerella and pole meshes (excluding canal-stencil-mask). */
   opaqueOccluders: THREE.Object3D[];
+  /** Flat horizontal ground & stencil meshes unseen from below water (hidden during planar reflection pass). */
+  reflectionHidden: THREE.Object3D[];
 }
 
 /** Configure a material so it skips pixels stencilled as canal water (stencil === 1). */
@@ -715,5 +717,6 @@ export function buildGround(
     group,
     passerelleMesh,
     opaqueOccluders: [slabMesh, coverMesh, parkMesh, wallMesh, piersMesh, passerelleMesh, polesMesh],
+    reflectionHidden: [maskMesh, slabMesh, coverMesh, parkMesh],
   };
 }

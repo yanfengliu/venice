@@ -13,6 +13,8 @@ export interface StaticWorld {
   group: THREE.Group;
   /** Solid Venetian architecture and bridge meshes used for occlusion-aware canvas picking. */
   occluders: THREE.Object3D[];
+  /** Sub-pixel or horizontal meshes hidden during the planar water reflection pass to keep GPU cost low. */
+  reflectionHidden: THREE.Object3D[];
   update(
     seconds: number,
     tide: TideSim,
@@ -23,7 +25,17 @@ export interface StaticWorld {
     fogColor: THREE.Color,
     fogDensity: number,
     wakes?: readonly WakeEmitter[],
+    exposure?: number,
   ): void;
+  renderReflection(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    hiddenObjects?: readonly THREE.Object3D[],
+    stationaryStride?: number,
+  ): { calls: number; triangles: number };
+  resize(width: number, height: number): void;
+  dispose(): void;
 }
 
 export function buildStaticWorld(layout: Layout): StaticWorld {
@@ -38,17 +50,33 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
 
   group.add(ground.group, buildings.group, bridges, props.group, water.mesh);
 
+  const reflectionHidden: THREE.Object3D[] = [...ground.reflectionHidden];
+  const bridgeRails = bridges.getObjectByName('venice-bridge-rails');
+  if (bridgeRails) reflectionHidden.push(bridgeRails);
+  const lanternPosts = props.group.getObjectByName('venice-lantern-posts');
+  if (lanternPosts) reflectionHidden.push(lanternPosts);
+
   return {
     group,
     occluders: [...ground.opaqueOccluders, buildings.group, bridges, props.pontoons, props.treesMesh, props.lanternsMesh, props.moseGates, water.mesh],
-    update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes): void {
+    reflectionHidden,
+    update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes, exposure): void {
       const nightStrength = Math.max(0, Math.min(1, 1 - day * 1.15 + golden * 0.35));
       // Warm Venetian palazzo window lights & gentle Palazzo Ducale floodlight fade in at night
       buildings.wallMaterial.emissiveIntensity = nightStrength * 0.92;
       if (buildings.ducaleMaterial) buildings.ducaleMaterial.emissiveIntensity = nightStrength * 0.085;
       ground.passerelleMesh.visible = tide.passerelleDeployed;
       props.update(tide, nightStrength);
-      water.update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes);
+      water.update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes, exposure);
+    },
+    renderReflection(renderer, scene, camera, hiddenObjects, stationaryStride): { calls: number; triangles: number } {
+      return water.renderReflection(renderer, scene, camera, hiddenObjects, stationaryStride);
+    },
+    resize(width, height): void {
+      water.resize(width, height);
+    },
+    dispose(): void {
+      water.dispose();
     },
   };
 }

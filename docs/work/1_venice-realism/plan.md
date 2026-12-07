@@ -1,6 +1,6 @@
 # Venice visual realism, 3d-maker integration and multi-rate movement
 
-Status: planned
+Status: active
 Owner: Antigravity session
 Created: 2026-12-06
 Updated: 2026-12-06
@@ -32,7 +32,7 @@ Execute strictly one milestone at a time in the order below so the owner can ins
 
 ## Acceptance criteria
 
-- [ ] **Point 1 — Water & real planar reflections.** Half-res planar reflection target mirrors palazzi, landmarks, bridges, lanterns and boats onto lagoon water with wave-normal perturbation, Schlick Fresnel, shore foam and true 1-per-frame `renderInfo().frame`; verified at 2560×1440 (day/dusk/night) and `08-vaporetto-and-water` / `10-palazzo-waterline` close-ups at `>= 45 fps @ 1×` and `>= 20 fps @ 60×`.
+- [x] **Point 1 — Water & real planar reflections.** Half-res planar reflection target mirrors palazzi, landmarks, bridges, lanterns and boats onto lagoon water with wave-normal perturbation, Schlick Fresnel, shore foam and true 1-per-frame `renderInfo().frame`; verified at 2560×1440 (day/dusk/night) and `08-vaporetto-and-water` / `10-palazzo-waterline` close-ups at `>= 45 fps @ 1×` and `>= 20 fps @ 60×`.
 - [ ] **Point 2 — Full PBR architecture & weathering.** Facades, roofs, paving and bridges render with PBR normal/roughness maps, world-space waterline patina/eaves AO weathering, and cornice/eave relief with zero Z-fighting; verified at 18–46 m close-ups and 2560×1440 overviews at `>= 45 fps @ 1×`.
 - [ ] **Point 3 — Lighting, CSM, SSAO, AgX & subtle night bloom.** 3-cascade shadows, stencil-safe depth-buffer SSAO, `AgXToneMapping`, aerial haze and thresholded nocturnal lantern/window bloom pass day/dusk/night + close-up inspections with zero shadow acne or water corruption at `>= 45 fps @ 1×`.
 - [ ] **Point 4 — `3d-maker` + PolyFork assets & diverse animated people.** 8 missing Venetian models authored, verified (`verify`, `build`, `inspect:model`, fresh-session `research` judge, `check:studio`, independent review), merged and pushed in `../3d-maker`; 12+ diverse civilian silhouettes with CC0 motions and `3d-maker` Venetian vessels/cafés/market/campo props integrated into `venice` under `< 512 KiB` binary limits with full `public/models/CREDITS.md` attribution; verified in all 13 close-ups.
@@ -41,7 +41,7 @@ Execute strictly one milestone at a time in the order below so the owner can ins
 
 ## Implementation steps
 
-- [ ] **M0 — Point 1: Water & Real Planar Canal Reflections.** Implement half-res planar reflection pass in `water.ts`/`world.ts`/`main.ts` + true 1-per-frame `renderedFrames` counter; run gates + visual + close-ups, inspect pixels, present before/after update to owner.
+- [x] **M0 — Point 1: Water & Real Planar Canal Reflections.** Implement half-res planar reflection pass in `water.ts`/`world.ts`/`main.ts` + true 1-per-frame `renderedFrames` counter; run gates + visual + close-ups, inspect pixels, present before/after update to owner. *Verified on Apple M5 Metal GPU at 48.6–59.6 fps @ 1× and 43.6–47.6 fps @ 60× with 21/21 controls, 39 2560×1440 captures and 13 close-ups; reflections mirrored cleanly across Grand Canal, Bacino, rii and flooded Piazza San Marco at day, dusk and night.*
 - [ ] **M1 — Point 2: Full PBR Facades/Roofs/Ground + Weathering + Relief.** Upgrade `textures.ts`, `buildings.ts`, `ground.ts`, `bridges.ts` to PBR + fragment weathering + architectural trim relief; run gates + visual + close-ups, inspect pixels, present before/after update to owner.
 - [ ] **M2 — Point 3: Lighting, 3-Cascade CSM, Stencil-Safe SSAO, AgX & Night Bloom.** Upgrade `stage.ts` and `main.ts` render pipeline; run gates + visual + close-ups, inspect pixels, present before/after update to owner.
 - [ ] **M3 — Point 4: Author 8 Missing Venetian Models in `3d-maker` & Integrate `3d-maker` + PolyFork Assets into `venice`.** Author and merge the 8 Venetian models in `../../worktrees/3d-maker-venice`, build compact assets + 12+ diverse rigged people + 85 CC0 motions into `venice`, update `public/models/CREDITS.md`, run gates + visual + close-ups, inspect pixels, present before/after update to owner.

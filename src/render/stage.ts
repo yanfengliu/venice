@@ -118,6 +118,7 @@ export class Stage {
   private readonly rainPoints: THREE.Points;
   private readonly rainMat: THREE.PointsMaterial;
   private readonly listeners: (() => void)[] = [];
+  private readonly resizeCallbacks: ((w: number, h: number) => void)[] = [];
   private shadowFrame = 0;
   private lastShadowX = Number.NaN;
   private lastShadowY = Number.NaN;
@@ -194,6 +195,16 @@ export class Stage {
     return dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER));
   }
 
+  get reflectionHidden(): readonly THREE.Object3D[] {
+    return [this.sky, this.stars, this.rainPoints];
+  }
+
+  onResize(cb: (w: number, h: number) => void): void {
+    this.resizeCallbacks.push(cb);
+    const canvas = this.renderer.domElement;
+    cb(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight);
+  }
+
   resize(): void {
     const canvas = this.renderer.domElement;
     const w = canvas.clientWidth || window.innerWidth;
@@ -201,6 +212,9 @@ export class Stage {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
+    for (let i = 0; i < this.resizeCallbacks.length; i += 1) {
+      this.resizeCallbacks[i](w, h);
+    }
   }
 
   /** Bind pre-baked Venetian Sky PMREM strictly to reflective MeshStandardMaterial hero meshes. */

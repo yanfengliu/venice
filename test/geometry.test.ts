@@ -648,9 +648,13 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const mat = water.mesh.material as THREE.ShaderMaterial;
     expect(mat.uniforms.uWakes).toBeDefined();
     expect(mat.uniforms.uWakeDirs).toBeDefined();
+    expect(mat.uniforms.uReflectionMap).toBeDefined();
+    expect(mat.uniforms.uTextureMatrix).toBeDefined();
+    expect(mat.uniforms.uHasReflection).toBeDefined();
+    expect(mat.uniforms.uExposure).toBeDefined();
     expect(mat.fragmentShader).toContain('uWakeDirs');
-    water.mesh.geometry.dispose();
-    mat.dispose();
+    expect(mat.fragmentShader).toContain('uReflectionMap');
+    water.dispose();
 
     // Verify frustum-first wake allocation at Salute & Bacino view omits ZERO visible moving craft
     const indexPath = join(repoRoot, 'public/models/index.json');
@@ -3183,6 +3187,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const mainSrc = readFileSync(join(repoRoot, 'src/app/main.ts'), 'utf8');
     expect(mainSrc, 'main.ts must never advance animSeconds while paused (R17)').not.toMatch(/else\s*\{\s*animSeconds\s*\+=/);
     expect(mainSrc, 'main.ts must never snap interpAlpha to 1 on pause (R17)').not.toMatch(/interpAlpha\s*=\s*speed\s*>\s*0\s*\?.*:\s*1/);
+    expect(mainSrc, 'main.ts must report true 1-per-rAF renderedFrames in renderInfo() instead of multi-pass renderer.info.render.frame (M0)').not.toMatch(/frame:\s*stage\.renderer\.info\.render\.frame/);
+    expect(mainSrc, 'main.ts must increment renderedFrames once per animation frame (M0)').toMatch(/renderedFrames\s*\+=\s*1/);
 
     // 8. R22 VesselLayer exact -pi heading wrap parity with MarineSim.sweptHullsOverlap (`angleDiff` maps -pi -> +pi)
     const testV = { ...salSim.marine.vessels[0], x: 0, y: 0, heading: 0, heaveM: 0, pitchRad: 0, rollRad: 0, wakeIntensity: 0, waterSpeedMs: 0 };

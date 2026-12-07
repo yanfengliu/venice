@@ -86,6 +86,14 @@ async function start(): Promise<void> {
   const birdsLayer = new BirdsLayer();
   stage.scene.add(world.group, streetLife.group, vesselLayer.group, peopleLayer.group, birdsLayer.group);
   stage.bindReflectiveMaterials(stage.scene);
+  stage.onResize((w, h) => world.resize(w, h));
+  const reflectionHidden: THREE.Object3D[] = [
+    ...stage.reflectionHidden,
+    ...world.reflectionHidden,
+    streetLife.group,
+    peopleLayer.group,
+    birdsLayer.group,
+  ];
 
   const [west, south, east, north] = layout.land.bounds;
   camera.area = { west: west + 150, south: south + 150, east: east - 150, north: north - 150 };
@@ -125,6 +133,9 @@ async function start(): Promise<void> {
   let owed = 0;
   let animSeconds = 0;
   let fpsSmoothed = 60;
+  let renderedFrames = 0;
+  let lastFrameCalls = 0;
+  let lastFrameTriangles = 0;
 
   const renderedSelectionPos = (sel: Selection): { x: number; y: number; h: number } | null => {
     if (sel.kind === 'vessel') return vesselLayer.renderedPositionOf(sel.id) ?? positionOfSelection(sim, sel);
@@ -343,9 +354,9 @@ async function start(): Promise<void> {
       return firstOpaqueOccluderDist(rc, pickOccluders, layout) === Infinity;
     },
     renderInfo: () => ({
-      frame: stage.renderer.info.render.frame,
-      calls: stage.renderer.info.render.calls,
-      triangles: stage.renderer.info.render.triangles,
+      frame: renderedFrames,
+      calls: lastFrameCalls,
+      triangles: lastFrameTriangles,
     }),
     renderedInstances: () => ({
       vessels: vesselLayer.renderedCount(),
@@ -442,8 +453,24 @@ async function start(): Promise<void> {
     peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha);
     streetLife.update(sim.tide.lagoonLevelM);
     birdsLayer.update(animSeconds, stage.day);
-    world.update(animSeconds, sim.tide, stage.sunDir, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
+    world.update(
+      animSeconds,
+      sim.tide,
+      stage.sunDir,
+      stage.day,
+      stage.golden,
+      stage.haze,
+      stage.fog.color,
+      stage.fog.density,
+      wakes,
+      stage.renderer.toneMappingExposure,
+    );
+    const reflStride = speed >= 15 ? 4 : 2;
+    const reflStats = world.renderReflection(stage.renderer, stage.scene, stage.camera, reflectionHidden, reflStride);
     stage.renderer.render(stage.scene, stage.camera);
+    renderedFrames += 1;
+    lastFrameCalls = reflStats.calls + stage.renderer.info.render.calls;
+    lastFrameTriangles = reflStats.triangles + stage.renderer.info.render.triangles;
 
     const underway = sim.marine.vessels.filter((b) => b.state === 'underway').length;
     const gdpK = (sim.economy.totalCityGdpEur() / 1000).toFixed(1);
