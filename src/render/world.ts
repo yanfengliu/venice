@@ -50,7 +50,7 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
 
   group.add(ground.group, buildings.group, bridges, props.group, water.mesh);
 
-  const reflectionHidden: THREE.Object3D[] = [...ground.reflectionHidden];
+  const reflectionHidden: THREE.Object3D[] = [...ground.reflectionHidden, ...buildings.reflectionHidden];
   const bridgeRails = bridges.getObjectByName('venice-bridge-rails');
   if (bridgeRails) reflectionHidden.push(bridgeRails);
   const lanternPosts = props.group.getObjectByName('venice-lantern-posts');

@@ -217,7 +217,7 @@ export class Stage {
     }
   }
 
-  /** Bind pre-baked Venetian Sky PMREM strictly to reflective MeshStandardMaterial hero meshes. */
+  /** Bind pre-baked Venetian Sky PMREM to reflective MeshStandardMaterial meshes (respecting skipEnvMap & envScale). */
   bindReflectiveMaterials(root: THREE.Object3D): void {
     const seen = new Set<THREE.MeshStandardMaterial>(this.reflectiveMats);
     const tex =
@@ -230,10 +230,11 @@ export class Stage {
       if (!(obj instanceof THREE.Mesh)) return;
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const m of mats) {
-        if (m instanceof THREE.MeshStandardMaterial && !seen.has(m)) {
+        if (m instanceof THREE.MeshStandardMaterial && !m.userData.skipEnvMap && !seen.has(m)) {
           seen.add(m);
+          const scale = typeof m.userData.envScale === 'number' ? m.userData.envScale : 1.0;
           m.envMap = tex;
-          m.envMapIntensity = 0.85;
+          m.envMapIntensity = 0.85 * scale;
           m.needsUpdate = true;
           this.reflectiveMats.push(m);
         }
@@ -272,8 +273,9 @@ export class Stage {
     const nextTex = nextEnv === 'night' ? this.envNight.texture : nextEnv === 'golden' ? this.envGolden.texture : this.envDay.texture;
     for (let i = 0; i < this.reflectiveMats.length; i += 1) {
       const m = this.reflectiveMats[i];
+      const scale = typeof m.userData.envScale === 'number' ? m.userData.envScale : 1.0;
       if (envChanged) m.envMap = nextTex;
-      m.envMapIntensity = envIntensity;
+      m.envMapIntensity = envIntensity * scale;
     }
 
     // Sky shader uniforms
@@ -320,7 +322,7 @@ export class Stage {
       spanChanged ||
       !(Math.abs(focusX - this.lastShadowX) < 1.5 && Math.abs(focusY - this.lastShadowY) < 1.5) ||
       !(Math.abs(sunKey - this.lastShadowSun) < 0.004) ||
-      this.shadowFrame % 20 === 0
+      this.shadowFrame % 30 === 0
     ) {
       this.renderer.shadowMap.needsUpdate = true;
       this.lastShadowX = focusX;

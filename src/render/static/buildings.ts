@@ -48,8 +48,10 @@ const ROOF_TONES: readonly RGB[] = [
 
 export interface BuildingsWorld {
   group: THREE.Group;
-  wallMaterial: THREE.MeshLambertMaterial;
-  ducaleMaterial: THREE.MeshLambertMaterial | null;
+  wallMaterial: THREE.MeshStandardMaterial;
+  ducaleMaterial: THREE.MeshStandardMaterial | null;
+  /** Decorative cornice trim mesh excluded from planar reflections to keep GPU frame rates high. */
+  reflectionHidden: THREE.Object3D[];
 }
 
 function polyBounds(poly: readonly number[]): {
@@ -423,7 +425,7 @@ function chimneyFitsFootprint(
   return true;
 }
 
-/** Extrude a flat polygon building footprint (outer ring + CW inner courtyard walls) with damp Istrian plinth & roof eave cornice. */
+/** Extrude a flat polygon building footprint (outer ring + CW inner courtyard walls) with damp Istrian plinth & sculpted 3D roof eave cornice. */
 function extrudeFootprint(
   b: BuildingData,
   builder: MeshBuilder,
@@ -432,21 +434,67 @@ function extrudeFootprint(
   color: RGB,
   textured: boolean,
   uPhase: number,
+  cornices?: MeshBuilder,
 ): void {
   const plinthH = Math.min(z0 + 1.5, z1);
-  const corniceH = textured && b.kind === 'palazzo' && z1 > plinthH + 2.4 ? 0.38 : 0;
+  const hasCornice = textured && (b.kind === 'palazzo' || b.kind === 'house') && z1 > plinthH + 2.4;
+  const corniceH = hasCornice ? (b.kind === 'palazzo' ? 0.40 : 0.28) : 0;
+  // Projecting 3D sculpted cornice ledge emitted on dedicated non-shadow/non-reflection trim mesh for all palazzi
+  const has3dCornice = Boolean(cornices) && hasCornice && b.kind === 'palazzo';
+  const corniceOut = has3dCornice ? 0.18 : 0;
   const wallTop = z1 - corniceH;
-  const wetTint = mixRgb(color, rgb(0x4c5347), 0.36);
+  const wetTint = mixRgb(color, rgb(0x4c5347), 0.32);
+  const istrianPlinth = textured && b.kind === 'palazzo' ? mixRgb(color, rgb(0xdad3c4), 0.34) : color;
   const istrianCornice = rgb(0xe4ddd0);
   // 512px facade atlas holds 6 bays (~16.5 m) horizontally x 4 storeys (~12.8 m) vertically
   const uvU = textured ? 1 / 16.5 : 0.14;
   const uvV = textured ? 1 / 12.8 : 0.14;
   const u0 = textured ? (uPhase * 0.1667) % 1 : 0;
 
-  const extrudeRing = (ring: readonly number[]): void => {
+  const extrudeRing = (ring: readonly number[], isOuter: boolean): void => {
     const n = ring.length;
+    const verts = n >> 1;
+    // Precompute mitered outward vertex offsets for watertight 3D sculpted roof eave cornices on outer walls
+    let offX: Float64Array | null = null;
+    let offY: Float64Array | null = null;
+    if (isOuter && corniceOut > 0 && verts >= 3) {
+      offX = new Float64Array(verts);
+      offY = new Float64Array(verts);
+      for (let vi = 0; vi < verts; vi += 1) {
+        const pi = (vi + verts - 1) % verts;
+        const ni = (vi + 1) % verts;
+        const px = ring[pi * 2];
+        const py = ring[pi * 2 + 1];
+        const cx = ring[vi * 2];
+        const cy = ring[vi * 2 + 1];
+        const nxPt = ring[ni * 2];
+        const nyPt = ring[ni * 2 + 1];
+        const l0 = Math.hypot(cx - px, cy - py) || 1;
+        const l1 = Math.hypot(nxPt - cx, nyPt - cy) || 1;
+        const n0x = (cy - py) / l0;
+        const n0y = -(cx - px) / l0;
+        const n1x = (nyPt - cy) / l1;
+        const n1y = -(nxPt - cx) / l1;
+        const mx = n0x + n1x;
+        const my = n0y + n1y;
+        const ml = Math.hypot(mx, my);
+        if (ml > 0.25) {
+          const ux = mx / ml;
+          const uy = my / ml;
+          const miter = Math.min(1.35, 1 / Math.max(0.5, ux * n1x + uy * n1y));
+          offX[vi] = ux * corniceOut * miter;
+          offY[vi] = uy * corniceOut * miter;
+        } else {
+          offX[vi] = n1x * corniceOut;
+          offY[vi] = n1y * corniceOut;
+        }
+      }
+    }
+
     for (let i = 0; i < n; i += 2) {
       const j = (i + 2) % n;
+      const vi = i >> 1;
+      const vj = j >> 1;
       const ax = ring[i];
       const ay = ring[i + 1];
       const bx = ring[j];
@@ -457,9 +505,10 @@ function extrudeFootprint(
       const dirShade = 0.90 + 0.10 * Math.abs((bx - ax) / len);
       const wallCol = tint(color, dirShade);
       const baseCol = tint(wetTint, dirShade);
+      const plinthTopCol = tint(istrianPlinth, dirShade);
       const u1 = u0 + len * uvU;
       // Ground-floor Istrian stone & damp waterline plinth (maps v = 0..0.05 stone stringcourse band)
-      builder.quad(ax, ay, z0 - 0.5, bx, by, z0 - 0.5, bx, by, plinthH, ax, ay, plinthH, baseCol, u0, 0, u1, textured ? 0.055 : 0.25, wallCol);
+      builder.quad(ax, ay, z0 - 0.5, bx, by, z0 - 0.5, bx, by, plinthH, ax, ay, plinthH, baseCol, u0, 0, u1, textured ? 0.055 : 0.25, plinthTopCol);
       if (wallTop > plinthH + 0.1) {
         builder.quad(
           ax,
@@ -482,36 +531,52 @@ function extrudeFootprint(
           tint(wallCol, 1.03),
         );
       }
-      // Crisp sunlit Istrian stone roof cornice band right below eaves (maps v = 0..0.05 pure stone trim)
+      // Sculpted 3D projecting Istrian stone roof cornice ledge (on separate non-shadow/non-reflection trim mesh)
       if (corniceH > 0) {
-        builder.quad(
-          ax,
-          ay,
-          wallTop,
-          bx,
-          by,
-          wallTop,
-          bx,
-          by,
-          z1,
-          ax,
-          ay,
-          z1,
-          tint(istrianCornice, dirShade),
-          0,
-          0,
-          len * 0.15,
-          0.04,
-          tint(istrianCornice, dirShade * 1.03),
-        );
+        if (offX && offY && cornices && len >= 2.5) {
+          const axO = ax + offX[vi];
+          const ayO = ay + offY[vi];
+          const bxO = bx + offX[vj];
+          const byO = by + offY[vj];
+          const soffitCol = tint(istrianCornice, dirShade * 0.60);
+          const faceCol = tint(istrianCornice, dirShade);
+          const topCol = tint(istrianCornice, 0.96);
+          // Flush backing strip on main wall keeps reflections & shadow-map hulls watertight
+          builder.quad(ax, ay, wallTop, bx, by, wallTop, bx, by, z1, ax, ay, z1, faceCol, 0, 0, len * 0.15, 0.04, tint(faceCol, 1.03));
+          // Projecting 3D stone ledge on dedicated trim mesh (zero shadow-map or reflection-pass overhead!)
+          cornices.quad(ax, ay, wallTop, bx, by, wallTop, bxO, byO, wallTop, axO, ayO, wallTop, soffitCol, 0, 0, len * 0.15, 0.03);
+          cornices.quad(axO, ayO, wallTop, bxO, byO, wallTop, bxO, byO, z1, axO, ayO, z1, faceCol, 0, 0, len * 0.15, 0.04, tint(faceCol, 1.05));
+          cornices.quad(ax, ay, z1, axO, ayO, z1, bxO, byO, z1, bx, by, z1, topCol, 0, 0, len * 0.15, 0.03);
+        } else {
+          builder.quad(
+            ax,
+            ay,
+            wallTop,
+            bx,
+            by,
+            wallTop,
+            bx,
+            by,
+            z1,
+            ax,
+            ay,
+            z1,
+            tint(istrianCornice, dirShade),
+            0,
+            0,
+            len * 0.15,
+            0.04,
+            tint(istrianCornice, dirShade * 1.03),
+          );
+        }
       }
     }
   };
 
-  extrudeRing(b.poly);
+  extrudeRing(b.poly, true);
   if (b.holes) {
     for (let h = 0; h < b.holes.length; h += 1) {
-      extrudeRing(b.holes[h]);
+      extrudeRing(b.holes[h], false);
     }
   }
 }
@@ -521,6 +586,7 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
   group.name = 'venice-buildings';
 
   const walls = new MeshBuilder();
+  const cornices = new MeshBuilder();
   const roofs = new MeshBuilder();
   const stone = new MeshBuilder();
   const domes = new MeshBuilder();
@@ -542,7 +608,7 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     const color = tint(baseTone, jitter);
     const topZ = baseZ + b.h;
     const useWindowFacade = b.kind !== 'campanile' && b.kind !== 'warehouse';
-    extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, color, useWindowFacade, idx);
+    extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, color, useWindowFacade, idx, useWindowFacade ? cornices : undefined);
 
     // Roof silhouette with building-aligned UVs (ZERO diagonal world-axis graph paper!)
     const hasHoles = Boolean(b.holes && b.holes.length > 0);
@@ -677,34 +743,61 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
 
   const facadePbr = venetianFacadeTextures();
   const wallMaterial = enhanceVeniceMaterial(
-    new THREE.MeshLambertMaterial({
+    new THREE.MeshStandardMaterial({
       vertexColors: true,
       map: facadePbr.map,
+      normalMap: facadePbr.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: facadePbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
       emissive: new THREE.Color(0xffbe68),
       emissiveMap: facadePbr.emissiveMap,
       emissiveIntensity: 0,
     }),
-    { macroStrength: 0.26, groundAo: true, hueDrift: 0.06, key: 'buildings-facades' },
+    { macroStrength: 0.24, groundAo: true, verticalStreaks: true, hueDrift: 0.06, key: 'buildings-facades-pbr' },
   );
+  wallMaterial.userData.skipEnvMap = true;
 
-  const wallMesh = new THREE.Mesh(walls.build(), wallMaterial);
+  const wallMesh = new THREE.Mesh(walls.build(true), wallMaterial);
   wallMesh.castShadow = true;
   wallMesh.receiveShadow = true;
   wallMesh.renderOrder = 6;
   wallMesh.name = 'venice-facades';
   group.add(wallMesh);
 
+  const reflectionHidden: THREE.Object3D[] = [];
+  if (cornices.count > 0) {
+    const corniceMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.72,
+      metalness: 0.0,
+    });
+    corniceMat.userData.skipEnvMap = true;
+    const corniceMesh = new THREE.Mesh(cornices.build(), corniceMat);
+    corniceMesh.castShadow = false;
+    corniceMesh.receiveShadow = true;
+    corniceMesh.renderOrder = 6;
+    corniceMesh.name = 'venice-cornices';
+    group.add(corniceMesh);
+    reflectionHidden.push(corniceMesh);
+  }
+
   const roofPbr = roofTileTexture();
-  const roofMesh = new THREE.Mesh(
-    roofs.build(),
-    enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
-        vertexColors: true,
-        map: roofPbr.map,
-      }),
-      { macroStrength: 0.30, hueDrift: 0.06, key: 'buildings-roofs' },
-    ),
+  const roofMat = enhanceVeniceMaterial(
+    new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: roofPbr.map,
+      normalMap: roofPbr.normalMap,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      roughnessMap: roofPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+    }),
+    { macroStrength: 0.28, hueDrift: 0.06, key: 'buildings-roofs-pbr' },
   );
+  roofMat.userData.skipEnvMap = true;
+  const roofMesh = new THREE.Mesh(roofs.build(true), roofMat);
   roofMesh.castShadow = true;
   roofMesh.receiveShadow = true;
   roofMesh.renderOrder = 6;
@@ -712,16 +805,20 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
   group.add(roofMesh);
 
   const stonePbr = istrianStoneTextures();
-  const stoneMesh = new THREE.Mesh(
-    stone.build(),
-    enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
-        vertexColors: true,
-        map: stonePbr.map,
-      }),
-      { macroStrength: 0.22, groundAo: true, hueDrift: 0.04, key: 'buildings-stone' },
-    ),
+  const stoneMat = enhanceVeniceMaterial(
+    new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: stonePbr.map,
+      normalMap: stonePbr.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: stonePbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+    }),
+    { macroStrength: 0.20, groundAo: true, hueDrift: 0.04, key: 'buildings-stone-pbr' },
   );
+  stoneMat.userData.skipEnvMap = true;
+  const stoneMesh = new THREE.Mesh(stone.build(true), stoneMat);
   stoneMesh.castShadow = true;
   stoneMesh.receiveShadow = true;
   stoneMesh.renderOrder = 6;
@@ -729,22 +826,22 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
   group.add(stoneMesh);
 
   if (domes.count > 0) {
-      const domePbr = leadDomeTextures();
-      const domeMesh = new THREE.Mesh(
-        domes.build(),
-        enhanceVeniceMaterial(
-          new THREE.MeshStandardMaterial({
-            vertexColors: true,
-            map: domePbr.map,
-            normalMap: domePbr.normalMap,
-            normalScale: new THREE.Vector2(0.85, 0.85),
-            roughnessMap: domePbr.roughnessMap,
-            roughness: 1.0,
-            metalness: 0.48,
-          }),
-          { macroStrength: 0.16, hueDrift: 0.03, key: 'buildings-domes' },
-        ),
-      );
+    const domePbr = leadDomeTextures();
+    const domeMesh = new THREE.Mesh(
+      domes.build(true),
+      enhanceVeniceMaterial(
+        new THREE.MeshStandardMaterial({
+          vertexColors: true,
+          map: domePbr.map,
+          normalMap: domePbr.normalMap,
+          normalScale: new THREE.Vector2(0.85, 0.85),
+          roughnessMap: domePbr.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.48,
+        }),
+        { macroStrength: 0.16, hueDrift: 0.03, key: 'buildings-domes-pbr' },
+      ),
+    );
     domeMesh.castShadow = true;
     domeMesh.receiveShadow = true;
     domeMesh.renderOrder = 6;
@@ -752,20 +849,26 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     group.add(domeMesh);
   }
 
-  let ducaleMaterial: THREE.MeshLambertMaterial | null = null;
+  let ducaleMaterial: THREE.MeshStandardMaterial | null = null;
   if (ducale.count > 0) {
     const ducaleTex = palazzoDucaleTexture();
     ducaleMaterial = enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
+      new THREE.MeshStandardMaterial({
         vertexColors: true,
         map: ducaleTex.map,
+        normalMap: ducaleTex.normalMap,
+        normalScale: new THREE.Vector2(0.95, 0.95),
+        roughnessMap: ducaleTex.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.0,
         emissive: new THREE.Color(0xffc988),
         emissiveMap: ducaleTex.map,
         emissiveIntensity: 0,
       }),
-      { macroStrength: 0.12, groundAo: true, hueDrift: 0.02, key: 'buildings-ducale' },
+      { macroStrength: 0.12, groundAo: true, hueDrift: 0.02, key: 'buildings-ducale-pbr' },
     );
-    const ducaleMesh = new THREE.Mesh(ducale.build(), ducaleMaterial);
+    ducaleMaterial.userData.envScale = 0.48;
+    const ducaleMesh = new THREE.Mesh(ducale.build(true), ducaleMaterial);
     ducaleMesh.castShadow = true;
     ducaleMesh.receiveShadow = true;
     ducaleMesh.renderOrder = 6;
@@ -773,5 +876,5 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     group.add(ducaleMesh);
   }
 
-  return { group, wallMaterial, ducaleMaterial };
+  return { group, wallMaterial, ducaleMaterial, reflectionHidden };
 }

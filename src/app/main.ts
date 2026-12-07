@@ -465,7 +465,7 @@ async function start(): Promise<void> {
       wakes,
       stage.renderer.toneMappingExposure,
     );
-    const reflStride = speed >= 15 ? 4 : 2;
+    const reflStride = 4;
     const reflStats = world.renderReflection(stage.renderer, stage.scene, stage.camera, reflectionHidden, reflStride);
     stage.renderer.render(stage.scene, stage.camera);
     renderedFrames += 1;

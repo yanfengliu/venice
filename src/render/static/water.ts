@@ -409,8 +409,8 @@ export function createWaterLayer(): WaterLayer {
   const buckets: WakeEmitter[][] = [[], [], [], []];
 
   // Half-resolution linear HDR planar reflection target (flat ground/stencil slabs hidden in reflection pass)
-  let rtWidth = 768;
-  let rtHeight = 432;
+  let rtWidth = 640;
+  let rtHeight = 360;
   const reflectionRT = new THREE.WebGLRenderTarget(rtWidth, rtHeight, {
     type: THREE.HalfFloatType,
     minFilter: THREE.LinearFilter,
@@ -478,8 +478,8 @@ export function createWaterLayer(): WaterLayer {
   mesh.name = 'venice-lagoon-water';
 
   const syncTargetSize = (w: number, h: number): void => {
-    const nextW = Math.max(256, Math.min(896, Math.round(w * 0.45)));
-    const nextH = Math.max(144, Math.min(504, Math.round(h * 0.45)));
+    const nextW = Math.max(256, Math.min(640, Math.round(w * 0.36)));
+    const nextH = Math.max(144, Math.min(360, Math.round(h * 0.36)));
     if (nextW !== rtWidth || nextH !== rtHeight) {
       rtWidth = nextW;
       rtHeight = nextH;

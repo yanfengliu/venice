@@ -79,7 +79,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     // F14: venice-surfaces must NOT use negative polygonOffset that pushes dry Piazza paving in front of +87 cm flood water
     const surfMesh = ground.group.getObjectByName('venice-surfaces') as THREE.Mesh;
     expect(surfMesh).toBeDefined();
-    expect((surfMesh.material as THREE.MeshLambertMaterial).polygonOffset).toBe(false);
+    expect((surfMesh.material as THREE.MeshStandardMaterial).polygonOffset).toBe(false);
     // Round 9 Finding 8: dense raycast across the entire mapped OSM Piazza San Marco ring (excluding buildings & cutouts)
     // must flood cleanly at +0.87 m (0 dry paving hits >= 0.87 m), and 0 marble inlay triangles may sit above +0.85 m,
     // under any building footprint, or inside any canal cutout!
@@ -1522,7 +1522,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     // Distant-view ground depth parity: island slab uses zero artificial polygonOffset so water never bleeds through dry paving
     const gnd = buildGround(layout.land, layout.canals);
     const islMesh = gnd.group.getObjectByName('venice-islands') as THREE.Mesh;
-    expect((islMesh.material as THREE.MeshLambertMaterial).polygonOffset).toBe(false);
+    expect((islMesh.material as THREE.MeshStandardMaterial).polygonOffset).toBe(false);
     // F41: EVERY walking edge stays 100% outside the Float32 rendered `canal-stencil-mask` unless covered by a bridge deck!
     const maskMesh = gnd.group.getObjectByName('canal-stencil-mask') as THREE.Mesh;
     const mPos = maskMesh.geometry.getAttribute('position');
@@ -3008,7 +3008,31 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const piersMesh = gndCheck.group.getObjectByName('venice-timber-piers') as THREE.Mesh;
     const embMesh = gndCheck.group.getObjectByName('venice-embankments') as THREE.Mesh;
     expect(piersMesh, 'dedicated venice-timber-piers 3D mesh exists (R17)').toBeDefined();
-    expect((piersMesh.material as THREE.MeshLambertMaterial).map).not.toBe((embMesh.material as THREE.MeshLambertMaterial).map);
+    expect((piersMesh.material as THREE.MeshStandardMaterial).map).not.toBe((embMesh.material as THREE.MeshStandardMaterial).map);
+    // Work Unit 1 M1: verify full PBR normalMap + roughnessMap wiring on facades, roofs, stone, Ducale, bridges & ground
+    const pbrWorld = buildStaticWorld(layout);
+    for (const name of [
+      'venice-facades',
+      'venice-roofs',
+      'venice-landmarks-and-stone',
+      'venice-palazzo-ducale',
+      'venice-bridges',
+      'venice-bridge-roofs',
+      'venice-islands',
+      'venice-surfaces',
+      'venice-parks',
+      'venice-embankments',
+      'venice-timber-piers',
+      'acqua-alta-passerelle',
+    ]) {
+      const msh = pbrWorld.group.getObjectByName(name) as THREE.Mesh | undefined;
+      expect(msh, `PBR mesh ${name} exists`).toBeDefined();
+      const mat = msh!.material as THREE.MeshStandardMaterial;
+      expect(mat, `PBR mesh ${name} uses MeshStandardMaterial`).toBeInstanceOf(THREE.MeshStandardMaterial);
+      expect(mat.normalMap, `PBR mesh ${name} has normalMap`).toBeTruthy();
+      expect(mat.roughnessMap, `PBR mesh ${name} has roughnessMap`).toBeTruthy();
+    }
+    pbrWorld.dispose();
     piersMesh.geometry.computeBoundingBox();
     const pBB = piersMesh.geometry.boundingBox!;
     expect(pBB.min.y, 'timber pier oak pilings extend below lagoon waterline (<= -1.5 m, R17)').toBeLessThanOrEqual(-1.5);

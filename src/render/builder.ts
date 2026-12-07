@@ -248,12 +248,100 @@ export class MeshBuilder {
     }
   }
 
-  build(): THREE.BufferGeometry {
+  build(withTangents = false): THREE.BufferGeometry {
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
     geom.setAttribute('normal', new THREE.Float32BufferAttribute(this.nor, 3));
     geom.setAttribute('uv', new THREE.Float32BufferAttribute(this.uv, 2));
     geom.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
+    if (withTangents) {
+      const vCount = this.pos.length / 3;
+      const tan = new Float32Array(vCount * 4);
+      const pos = this.pos;
+      const nor = this.nor;
+      const uv = this.uv;
+      for (let v = 0; v < vCount; v += 3) {
+        const p0 = v * 3;
+        const p1 = p0 + 3;
+        const p2 = p0 + 6;
+        const e1x = pos[p1] - pos[p0];
+        const e1y = pos[p1 + 1] - pos[p0 + 1];
+        const e1z = pos[p1 + 2] - pos[p0 + 2];
+        const e2x = pos[p2] - pos[p0];
+        const e2y = pos[p2 + 1] - pos[p0 + 1];
+        const e2z = pos[p2 + 2] - pos[p0 + 2];
+        const u0 = v * 2;
+        const du1 = uv[u0 + 2] - uv[u0];
+        const dv1 = uv[u0 + 3] - uv[u0 + 1];
+        const du2 = uv[u0 + 4] - uv[u0];
+        const dv2 = uv[u0 + 5] - uv[u0 + 1];
+        const det = du1 * dv2 - du2 * dv1;
+        let tx = 1;
+        let ty = 0;
+        let tz = 0;
+        let bx = 0;
+        let by = 1;
+        let bz = 0;
+        const valid = Math.abs(det) > 1e-10;
+        if (valid) {
+          const inv = 1 / det;
+          tx = (e1x * dv2 - e2x * dv1) * inv;
+          ty = (e1y * dv2 - e2y * dv1) * inv;
+          tz = (e1z * dv2 - e2z * dv1) * inv;
+          bx = (e2x * du1 - e1x * du2) * inv;
+          by = (e2y * du1 - e1y * du2) * inv;
+          bz = (e2z * du1 - e1z * du2) * inv;
+        }
+        for (let k = 0; k < 3; k += 1) {
+          const vi = v + k;
+          const ni = vi * 3;
+          const nx = nor[ni];
+          const ny = nor[ni + 1];
+          const nz = nor[ni + 2];
+          let otx: number;
+          let oty: number;
+          let otz: number;
+          let w = 1;
+          if (valid) {
+            const ndt = nx * tx + ny * ty + nz * tz;
+            otx = tx - nx * ndt;
+            oty = ty - ny * ndt;
+            otz = tz - nz * ndt;
+            const tl = Math.hypot(otx, oty, otz);
+            if (tl > 1e-8) {
+              otx /= tl;
+              oty /= tl;
+              otz /= tl;
+              const cx = ny * otz - nz * oty;
+              const cy = nz * otx - nx * otz;
+              const cz = nx * oty - ny * otx;
+              w = cx * bx + cy * by + cz * bz < 0 ? -1 : 1;
+            } else {
+              otx = Math.abs(ny) < 0.9 ? 0 : 1;
+              oty = Math.abs(ny) < 0.9 ? 1 : 0;
+              otz = 0;
+            }
+          } else {
+            // Orthogonal fallback when triangle UVs are degenerate
+            const rx = Math.abs(ny) < 0.9 ? 0 : 1;
+            const ry = Math.abs(ny) < 0.9 ? 1 : 0;
+            otx = ny * 0 - nz * ry;
+            oty = nz * rx - nx * 0;
+            otz = nx * ry - ny * rx;
+            const tl = Math.hypot(otx, oty, otz) || 1;
+            otx /= tl;
+            oty /= tl;
+            otz /= tl;
+          }
+          const ti = vi * 4;
+          tan[ti] = otx;
+          tan[ti + 1] = oty;
+          tan[ti + 2] = otz;
+          tan[ti + 3] = w;
+        }
+      }
+      geom.setAttribute('tangent', new THREE.Float32BufferAttribute(tan, 4));
+    }
     geom.computeBoundingSphere();
     return geom;
   }

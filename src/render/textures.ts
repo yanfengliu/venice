@@ -60,7 +60,7 @@ function makeDataTexture(data: Uint8Array, size: number, srgb: boolean): THREE.D
   tex.magFilter = THREE.LinearFilter;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.generateMipmaps = true;
-  tex.anisotropy = srgb ? 4 : 1;
+  tex.anisotropy = 4;
   tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.needsUpdate = true;
   return tex;
@@ -333,22 +333,25 @@ export function venetianFacadeTextures(): PbrTextureSet {
           Math.abs(ly - (winBot + 24)) < 1.5 ||
           Math.abs(ly - (winBot + 48)) < 1.5 ||
           (spec.gothic && Math.abs(ly - winRectTop) < 1.8);
+        // Subtle architectural shadow reveal right inside the top and left jamb of the recessed window opening
+        const revealShadow =
+          ly > winRectTop - 3 || dx < -(winHalfW - 2.6) ? 0.62 : 1.0;
         if (isMullion) {
-          R = 216;
-          G = 210;
-          B = 198;
-          hVal = 0.44;
-          rg = 0.68;
+          R = 216 * revealShadow;
+          G = 210 * revealShadow;
+          B = 198 * revealShadow;
+          hVal = 0.42;
+          rg = 0.64;
         } else {
           // Subtle sky reflection gradient near top of pane + warm shadowed interior room below
-          const topSky = Math.max(0, relY - 0.25) * 0.65;
-          const roomDepth = 0.65 + 0.35 * (1 - relX * relX);
+          const topSky = Math.max(0, relY - 0.22) * 0.72;
+          const roomDepth = (0.62 + 0.38 * (1 - relX * relX)) * revealShadow;
           const curtain = relX > 0.58 && relY > spec.blindLevel ? 0.38 : 0.0;
-          R = (38 + topSky * 58 + curtain * 92) * roomDepth;
-          G = (52 + topSky * 76 + curtain * 84) * roomDepth;
-          B = (66 + topSky * 98 + curtain * 70) * roomDepth;
-          hVal = 0.14;
-          rg = 0.14; // Glossy glass catches real Venetian sky PMREM reflections!
+          R = (34 + topSky * 62 + curtain * 92) * roomDepth;
+          G = (48 + topSky * 80 + curtain * 84) * roomDepth;
+          B = (64 + topSky * 104 + curtain * 70) * roomDepth;
+          hVal = 0.08;
+          rg = 0.09; // Glossy glass catches real Venetian sky PMREM reflections!
 
           if (spec.lit) {
             // Soft warm incandescent gradient inside the room (never harsh flat yellow rectangles)
@@ -437,6 +440,8 @@ export function venetianFacadeTextures(): PbrTextureSet {
 
   cachedFacade = {
     map: makeDataTexture(albedo, S, true),
+    normalMap: heightToNormal(height, S, 2.8),
+    roughnessMap: makeDataTexture(rough, S, false),
     specularMap: makeDataTexture(spec, S, false),
     emissiveMap: makeDataTexture(emissive, S, true),
   };
@@ -520,6 +525,8 @@ export function roofTileTexture(): PbrTextureSet {
 
   cachedRoof = {
     map: makeDataTexture(albedo, S, true),
+    normalMap: heightToNormal(height, S, 3.4),
+    roughnessMap: makeDataTexture(rough, S, false),
   };
   return cachedRoof;
 }
@@ -593,6 +600,8 @@ export function pavingTexture(): PbrTextureSet {
 
   cachedPaving = {
     map: makeDataTexture(albedo, S, true),
+    normalMap: heightToNormal(height, S, 2.8),
+    roughnessMap: makeDataTexture(rough, S, false),
   };
   return cachedPaving;
 }
@@ -656,6 +665,8 @@ export function istrianStoneTextures(): PbrTextureSet {
 
   cachedStone = {
     map: makeDataTexture(albedo, S, true),
+    normalMap: heightToNormal(height, S, 2.5),
+    roughnessMap: makeDataTexture(rough, S, false),
   };
   return cachedStone;
 }
@@ -738,6 +749,8 @@ export function embankmentTextures(): PbrTextureSet {
 
   cachedEmbankment = {
     map: makeDataTexture(albedo, S, true),
+    normalMap: heightToNormal(height, S, 2.8),
+    roughnessMap: makeDataTexture(rough, S, false),
   };
   return cachedEmbankment;
 }
@@ -775,6 +788,8 @@ export function parkGroundTextures(): PbrTextureSet {
 
   cachedPark = {
     map: makeDataTexture(albedo, S, true),
+    normalMap: heightToNormal(height, S, 1.8),
+    roughnessMap: makeDataTexture(rough, S, false),
   };
   return cachedPark;
 }
@@ -821,22 +836,26 @@ export function leadDomeTextures(): PbrTextureSet {
 }
 
 /**
- * 256x256 Palazzo Ducale bespoke Venetian Gothic facade texture:
+ * 512x512 Palazzo Ducale bespoke Venetian Gothic facade PBR texture:
  * lower ground-floor pointed-arch colonnade + middle quatrefoil Istrian loggia + upper
- * pale-rose & ivory Verona marble diamond diaper pattern (losanghe) with Gothic balconies!
+ * pale-rose & ivory Verona marble diamond diaper pattern (losanghe) with glossy Gothic windows!
  */
 export function palazzoDucaleTexture(): PbrTextureSet {
   if (cachedDucale) return cachedDucale;
-  const S = 256;
+  const S = 512;
   const albedo = new Uint8Array(S * S * 4);
+  const rough = new Uint8Array(S * S * 4);
+  const height = new Float32Array(S * S);
   for (let py = 0; py < S; py += 1) {
     const v = py / S; // 0 = ground colonnade, 0.24..0.46 = upper loggia, 0.46..1.0 = Verona diamond wall
     for (let px = 0; px < S; px += 1) {
       const u = px / S;
-      const grit = (tileNoise(u, v, 32, 32, 881) - 0.5) * 14;
+      const grit = (tileNoise(u, v, 48, 48, 881) - 0.5) * 14;
       let R = 232;
       let G = 226;
       let B = 214;
+      let rg = 0.72;
+      let hVal = 0.72;
 
       if (v < 0.24) {
         // Ground-floor monumental Istrian stone Gothic colonnade (4 wide pointed arches per tile)
@@ -845,14 +864,18 @@ export function palazzoDucaleTexture(): PbrTextureSet {
         const archTop = v < 0.14 ? 0.72 : Math.max(0, 0.72 * Math.sqrt(Math.max(0, 1 - Math.pow((v - 0.14) / 0.085, 2))));
         if (dx < archTop && v > 0.01) {
           // Deep shaded Gothic portico interior
-          R = 56;
-          G = 50;
-          B = 46;
+          R = 48;
+          G = 43;
+          B = 40;
+          rg = 0.92;
+          hVal = 0.12;
         } else {
-          const shade = dx > 0.82 ? 1.03 : 0.94;
+          const shade = dx > 0.82 ? 1.04 : 0.94;
           R = (232 + grit) * shade;
           G = (226 + grit) * shade;
           B = (214 + grit) * shade;
+          rg = 0.66;
+          hVal = dx > 0.82 ? 0.90 : 0.78;
         }
       } else if (v < 0.48) {
         // Middle Istrian marble Gothic loggia (8 slender arches + quatrefoil medallions above)
@@ -861,29 +884,43 @@ export function palazzoDucaleTexture(): PbrTextureSet {
           R = 238 + grit;
           G = 232 + grit;
           B = 220 + grit;
+          rg = 0.64;
+          hVal = 0.92;
         } else {
           const bay = (u * 8) % 1;
           const dx = Math.abs(bay - 0.5) * 2;
           const inQuat = v > 0.375 && Math.hypot(dx * 0.6, (v - 0.41) / 0.032) < 0.55;
           const inArch = v <= 0.375 && dx < 0.66;
           if (inArch || inQuat) {
-            R = 50;
-            G = 46;
-            B = 44;
+            R = 44;
+            G = 40;
+            B = 38;
+            rg = 0.92;
+            hVal = 0.14;
           } else {
             R = 236 + grit;
             G = 230 + grit;
             B = 218 + grit;
+            rg = 0.66;
+            hVal = 0.84;
           }
         }
       } else {
         // Upper iconic pink-and-white Verona marble diamond diaper pattern (losanghe) + 2 tall Gothic windows!
-        const dA = Math.floor((u * 16 + v * 16) + 100);
-        const dB = Math.floor((u * 16 - v * 16) + 100);
+        const pA = (u * 16 + v * 16) + 100;
+        const pB = (u * 16 - v * 16) + 100;
+        const dA = Math.floor(pA);
+        const dB = Math.floor(pB);
+        const fA = Math.min(pA - dA, 1 - (pA - dA));
+        const fB = Math.min(pB - dB, 1 - (pB - dB));
+        const seam = Math.min(fA, fB) < 0.045;
         const isRose = ((dA + dB) & 1) === 0;
-        R = (isRose ? 228 : 242) + grit;
-        G = (isRose ? 186 : 236) + grit;
-        B = (isRose ? 174 : 224) + grit;
+        const seamMul = seam ? 0.88 : 1.0;
+        R = ((isRose ? 228 : 242) + grit) * seamMul;
+        G = ((isRose ? 186 : 236) + grit) * seamMul;
+        B = ((isRose ? 174 : 224) + grit) * seamMul;
+        rg = seam ? 0.82 : 0.54; // Polished Verona marble sheen!
+        hVal = seam ? 0.54 : isRose ? 0.72 : 0.76;
 
         // Two tall pointed Gothic windows per tile
         const wBay = (u * 2) % 1;
@@ -896,13 +933,17 @@ export function palazzoDucaleTexture(): PbrTextureSet {
           ((v >= 0.56 && v <= 0.81 && wdx < 0.11) ||
             (v > 0.80 && v <= 0.89 && Math.hypot(wdx / 0.11, (v - 0.80) / 0.09) < 1.0));
         if (inWin) {
-          R = 46;
-          G = 58;
+          R = 42;
+          G = 56;
           B = 68;
+          rg = 0.10;
+          hVal = 0.12;
         } else if (inFrame) {
           R = 240 + grit;
           G = 235 + grit;
           B = 224 + grit;
+          rg = 0.62;
+          hVal = 0.90;
         }
       }
 
@@ -911,9 +952,19 @@ export function palazzoDucaleTexture(): PbrTextureSet {
       albedo[idx + 1] = clampByte(G);
       albedo[idx + 2] = clampByte(B);
       albedo[idx + 3] = 255;
+      const rByte = clampByte(rg * 255);
+      rough[idx] = rByte;
+      rough[idx + 1] = rByte;
+      rough[idx + 2] = rByte;
+      rough[idx + 3] = 255;
+      height[py * S + px] = hVal;
     }
   }
-  cachedDucale = { map: makeDataTexture(albedo, S, true) };
+  cachedDucale = {
+    map: makeDataTexture(albedo, S, true),
+    normalMap: heightToNormal(height, S, 2.8),
+    roughnessMap: makeDataTexture(rough, S, false),
+  };
   return cachedDucale;
 }
 
@@ -978,8 +1029,12 @@ export function timberDeckTextures(): PbrTextureSet {
 export interface VeniceWeatheringOptions {
   /** Strength of world-space macro organic weathering (breaks any texture tile repetition). */
   macroStrength: number;
-  /** Apply Venetian ground-contact AO + canal dampness darkening along lower walls (y = 0.6..3.8 m). */
+  /** Apply crisp per-pixel Venetian waterline algae patina & ground-contact AO along lower walls (y = 0..3.6 m). */
   groundAo?: boolean;
+  /** Subtle vertical rain-streak stucco aging on vertical Venetian facades. */
+  verticalStreaks?: boolean;
+  /** Subtle damp-stone gloss & darkening on low-elevation paving near canal tide level. */
+  pavingWet?: boolean;
   /** Subtle warm/cool architectural pigment drift across large expanses. */
   hueDrift?: number;
   /** Unique shader cache key suffix. */
@@ -987,29 +1042,54 @@ export interface VeniceWeatheringOptions {
 }
 
 /**
- * Inject world-space non-periodic macro weathering, subtle warm/cool limewash patina and Venetian
- * ground-contact AO into any Lambert/Phong/Standard material — evaluated in the VERTEX shader so
- * huge roofs, long palazzi and wide piazzas lose all tile repetition with virtually ZERO GPU cost!
+ * Inject crisp per-pixel world-space Venetian weathering (non-periodic stucco/stone mottling,
+ * undulating waterline algae tide-mark & wet-stone gloss, vertical rain patina, and ground-contact AO)
+ * into any PBR/Lambert material using pure ALU world-space noise with zero extra texture taps.
  */
 export function enhanceVeniceMaterial<
   T extends THREE.MeshStandardMaterial | THREE.MeshPhongMaterial | THREE.MeshLambertMaterial,
 >(material: T, opts: VeniceWeatheringOptions): T {
   const macro = opts.macroStrength.toFixed(3);
   const drift = (opts.hueDrift ?? 0.04).toFixed(3);
-  const aoCode = opts.groundAo
+  const isPbr = material instanceof THREE.MeshStandardMaterial;
+
+  const groundAoCode = opts.groundAo
     ? `
-      float vHAbove = max(0.0, vWPos.y - 0.85);
-      float vBaseAo = mix(0.68, 1.0, smoothstep(0.0, 3.6, vHAbove));
-      float vDamp = 1.0 - smoothstep(0.0, 1.85, vHAbove);
-      vVeniceMod = mix(vVeniceMod * vBaseAo, vVeniceMod * vec3(0.56, 0.62, 0.54), vDamp * 0.34);
+      if (vVeniceWPos.y < 3.8) {
+        float wBandNoise = veniceNoise(vVeniceWPos.xz * 0.38 + vec2(4.1, -9.3));
+        float wHeight = vVeniceWPos.y - (0.62 + (wBandNoise - 0.5) * 0.42);
+        float wAlgae = 1.0 - smoothstep(-0.15, 0.92, wHeight);
+        float wDamp = 1.0 - smoothstep(0.0, 2.35, max(0.0, vVeniceWPos.y - 0.72));
+        float wBaseAo = mix(0.72, 1.0, smoothstep(0.0, 3.4, max(0.0, vVeniceWPos.y - 0.85)));
+        vec3 algaeTint = vec3(0.38, 0.49, 0.36);
+        diffuseColor.rgb = mix(diffuseColor.rgb * wBaseAo, diffuseColor.rgb * algaeTint, wAlgae * 0.62);
+        diffuseColor.rgb *= mix(1.0, 0.84, wDamp * 0.45);
+        veniceWet = max(veniceWet, wAlgae * 0.85 + wDamp * 0.25);
+      }
     `
     : '';
-  material.onBeforeCompile = (shader) => {
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-varying vec3 vVeniceMod;
+
+  const streakCode = opts.verticalStreaks
+    ? `
+      float wStreak = veniceNoise(vec2(vVeniceWPos.x * 0.46 + vVeniceWPos.z * 0.46, vVeniceWPos.y * 0.095));
+      diffuseColor.rgb *= (0.91 + 0.16 * wStreak);
+    `
+    : '';
+
+  const pavingCode = opts.pavingWet
+    ? `
+      if (vVeniceWPos.y < 1.20) {
+        float wPaveFine = veniceNoise(vVeniceWPos.xz * 0.26 + vec2(-7.3, 11.4));
+        float wLowDamp = (1.0 - smoothstep(0.84, 1.18, vVeniceWPos.y)) * (0.45 + 0.55 * wPaveFine);
+        diffuseColor.rgb *= mix(1.0, 0.88, wLowDamp * 0.45);
+        veniceWet = max(veniceWet, wLowDamp * 0.35);
+      }
+    `
+    : '';
+
+  const needFragNoise = Boolean(opts.groundAo || opts.verticalStreaks || opts.pavingWet);
+  const fragNoiseHelpers = needFragNoise
+    ? `
 float veniceHash(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
@@ -1024,21 +1104,64 @@ float veniceNoise(vec2 p) {
     mix(veniceHash(i + vec2(0.0, 1.0)), veniceHash(i + vec2(1.0, 1.0)), u.x),
     u.y
   );
+}`
+    : '';
+
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vVeniceWPos;
+varying vec3 vVeniceMacro;
+float veniceVHash(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float veniceVNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(veniceVHash(i), veniceVHash(i + vec2(1.0, 0.0)), u.x),
+    mix(veniceVHash(i + vec2(0.0, 1.0)), veniceVHash(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
 }`,
       )
       .replace(
         '#include <project_vertex>',
         `#include <project_vertex>
-      vec3 vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
-      float vN1 = veniceNoise(vWPos.xz * 0.042 + vec2(13.7, -5.2));
-      float vMacro = vN1 - 0.5;
-      vVeniceMod = vec3(1.0 + vMacro * ${macro}) * vec3(1.0 + vMacro * ${drift}, 1.0, 1.0 - vMacro * ${drift});
-      ${aoCode}`,
+      vVeniceWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+      float vMacro = veniceVNoise(vVeniceWPos.xz * 0.045 + vec2(13.7, -5.2)) - 0.5;
+      vVeniceMacro = vec3(1.0 + vMacro * ${macro}) * vec3(1.0 + vMacro * ${drift}, 1.0, 1.0 - vMacro * ${drift});`,
       );
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vVeniceMod;')
-      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= vVeniceMod;');
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vVeniceWPos;
+varying vec3 vVeniceMacro;
+${fragNoiseHelpers}`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+      float veniceWet = 0.0;
+      diffuseColor.rgb *= vVeniceMacro;
+      ${groundAoCode}
+      ${streakCode}
+      ${pavingCode}`,
+      );
+    if (isPbr && (opts.groundAo || opts.pavingWet)) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+      roughnessFactor = mix(roughnessFactor, 0.22, clamp(veniceWet, 0.0, 1.0) * 0.72);`,
+      );
+    }
   };
-  material.customProgramCacheKey = () => `venice-vtx-${opts.key}`;
+  material.customProgramCacheKey = () => `venice-pbr-frag2-${opts.key}`;
   return material;
 }

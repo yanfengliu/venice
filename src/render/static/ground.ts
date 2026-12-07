@@ -17,7 +17,6 @@ import { MeshBuilder, fillFlatPolygon, ribbonPolyline, rgb, type RGB } from '../
 import {
   embankmentTextures,
   enhanceVeniceMaterial,
-  istrianStoneTextures,
   parkGroundTextures,
   pavingTexture,
   timberDeckTextures,
@@ -101,15 +100,21 @@ export function buildGround(
   const pavingPbr = pavingTexture();
   const slabMat = outsideCanals(
     enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
+      new THREE.MeshStandardMaterial({
         vertexColors: true,
         map: pavingPbr.map,
+        normalMap: pavingPbr.normalMap,
+        normalScale: new THREE.Vector2(0.82, 0.82),
+        roughnessMap: pavingPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.0,
         polygonOffset: false,
       }),
-      { macroStrength: 0.24, hueDrift: 0.05, key: 'ground-slab' },
+      { macroStrength: 0.24, pavingWet: true, hueDrift: 0.05, key: 'ground-slab-pbr' },
     ),
   );
-  const slabMesh = new THREE.Mesh(slabBuilder.build(), slabMat);
+  slabMat.userData.skipEnvMap = true;
+  const slabMesh = new THREE.Mesh(slabBuilder.build(true), slabMat);
   slabMesh.renderOrder = 2;
   slabMesh.receiveShadow = true;
   slabMesh.name = 'venice-islands';
@@ -230,15 +235,21 @@ export function buildGround(
 
   const coverMat = outsideCanals(
     enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
+      new THREE.MeshStandardMaterial({
         vertexColors: true,
         map: pavingPbr.map,
+        normalMap: pavingPbr.normalMap,
+        normalScale: new THREE.Vector2(0.82, 0.82),
+        roughnessMap: pavingPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.0,
         polygonOffset: false,
       }),
-      { macroStrength: 0.22, hueDrift: 0.04, key: 'ground-campo' },
+      { macroStrength: 0.22, pavingWet: true, hueDrift: 0.04, key: 'ground-campo-pbr' },
     ),
   );
-  const coverMesh = new THREE.Mesh(coverBuilder.build(), coverMat);
+  coverMat.userData.skipEnvMap = true;
+  const coverMesh = new THREE.Mesh(coverBuilder.build(true), coverMat);
   coverMesh.renderOrder = 3;
   coverMesh.receiveShadow = true;
   coverMesh.name = 'venice-surfaces';
@@ -248,15 +259,21 @@ export function buildGround(
   const parkPbr = parkGroundTextures();
   const parkMat = outsideCanals(
     enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
+      new THREE.MeshStandardMaterial({
         vertexColors: true,
         map: parkPbr.map,
+        normalMap: parkPbr.normalMap,
+        normalScale: new THREE.Vector2(0.65, 0.65),
+        roughnessMap: parkPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.0,
         polygonOffset: false,
       }),
-      { macroStrength: 0.30, hueDrift: 0.07, key: 'ground-parks' },
+      { macroStrength: 0.30, hueDrift: 0.07, key: 'ground-parks-pbr' },
     ),
   );
-  const parkMesh = new THREE.Mesh(parkBuilder.build(), parkMat);
+  parkMat.userData.skipEnvMap = true;
+  const parkMesh = new THREE.Mesh(parkBuilder.build(true), parkMat);
   parkMesh.renderOrder = 3;
   parkMesh.receiveShadow = true;
   parkMesh.name = 'venice-parks';
@@ -388,17 +405,21 @@ export function buildGround(
     }
   }
   const embPbr = embankmentTextures();
-  const wallMesh = new THREE.Mesh(
-    wallBuilder.build(),
-    enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
-        vertexColors: true,
-        side: THREE.DoubleSide,
-        map: embPbr.map,
-      }),
-      { macroStrength: 0.22, hueDrift: 0.04, key: 'ground-embankment' },
-    ),
+  const embMat = enhanceVeniceMaterial(
+    new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      side: THREE.DoubleSide,
+      map: embPbr.map,
+      normalMap: embPbr.normalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: embPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+    }),
+    { macroStrength: 0.22, groundAo: true, hueDrift: 0.04, key: 'ground-embankment-pbr' },
   );
+  embMat.userData.envScale = 0.52;
+  const wallMesh = new THREE.Mesh(wallBuilder.build(true), embMat);
   wallMesh.renderOrder = 4;
   wallMesh.receiveShadow = true;
   wallMesh.name = 'venice-embankments';
@@ -531,16 +552,20 @@ export function buildGround(
     }
   }
   const timberPbr = timberDeckTextures();
-  const piersMesh = new THREE.Mesh(
-    pierBuilder.build(),
-    enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
-        vertexColors: true,
-        map: timberPbr.map,
-      }),
-      { macroStrength: 0.16, hueDrift: 0.03, key: 'ground-timber-piers' },
-    ),
+  const pierMat = enhanceVeniceMaterial(
+    new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: timberPbr.map,
+      normalMap: timberPbr.normalMap,
+      normalScale: new THREE.Vector2(0.90, 0.90),
+      roughnessMap: timberPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+    }),
+    { macroStrength: 0.16, groundAo: true, hueDrift: 0.03, key: 'ground-timber-piers-pbr' },
   );
+  pierMat.userData.envScale = 0.35;
+  const piersMesh = new THREE.Mesh(pierBuilder.build(true), pierMat);
   piersMesh.renderOrder = 6;
   piersMesh.receiveShadow = true;
   piersMesh.name = 'venice-timber-piers';
@@ -657,14 +682,17 @@ export function buildGround(
       r.len * (1 - r.flatFrac) * 0.4,
     );
   }
-  const stonePbr = istrianStoneTextures();
-  const passerelleMesh = new THREE.Mesh(
-    passBuilder.build(),
-    new THREE.MeshLambertMaterial({
-      vertexColors: true,
-      map: stonePbr.map,
-    }),
-  );
+  const passMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    map: timberPbr.map,
+    normalMap: timberPbr.normalMap,
+    normalScale: new THREE.Vector2(0.80, 0.80),
+    roughnessMap: timberPbr.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.0,
+  });
+  passMat.userData.skipEnvMap = true;
+  const passerelleMesh = new THREE.Mesh(passBuilder.build(true), passMat);
   passerelleMesh.renderOrder = 6;
   passerelleMesh.visible = false;
   passerelleMesh.name = 'acqua-alta-passerelle';
@@ -701,12 +729,13 @@ export function buildGround(
     poleBuilder.cylinder(x, y, 2.28, 2.68, 0.135, 0.13, 7, ivory, ivory);
     poleBuilder.cylinder(x, y, 2.68, 2.98, 0.17, 0.04, 7, finialGold, finialGold);
   }
-  const polesMesh = new THREE.Mesh(
-    poleBuilder.build(),
-    new THREE.MeshLambertMaterial({
-      vertexColors: true,
-    }),
-  );
+  const poleMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.78,
+    metalness: 0.06,
+  });
+  poleMat.userData.skipEnvMap = true;
+  const polesMesh = new THREE.Mesh(poleBuilder.build(), poleMat);
   polesMesh.castShadow = false;
   polesMesh.receiveShadow = true;
   polesMesh.renderOrder = 6;

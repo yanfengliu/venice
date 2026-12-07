@@ -509,16 +509,20 @@ export function buildBridgesAndRails(streets: Streets): THREE.Group {
   }
 
   const stonePbr = istrianStoneTextures();
-  const mesh = new THREE.Mesh(
-    builder.build(),
-    enhanceVeniceMaterial(
-      new THREE.MeshLambertMaterial({
-        vertexColors: true,
-        map: stonePbr.map,
-      }),
-      { macroStrength: 0.18, hueDrift: 0.03, key: 'bridges-stone' },
-    ),
+  const bridgeMat = enhanceVeniceMaterial(
+    new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: stonePbr.map,
+      normalMap: stonePbr.normalMap,
+      normalScale: new THREE.Vector2(0.88, 0.88),
+      roughnessMap: stonePbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+    }),
+    { macroStrength: 0.18, groundAo: true, hueDrift: 0.03, key: 'bridges-stone-pbr' },
   );
+  bridgeMat.userData.skipEnvMap = true;
+  const mesh = new THREE.Mesh(builder.build(true), bridgeMat);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   mesh.renderOrder = 6;
@@ -526,10 +530,14 @@ export function buildBridgesAndRails(streets: Streets): THREE.Group {
   group.add(mesh);
 
   if (railBuilder.count > 0) {
-    const railsMesh = new THREE.Mesh(
-      railBuilder.build(),
-      new THREE.MeshLambertMaterial({ vertexColors: true, map: stonePbr.map }),
-    );
+    const railMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: stonePbr.map,
+      roughness: 0.58,
+      metalness: 0.32,
+    });
+    railMat.userData.skipEnvMap = true;
+    const railsMesh = new THREE.Mesh(railBuilder.build(), railMat);
     railsMesh.castShadow = false;
     railsMesh.receiveShadow = true;
     railsMesh.renderOrder = 6;
@@ -539,16 +547,20 @@ export function buildBridgesAndRails(streets: Streets): THREE.Group {
 
   if (tileBuilder.count > 0) {
     const roofPbr = roofTileTexture();
-    const rialtoRoofMesh = new THREE.Mesh(
-      tileBuilder.build(),
-      enhanceVeniceMaterial(
-        new THREE.MeshLambertMaterial({
-          vertexColors: true,
-          map: roofPbr.map,
-        }),
-        { macroStrength: 0.18, hueDrift: 0.04, key: 'bridges-tiles' },
-      ),
+    const rialtoRoofMat = enhanceVeniceMaterial(
+      new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        map: roofPbr.map,
+        normalMap: roofPbr.normalMap,
+        normalScale: new THREE.Vector2(1.0, 1.0),
+        roughnessMap: roofPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.0,
+      }),
+      { macroStrength: 0.18, hueDrift: 0.04, key: 'bridges-tiles-pbr' },
     );
+    rialtoRoofMat.userData.skipEnvMap = true;
+    const rialtoRoofMesh = new THREE.Mesh(tileBuilder.build(true), rialtoRoofMat);
     rialtoRoofMesh.castShadow = true;
     rialtoRoofMesh.receiveShadow = true;
     rialtoRoofMesh.renderOrder = 6;
