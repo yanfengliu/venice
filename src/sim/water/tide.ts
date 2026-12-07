@@ -22,6 +22,8 @@ export class TideSim {
   moseElevation = 0;
   /** Signed tidal current along Grand/Giudecca channels (m/s, +flood / -ebb). */
   currentSpeedMs = 0;
+  /** Positive lagoon water rise rate dh/dt (m/s, 0 when falling/slack) for bridge transit lookahead (R20). */
+  riseRateMPerS = 0;
   /** Significant wind wave height on open lagoon/Giudecca (m). */
   waveHeightM = 0.08;
   /** True when raised timber passerelle are deployed across Piazza San Marco & low riva. */
@@ -123,6 +125,7 @@ export class TideSim {
 
     // Tidal current speed directly driven by real inlet water exchange rate dh/dt (m/s)
     const dhdt = dt > 0 ? (this.lagoonLevelM - this.prevLagoonLevelM) / dt : 0;
+    this.riseRateMPerS = dhdt > 0 ? dhdt : 0;
     // Typical spring max dh/dt is ~7e-5 m/s -> maps to maxCurrentMs (~0.72 m/s)
     this.currentSpeedMs = clamp((dhdt / 7e-5) * CONFIG.tide.maxCurrentMs, -CONFIG.tide.maxCurrentMs, CONFIG.tide.maxCurrentMs);
     this.trend = dhdt > 5e-6 ? 'rising' : dhdt < -5e-6 ? 'falling' : 'slack';

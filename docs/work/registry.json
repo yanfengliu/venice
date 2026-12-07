@@ -4,6 +4,10 @@
     {
       "id": 0,
       "theme": "venice-simulation"
+    },
+    {
+      "id": 1,
+      "theme": "venice-realism"
     }
   ]
 }

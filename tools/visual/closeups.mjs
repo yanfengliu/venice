@@ -145,14 +145,17 @@ try {
     if (porterView.state === 'fallback' && porterPool[0]) {
       porterView = { x: porterPool[0].x, y: porterPool[0].y, bearing: 40, state: porterPool[0].state, id: porterPool[0].id };
     }
+    const vapPos = vap ? { x: vap.x, y: vap.y } : { x: 263, y: 20 };
+    const vapBearing = clearBearingFor(vapPos.x, vapPos.y, 34, 24) ?? 50;
     return {
-      vap: vap ? { x: vap.x, y: vap.y } : { x: 263, y: 20 },
+      vap: { ...vapPos, bearing: vapBearing },
       gond: gond ? { x: gond.x, y: gond.y } : { x: 480, y: -420 },
       cargo: cargo ? { x: cargo.x, y: cargo.y } : { x: -400, y: -700 },
       porter: porterView,
     };
   });
   console.log(`  porter target: #${targets.porter.id} (${targets.porter.state}) at (${targets.porter.x.toFixed(1)}, ${targets.porter.y.toFixed(1)}) bearing=${targets.porter.bearing}`);
+  console.log(`  vaporetto target at (${targets.vap.x.toFixed(1)}, ${targets.vap.y.toFixed(1)}) bearing=${targets.vap.bearing}`);
 
   const shots = [
     { name: '01-bridge-paglia', view: { x: 664, y: -428, h: 2.5, distance: 34, tilt: 28, bearing: 165 } },
@@ -162,7 +165,7 @@ try {
     { name: '05-cafe-san-marco', view: { x: 446, y: -356, h: 1.8, distance: 30, tilt: 28, bearing: 30 } },
     { name: '06-market-rialto', view: { x: 112, y: 245, h: 2.0, distance: 22, tilt: 30, bearing: 30 } },
     { name: '07-people-and-porter', view: { x: targets.porter.x, y: targets.porter.y, h: 1.4, distance: 18, tilt: 30, bearing: targets.porter.bearing } },
-    { name: '08-vaporetto-and-water', view: { x: targets.vap.x, y: targets.vap.y, h: 2.0, distance: 34, tilt: 20, bearing: 50 } },
+    { name: '08-vaporetto-and-water', view: { x: targets.vap.x, y: targets.vap.y, h: 2.0, distance: 34, tilt: 24, bearing: targets.vap.bearing } },
     { name: '09-gondola-and-rio', view: { x: targets.gond.x, y: targets.gond.y, h: 1.6, distance: 22, tilt: 22, bearing: 30 } },
     { name: '10-palazzo-waterline', view: { x: 270, y: 12, h: 7.0, distance: 46, tilt: 16, bearing: 55 } },
     { name: '11-trees-giardinetti', view: { x: 445, y: -495, h: 3.0, distance: 52, tilt: 26, bearing: 20 } },

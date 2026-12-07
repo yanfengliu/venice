@@ -502,6 +502,39 @@ describe('Venice OSM layout', async () => {
       if (hit) nonBridgeSlabPiercings += 1;
     }
     expect(nonBridgeSlabPiercings, 'zero non-bridge street edges pierce any final published bridge slab (R19)').toBe(0);
+    // R20: EVERY bridge anchored into the street graph (both abutments within 1.0 m of a street node)
+    // retains its intact 1-edge crossing (catches water-audit drops on Ferrovia #136, #333, #348, #437–#440)!
+    let anchoredBridges = 0;
+    let brokenAnchoredBridges = 0;
+    const nCount = layout.streets.nodes.length / 3;
+    for (let bi = 0; bi < layout.streets.bridges.length; bi += 1) {
+      const br = layout.streets.bridges[bi];
+      let n0 = -1;
+      let d0 = Infinity;
+      let n1 = -1;
+      let d1 = Infinity;
+      for (let i = 0; i < nCount; i += 1) {
+        const nx = layout.streets.nodes[i * 3];
+        const ny = layout.streets.nodes[i * 3 + 1];
+        const aD = Math.hypot(nx - br.x0, ny - br.y0);
+        if (aD < d0) {
+          d0 = aD;
+          n0 = i;
+        }
+        const bD = Math.hypot(nx - br.x1, ny - br.y1);
+        if (bD < d1) {
+          d1 = bD;
+          n1 = i;
+        }
+      }
+      if (d0 <= 1.0 && d1 <= 1.0) {
+        anchoredBridges += 1;
+        const p = walkNet.findPath(n0, n1);
+        if (p === null || p.length !== 1) brokenAnchoredBridges += 1;
+      }
+    }
+    expect(anchoredBridges, 'at least 475 bridges remain anchored into the street network (R20)').toBeGreaterThanOrEqual(475);
+    expect(brokenAnchoredBridges, '100% of street-anchored bridges keep a direct 1-edge walkable crossing (R20)').toBe(0);
 
     // F2: Ponte Manin on straight Rio de San Salvador reports true low soffit (< 1.35 m) and Santa Lucia
     // rail-crossed canals publish clearance <= rendered subdivided rail soffit (0 clearance overstatement)

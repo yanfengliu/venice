@@ -2374,7 +2374,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const n = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a)).normalize();
         if (n.lengthSq() < 0.5 || Math.abs(n.y) > 0.5) continue;
         const cent = a.clone().add(b).add(c).multiplyScalar(1 / 3);
-        pickCam.position.copy(cent).addScaledVector(n, 8);
+        pickCam.position.copy(cent).addScaledVector(n, 2.5);
         pickCam.lookAt(cent);
         pickCam.updateMatrixWorld(true);
         const ndc = cent.clone().project(pickCam);
@@ -2735,10 +2735,18 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const a = f - i0;
         return b.baseZ + 0.25 + bridgeArchOffset(i0 / b.segs, b.br.arch) * (1 - a) + bridgeArchOffset((i0 + 1) / b.segs, b.br.arch) * a;
       };
-    let parapetPenetrations = 0;
+      let parapetPenetrations = 0;
       let deckPenetrations = 0;
       let crossTickOver1mm = 0;
       let rollingRigidSlides = 0;
+      let full45sVertJumps = 0;
+      let full45sMax1us = 0;
+      let full45sFloaters = 0;
+      const soleVertIdxs: number[] = [];
+      for (let vi = 0; vi < bodyVerts.length; vi += 1) {
+        if (bodyVerts[vi][1] <= 0.005) soleVertIdxs.push(vi);
+      }
+      const prevZPar = new Map<number, number>();
       const CELL = 24;
       const bGrid = new Map<string, (typeof brInfo)[number][]>();
       for (const b of brInfo) {
@@ -2820,6 +2828,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             }
           }
         }
+        let secSteepDz = 0;
+        let secSteepSub = -1;
+        let secSteepPid = -1;
         for (let sub = 0; sub < 60; sub += 1) {
           const alpha = sub / 60;
           pPl.update(pSim.people.people, sec + alpha, pSim.tide.passerelleDeployed, alpha);
@@ -2828,7 +2839,18 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             const pid = idsNow[idxI];
             pMeshPar.getMatrixAt(idxI, m4Par);
             const e = m4Par.elements;
-            const wx0 = e[12], wy0 = -e[14];
+            const wx0 = e[12], wy0 = -e[14], wz0 = e[13];
+            const prevZVal = prevZPar.get(pid);
+            if (prevZVal !== undefined) {
+              const dzFrame = Math.abs(wz0 - prevZVal);
+              if (dzFrame > 0.06) full45sVertJumps += 1;
+              if (sub > 0 && dzFrame > secSteepDz) {
+                secSteepDz = dzFrame;
+                secSteepSub = sub;
+                secSteepPid = pid;
+              }
+            }
+            prevZPar.set(pid, wz0);
             const gPhase = pStride.getX(idxI), gAmp = pStride.getY(idxI);
             const po = byIdPar.get(pid);
             let histArr = rollHist.get(pid);
@@ -2846,8 +2868,33 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
               }
             }
             const bList = bGrid.get(`${Math.floor(wx0 / CELL)},${Math.floor(wy0 / CELL)}`);
-            if (!bList) continue;
             let bv: Float64Array | null = null;
+            if (wz0 > elevationAt(wx0, wy0) + 0.28) {
+              bv = evalParBody(e, gPhase, gAmp);
+              let minSoleClr = Infinity;
+              for (let si = 0; si < soleVertIdxs.length; si += 1) {
+                const vi = soleVertIdxs[si];
+                const sx = bv[vi * 3];
+                const sy = bv[vi * 3 + 1];
+                const sz = bv[vi * 3 + 2];
+                let surf = elevationAt(sx, sy);
+                if (bList) {
+                  for (let bi = 0; bi < bList.length; bi += 1) {
+                    const b = bList[bi];
+                    const proj = ((sx - b.br.x0) * b.dx + (sy - b.br.y0) * b.dy) / b.len;
+                    if (proj < -0.35 || proj > b.len + 0.35) continue;
+                    const perp = Math.abs(-(sx - b.br.x0) * b.dy + (sy - b.br.y0) * b.dx) / b.len;
+                    if (perp > b.outerHW + 0.20) continue;
+                    const dzS = deckZ(b, Math.max(0, Math.min(b.len, proj)));
+                    if (dzS > surf) surf = dzS;
+                  }
+                }
+                const clr = sz - surf;
+                if (clr < minSoleClr) minSoleClr = clr;
+              }
+              if (minSoleClr > 0.35) full45sFloaters += 1;
+            }
+            if (!bList) continue;
             for (let bi = 0; bi < bList.length; bi += 1) {
               const b = bList[bi];
               const projC = ((wx0 - b.br.x0) * b.dx + (wy0 - b.br.y0) * b.dy) / b.len;
@@ -2880,6 +2927,36 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
             }
           }
         }
+        if (secSteepDz > 0.012 && secSteepPid >= 0) {
+          const zAt = (a: number): number | null => {
+            pPl.update(pSim.people.people, sec + a, pSim.tide.passerelleDeployed, a);
+            const idsQ = pMeshPar.userData.personIds as number[];
+            const ii = idsQ.indexOf(secSteepPid);
+            if (ii < 0) return null;
+            pMeshPar.getMatrixAt(ii, m4Par);
+            return m4Par.elements[13];
+          };
+          let lo = (secSteepSub - 1) / 60;
+          let hi = secSteepSub / 60;
+          let zLo = zAt(lo);
+          let zHi = zAt(hi);
+          if (zLo !== null && zHi !== null) {
+            for (let it = 0; it < 14; it += 1) {
+              const mid = 0.5 * (lo + hi);
+              const zM = zAt(mid);
+              if (zM === null) break;
+              if (Math.abs(zM - zLo) >= Math.abs(zHi - zM)) {
+                hi = mid;
+                zHi = zM;
+              } else {
+                lo = mid;
+                zLo = zM;
+              }
+            }
+            const d1us = Math.abs(zHi - zLo);
+            if (d1us > full45sMax1us) full45sMax1us = d1us;
+          }
+        }
         pPl.update(pSim.people.people, sec + 0.999999, pSim.tide.passerelleDeployed, 0.999999);
         prevEndVerts = new Map<number, Float64Array>();
         const idsEnd = pMeshPar.userData.personIds as number[];
@@ -2894,6 +2971,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       expect(deckPenetrations, 'zero animated pedestrian vertices penetrate >0.5 mm into any solid bridge deck slab across all 2,700 frames (R18/R19)').toBe(0);
       expect(crossTickOver1mm, 'zero continuing walkers exceed 1 mm decoded body-vertex step across alpha=0.999999 -> capturePrev() -> step() -> 0.000001 (R19)').toBe(0);
       expect(rollingRigidSlides, 'zero rolling 60-frame walking windows move >0.8 m with maxAmp < 0.05 across 45 s (R19)').toBe(0);
+      expect(full45sVertJumps, 'zero pedestrians jump >60 mm in one 60 Hz frame across all 45 s (R20)').toBe(0);
+      expect(full45sMax1us, 'steepest vertical motion bisected to 1 us across all 45 s is < 1 mm (R20)').toBeLessThan(0.001);
+      expect(full45sFloaters, 'zero pedestrians float with both soles >350 mm above paving/bridge across all 45 s (R20)').toBe(0);
     }
 
     // 5. R17 whole-class marina timber pier integrity: piers are a dedicated 3D timber mesh with solid 24 cm

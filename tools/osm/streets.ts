@@ -2000,6 +2000,8 @@ export function buildStreets(
   const extraFinalEdges: StreetEdge[] = [];
   for (let ei = 0; ei < rawFinalEdges.length; ei += 1) {
     const e = rawFinalEdges[ei];
+    // Never delete a published bridge's own crossing span: its endpoints sit at exact proj = 0..len (R20).
+    if (e.kind === 'bridge') continue;
     const pa = keptCoords[e.a];
     const pb = keptCoords[e.b];
     if (!segmentCrossesUnsupportedWater(pa, pb, -0.05)) continue;
