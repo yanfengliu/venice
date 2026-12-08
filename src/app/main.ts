@@ -112,13 +112,14 @@ async function start(): Promise<void> {
     const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
     const fresh = new Sim(layout, { seed, startTime: startAt, weather: weatherId, moseMode: mose, accessFeeEur: feeEur });
     fresh.warmUp(WARM_UP_S - 1);
-    // Seed prev-tick render snapshot right before the final warm-up step so frame 0 opens mid-stride at 60 FPS!
+    for (let k = 0; k < CONFIG.moveSubsteps - 1; k += 1) fresh.stepMove(false);
+    // Seed prev-tick render snapshot right before the final 0.1 s warm-up sub-step so frame 0 opens mid-stride at 10 Hz / 60 FPS!
     vesselLayer.resetInterpolation();
     peopleLayer.resetInterpolation();
-    peopleLayer.update(fresh.people.people, 0, fresh.tide.passerelleDeployed, 1);
+    peopleLayer.update(fresh.people.people, 0, fresh.tide.passerelleDeployed, 1, CONFIG.dtMove);
     vesselLayer.capturePrev(fresh.marine.vessels);
     peopleLayer.capturePrev();
-    fresh.step();
+    fresh.stepMove();
     return fresh;
   };
 

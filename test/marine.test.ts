@@ -1472,26 +1472,35 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(CONFIG.dtMove).toBe(0.1);
     expect(CONFIG.moveSubsteps).toBe(10);
 
-    // 1. Exact bit-for-bit parity between 10x stepMove() and step() across 120 simulated seconds
-    const simA = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 });
-    const simB = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 });
-    simA.warmUp(60);
-    simB.warmUp(60);
-    expect(simA.checksum()).toBe(simB.checksum());
+    // 1. Exact bit-for-bit parity between 10x stepMove() and step() across 400 s on seeds 7 & 19 (catches mid-second hail & sub-9 boarding sync defects)
+    let simA!: Sim;
+    for (const seed of [7, 19] as const) {
+      const a = new Sim(layout, { seed, startTime: 11.5 * 3600 });
+      const b = new Sim(layout, { seed, startTime: 11.5 * 3600 });
+      a.warmUp(60);
+      b.warmUp(60);
+      expect(a.checksum(), `seed ${seed} initial checksum`).toBe(b.checksum());
 
-    for (let s = 0; s < 120; s += 1) {
-      for (let k = 0; k < CONFIG.moveSubsteps; k += 1) simA.stepMove();
-      simB.step();
-    }
-    expect(simA.steps).toBe(simB.steps);
-    expect(simA.moveSteps).toBe(simB.moveSteps);
-    expect(simA.time).toBe(simB.time);
-    expect(simA.checksum()).toBe(simB.checksum());
-    expect(simA.marine.vessels.length).toBe(simB.marine.vessels.length);
-    for (let i = 0; i < simA.marine.vessels.length; i += 1) {
-      expect(simA.marine.vessels[i].x).toBe(simB.marine.vessels[i].x);
-      expect(simA.marine.vessels[i].y).toBe(simB.marine.vessels[i].y);
-      expect(simA.marine.vessels[i].heading).toBe(simB.marine.vessels[i].heading);
+      for (let s = 1; s <= 400; s += 1) {
+        for (let k = 0; k < CONFIG.moveSubsteps; k += 1) a.stepMove();
+        b.step();
+        if (s % 20 === 0 || s === 400) {
+          expect(a.marine.checksum(), `seed ${seed} s=${s} marine checksum`).toBe(b.marine.checksum());
+          expect(a.people.checksum(), `seed ${seed} s=${s} people checksum`).toBe(b.people.checksum());
+          expect(a.economy.checksum(), `seed ${seed} s=${s} economy checksum`).toBe(b.economy.checksum());
+          expect(a.checksum(), `seed ${seed} s=${s} full checksum`).toBe(b.checksum());
+        }
+      }
+      expect(a.steps).toBe(b.steps);
+      expect(a.moveSteps).toBe(b.moveSteps);
+      expect(a.time).toBe(b.time);
+      expect(a.marine.vessels.length).toBe(b.marine.vessels.length);
+      for (let i = 0; i < a.marine.vessels.length; i += 1) {
+        expect(a.marine.vessels[i].x).toBe(b.marine.vessels[i].x);
+        expect(a.marine.vessels[i].y).toBe(b.marine.vessels[i].y);
+        expect(a.marine.vessels[i].heading).toBe(b.marine.vessels[i].heading);
+      }
+      if (seed === 7) simA = a;
     }
 
     // 2. Live 10 Hz physical kinematics check over 300 s (3,000 movement sub-steps) at busy midday
@@ -1522,6 +1531,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
 
       // Vessel 10 Hz step bound & pairwise OBB overlap audit
       const vessels = simA.marine.vessels;
+      const curMag = Math.abs(simA.tide.currentSpeedMs);
       for (let i = 0; i < vessels.length; i += 1) {
         const v = vessels[i];
         if (v.state === 'underway' && v.routeIndex > v.route.length) corruptRouteIndices += 1;
@@ -1529,7 +1539,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         const spec = specFor(v.kind);
         const d = Math.hypot(v.x - pv.x, v.y - pv.y);
         if (d > 0.05) movingVesselSubsteps += 1;
-        const cap = spec.maxSpeedMs * CONFIG.dtMove + 0.02;
+        const cap = (spec.maxSpeedMs + curMag) * CONFIG.dtMove + 0.005;
         if (d > cap && d - cap > maxVesselStepExcess) maxVesselStepExcess = d - cap;
         for (let j = i + 1; j < vessels.length; j += 1) {
           const u = vessels[j];

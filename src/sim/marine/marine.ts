@@ -457,6 +457,8 @@ export class MarineSim {
     endProg: number;
     edgeKind: CanalEdge['kind'] | 'docked';
   }[] = [];
+  /** True strictly between `prepareSubsteps()` and the final `stepMove(moveSubsteps - 1)` of a second. */
+  private midSubstepActive = false;
   private readonly hasTerrainIndex: boolean;
   private readonly landRef: Land | undefined;
   private readonly buildingsRef: readonly BuildingData[] | undefined;
@@ -1014,8 +1016,76 @@ export class MarineSim {
     }
   }
 
+  /** Evaluate a cross-system marine hail/boarding against authoritative end-of-second vessel poses when invoked mid-substep,
+   *  ensuring `10x stepMove()` makes bit-identical dispatch decisions to `step()` and never overwrites a newly launched boat. */
+  private withEndOfSecondPoses<T>(fn: () => T): T {
+    if (!this.midSubstepActive) return fn();
+    const n = this.vessels.length;
+    const savedX = new Float64Array(n);
+    const savedY = new Float64Array(n);
+    const savedH = new Float64Array(n);
+    const savedRi = new Int32Array(n);
+    const savedProg = new Float64Array(n);
+    const savedState: Vessel['state'][] = new Array(n);
+    for (let i = 0; i < n; i += 1) {
+      const v = this.vessels[i];
+      const sp = this.subPlans[i];
+      savedX[i] = v.x;
+      savedY[i] = v.y;
+      savedH[i] = v.heading;
+      savedRi[i] = v.routeIndex;
+      savedProg[i] = v.edgeProgressM;
+      savedState[i] = v.state;
+      if (sp) {
+        v.x = sp.endX;
+        v.y = sp.endY;
+        v.heading = sp.endH;
+        if ((sp.mode === 1 || sp.mode === 2) && sp.endRouteIdx < v.route.length && v.route[sp.endRouteIdx] === sp.endDe) {
+          v.routeIndex = sp.endRouteIdx;
+          v.edgeProgressM = sp.endProg;
+        }
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      for (let i = 0; i < n; i += 1) {
+        const v = this.vessels[i];
+        const sp = this.subPlans[i];
+        if (v.state !== savedState[i]) {
+          // Boat was dispatched mid-second: lock its sub-plan to its authoritative launch pose so remaining sub-steps do not overwrite it.
+          if (sp) {
+            sp.mode = 0;
+            sp.startX = sp.endX = v.x;
+            sp.startY = sp.endY = v.y;
+            sp.startH = sp.endH = v.heading;
+            sp.startRouteIdx = sp.endRouteIdx = v.routeIndex;
+            sp.startProg = sp.endProg = v.edgeProgressM;
+            sp.startDe = sp.endDe = null;
+          }
+        } else {
+          v.x = savedX[i];
+          v.y = savedY[i];
+          v.heading = savedH[i];
+          v.routeIndex = savedRi[i];
+          v.edgeProgressM = savedProg[i];
+        }
+      }
+    }
+  }
+
   /** Dispatch a water taxi on demand for a real tracked person (2-leg pickup -> dropoff). */
   requestTrackedWaterTaxi(
+    personId: number,
+    fromNode: number,
+    toNode: number,
+    fareEur: number,
+    lagoonLevelM: number,
+  ): Vessel | null {
+    return this.withEndOfSecondPoses(() => this.requestTrackedWaterTaxiImpl(personId, fromNode, toNode, fareEur, lagoonLevelM));
+  }
+
+  private requestTrackedWaterTaxiImpl(
     personId: number,
     fromNode: number,
     toNode: number,
@@ -1145,6 +1215,10 @@ export class MarineSim {
 
   /** Board a real tracked visitor onto an available docked gondola at a stazio for a scenic canal loop. */
   boardGondolaAtStazio(personId: number, stazioId: string, fareEur: number, lagoonLevelM: number): Vessel | null {
+    return this.withEndOfSecondPoses(() => this.boardGondolaAtStazioImpl(personId, stazioId, fareEur, lagoonLevelM));
+  }
+
+  private boardGondolaAtStazioImpl(personId: number, stazioId: string, fareEur: number, lagoonLevelM: number): Vessel | null {
     const stazio = this.net.stazioById.get(stazioId);
     if (!stazio) return null;
     // Rotate docked gondolas at the same stazio by fewest completed trips (FIFO queue fairness)
@@ -7506,6 +7580,7 @@ export class MarineSim {
   /** Build verified 10 Hz kinematic trajectory plans after people.beginSecond() finishes mutating hails/bookings,
    *  and rewind vessel poses to the start of the active second for stepMove(0..9). */
   prepareSubsteps(): void {
+    this.midSubstepActive = true;
     for (let i = 0; i < this.vessels.length; i += 1) {
       const v = this.vessels[i];
       const sp = this.subPlans[i];
@@ -7631,6 +7706,7 @@ export class MarineSim {
   /** Advance all vessels one 10 Hz physical movement sub-step (dtMove = 0.1 s) along their verified canal curves/glides. */
   stepMove(substepIdx: number, timeS: number, dtMove: number, tide: TideSim, computeAttitude = true): void {
     const finalSub = substepIdx >= CONFIG.moveSubsteps - 1;
+    if (finalSub) this.midSubstepActive = false;
     const frac = (substepIdx + 1) / CONFIG.moveSubsteps;
     for (let i = 0; i < this.vessels.length; i += 1) {
       const v = this.vessels[i];

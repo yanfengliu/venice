@@ -1408,10 +1408,9 @@ export class PeopleSim {
 
       if (p.state === 'walking') {
         this.advanceWalker(p, dtMove, tide, false);
-        if (p.pathIdx >= p.path.length) {
-          this.handleWalkArrival(p, i, hour, tide);
-        }
-        continue;
+        if (p.pathIdx < p.path.length) continue;
+        if (this.handleWalkArrival(p, i, hour, tide)) continue;
+        // Fall through so anyone immediately boarding a taxi/gondola syncs pose to the vessel (matches stepFullSecond Pass 3)!
       }
 
       if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') {
