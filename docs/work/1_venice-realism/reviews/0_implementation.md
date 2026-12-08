@@ -54,4 +54,4 @@ Summary of checks:
 
 ## Round outcome
 
-Both material findings (M1, M2) and both minor notes are fixed and verified across all deterministic and GPU visual gates; awaiting single bounded repair confirmation on the repair commit before closing Work Unit 1.
+Both material findings (M1, M2) and both minor notes were fixed in `3b35736e9ee23bc51b7c46fc04af09e7f61fc972d1551032c8168aaa9f2a9c89`, verified across all deterministic and GPU visual gates, and confirmed `APPROVE` in [1_implementation.md](1_implementation.md).
