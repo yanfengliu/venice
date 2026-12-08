@@ -75,15 +75,11 @@ try {
   // Dynamically locate a live vaporetto, gondola, and an unobstructed Centro Storico cart-bearing porter for real actor closeups
   const targets = await page.evaluate(() => {
     const sim = window.__venice.sim();
-    const hasCentroPorter = () =>
+    const hasDeliveringPorter = () =>
       sim.people.people.some(
-        (p) =>
-          p.role === 'porter' &&
-          (p.state === 'porter-delivering' || p.state === 'porter-to-wharf') &&
-          p.x > -1500 &&
-          p.x < 1500,
+        (p) => p.role === 'porter' && p.state === 'porter-delivering' && p.x > -1500 && p.x < 1500,
       );
-    for (let step = 0; step < 5 && !hasCentroPorter(); step += 1) {
+    for (let step = 0; step < 5 && !hasDeliveringPorter(); step += 1) {
       window.advanceTime(60_000);
     }
     const vap = sim.marine.vessels.find((v) => v.kind === 'vaporetto' && v.state === 'underway') ?? sim.marine.vessels.find((v) => v.kind === 'vaporetto');

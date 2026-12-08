@@ -9,6 +9,7 @@ import { resolvePontoons } from '../../shared/pontoons.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import type { TideSim } from '../../sim/water/tide.ts';
 import { MeshBuilder, rgb, tint } from '../builder.ts';
+import { flatModelMaterial, glowingModelMaterial, type Models } from '../models/library.ts';
 import { istrianStoneTextures, parkGroundTextures } from '../textures.ts';
 
 export interface PropsWorld {
@@ -18,7 +19,7 @@ export interface PropsWorld {
   moseGates: THREE.Mesh;
   pontoons: THREE.Mesh;
   treesMesh: THREE.Mesh;
-  lanternsMesh: THREE.Mesh;
+  lanternsMesh: THREE.Object3D;
   update(tide: TideSim, nightStrength: number): void;
 }
 
@@ -84,6 +85,7 @@ export function buildProps(
   land?: Land,
   buildings?: readonly BuildingData[],
   streets?: Streets,
+  models?: Models,
 ): PropsWorld {
   const group = new THREE.Group();
   group.name = 'venice-props';
@@ -204,51 +206,116 @@ export function buildProps(
     return true;
   };
 
-  // ---- Venetian wrought-iron harbour & campo lanterns -------------------------------------
-  const poleBuilder = new MeshBuilder();
-  const globeBuilder = new MeshBuilder();
-  const iron = rgb(0x262f33);
-  const warmGlobe = rgb(0xffd88c);
+  // ---- Venetian wrought-iron harbour & campo lanterns + Istrian wellheads -----------------
+  const validLampSpots: { x: number; y: number }[] = [];
   for (let i = 0; i < places.lamps.length; i += 2) {
     const x = places.lamps[i];
     const y = places.lamps[i + 1];
-    if (!isValidLampSpot(x, y)) continue;
-    const z = elevationAt(x, y);
-    poleBuilder.cylinder(x, y, z, z + 3.7, 0.11, 0.07, 5, iron, iron);
-    poleBuilder.box(x, y, z + 3.6, z + 3.8, 0.55, 0.55, 0, iron, iron);
-    globeBuilder.box(x, y, z + 3.8, z + 4.35, 0.42, 0.42, 0, warmGlobe, warmGlobe);
+    if (isValidLampSpot(x, y)) validLampSpots.push({ x, y });
   }
-  // Carved Istrian stone Venetian wellheads (vere da pozzo) in major campi!
-  const istrianWell = rgb(0xe4ddd0);
-  const bronzeLid = rgb(0x4f6152);
+  const validWellSpots: { x: number; y: number }[] = [];
   for (const c of places.campi) {
     if (c.id === 'piazza-san-marco') continue;
-    const wx = c.x;
-    const wy = c.y;
-    if (inAnyBuilding(wx, wy)) continue;
-    const wz = elevationAt(wx, wy);
-    poleBuilder.cylinder(wx, wy, wz, wz + 0.32, 1.95, 1.85, 8, tint(istrianWell, 0.92), istrianWell);
-    poleBuilder.cylinder(wx, wy, wz + 0.32, wz + 0.62, 1.48, 1.42, 8, istrianWell, istrianWell);
-    poleBuilder.cylinder(wx, wy, wz + 0.62, wz + 1.52, 0.72, 0.84, 8, tint(istrianWell, 0.96), istrianWell);
-    poleBuilder.cylinder(wx, wy, wz + 1.52, wz + 1.66, 0.78, 0.68, 8, bronzeLid, bronzeLid);
+    if (!onDryIslandPt(c.x, c.y) || inAnyBuilding(c.x, c.y) || onAnyBridge(c.x, c.y)) continue;
+    if (
+      inAnyBuilding(c.x + 1.35, c.y) ||
+      inAnyBuilding(c.x - 1.35, c.y) ||
+      inAnyBuilding(c.x, c.y + 1.35) ||
+      inAnyBuilding(c.x, c.y - 1.35)
+    ) {
+      continue;
+    }
+    validWellSpots.push({ x: c.x, y: c.y });
   }
-  const stonePbr = istrianStoneTextures();
-  const polesMesh = new THREE.Mesh(
-    poleBuilder.build(),
-    new THREE.MeshLambertMaterial({
-      vertexColors: true,
-      map: stonePbr.map,
-    }),
-  );
-  polesMesh.renderOrder = 6;
-  polesMesh.name = 'venice-lantern-posts';
-  group.add(polesMesh);
 
   const lanternGlowMat = new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.25 });
-  const globesMesh = new THREE.Mesh(globeBuilder.build(), lanternGlowMat);
-  globesMesh.renderOrder = 7;
-  globesMesh.name = 'venice-lantern-globes';
-  group.add(globesMesh);
+  let lanternModelMat: THREE.MeshStandardMaterial | null = null;
+  let lanternsMesh: THREE.Object3D;
+
+  const pMat4 = new THREE.Matrix4();
+  const pPos = new THREE.Vector3();
+  const pQuat = new THREE.Quaternion();
+  const pYAxis = new THREE.Vector3(0, 1, 0);
+  const pScale = new THREE.Vector3(1, 1, 1);
+
+  const lanternModel = models?.get('venice-street-lantern');
+  const wellheadModel = models?.get('venice-wellhead');
+
+  if (lanternModel) {
+    lanternModelMat = glowingModelMaterial(lanternModel.info.glowSlots ?? [], 0xffcc6e, 0.48, 0.28);
+    const lMesh = new THREE.InstancedMesh(lanternModel.geometry, lanternModelMat, Math.max(1, validLampSpots.length));
+    lMesh.name = 'venice-lantern-posts';
+    lMesh.castShadow = false;
+    lMesh.receiveShadow = true;
+    lMesh.renderOrder = 6;
+    pScale.set(1, 1, 1);
+    for (let i = 0; i < validLampSpots.length; i += 1) {
+      const s = validLampSpots[i];
+      pQuat.setFromAxisAngle(pYAxis, hash1(i * 17 + 3) * Math.PI * 2);
+      pPos.set(s.x, elevationAt(s.x, s.y), -s.y);
+      pMat4.compose(pPos, pQuat, pScale);
+      lMesh.setMatrixAt(i, pMat4);
+    }
+    lMesh.count = validLampSpots.length;
+    lMesh.instanceMatrix.needsUpdate = true;
+    group.add(lMesh);
+    lanternsMesh = lMesh;
+
+    if (wellheadModel && validWellSpots.length > 0) {
+      const wMesh = new THREE.InstancedMesh(wellheadModel.geometry, flatModelMaterial(0.78, 0.04), validWellSpots.length);
+      wMesh.name = 'venice-wellheads';
+      wMesh.castShadow = true;
+      wMesh.receiveShadow = true;
+      wMesh.renderOrder = 6;
+      for (let i = 0; i < validWellSpots.length; i += 1) {
+        const s = validWellSpots[i];
+        pQuat.setFromAxisAngle(pYAxis, hash1(i * 23 + 11) * Math.PI * 2);
+        pPos.set(s.x, elevationAt(s.x, s.y), -s.y);
+        pMat4.compose(pPos, pQuat, pScale);
+        wMesh.setMatrixAt(i, pMat4);
+      }
+      wMesh.count = validWellSpots.length;
+      wMesh.instanceMatrix.needsUpdate = true;
+      group.add(wMesh);
+    }
+  } else {
+    const poleBuilder = new MeshBuilder();
+    const globeBuilder = new MeshBuilder();
+    const iron = rgb(0x262f33);
+    const warmGlobe = rgb(0xffd88c);
+    for (const s of validLampSpots) {
+      const z = elevationAt(s.x, s.y);
+      poleBuilder.cylinder(s.x, s.y, z, z + 3.7, 0.11, 0.07, 5, iron, iron);
+      poleBuilder.box(s.x, s.y, z + 3.6, z + 3.8, 0.55, 0.55, 0, iron, iron);
+      globeBuilder.box(s.x, s.y, z + 3.8, z + 4.35, 0.42, 0.42, 0, warmGlobe, warmGlobe);
+    }
+    const istrianWell = rgb(0xe4ddd0);
+    const bronzeLid = rgb(0x4f6152);
+    for (const s of validWellSpots) {
+      const wz = elevationAt(s.x, s.y);
+      poleBuilder.cylinder(s.x, s.y, wz, wz + 0.32, 1.95, 1.85, 8, tint(istrianWell, 0.92), istrianWell);
+      poleBuilder.cylinder(s.x, s.y, wz + 0.32, wz + 0.62, 1.48, 1.42, 8, istrianWell, istrianWell);
+      poleBuilder.cylinder(s.x, s.y, wz + 0.62, wz + 1.52, 0.72, 0.84, 8, tint(istrianWell, 0.96), istrianWell);
+      poleBuilder.cylinder(s.x, s.y, wz + 1.52, wz + 1.66, 0.78, 0.68, 8, bronzeLid, bronzeLid);
+    }
+    const stonePbr = istrianStoneTextures();
+    const polesMesh = new THREE.Mesh(
+      poleBuilder.build(),
+      new THREE.MeshLambertMaterial({
+        vertexColors: true,
+        map: stonePbr.map,
+      }),
+    );
+    polesMesh.renderOrder = 6;
+    polesMesh.name = 'venice-lantern-posts';
+    group.add(polesMesh);
+    lanternsMesh = polesMesh;
+
+    const globesMesh = new THREE.Mesh(globeBuilder.build(), lanternGlowMat);
+    globesMesh.renderOrder = 7;
+    globesMesh.name = 'venice-lantern-globes';
+    group.add(globesMesh);
+  }
 
   // ---- Lush Multi-Cluster Mediterranean Trees & Cypresses ---------------------------------
   const treeBuilder = new MeshBuilder();
@@ -331,6 +398,247 @@ export function buildProps(
   pierGlowMesh.renderOrder = 7;
   pontoons.add(pierGlowMesh);
 
+  // ---- Authentic Venetian 3d-maker Lagoon Bricole, Quay Bollards, Olive Urns & Benches ----
+  if (models) {
+    const isClearDrySpot = (px: number, py: number, pad: number): boolean => {
+      if (!onDryIslandPt(px, py) || inAnyBuilding(px, py) || onAnyBridge(px, py)) return false;
+      const offs: readonly [number, number][] = [
+        [pad, 0],
+        [-pad, 0],
+        [0, pad],
+        [0, -pad],
+        [pad * 0.72, pad * 0.72],
+        [pad * 0.72, -pad * 0.72],
+        [-pad * 0.72, pad * 0.72],
+        [-pad * 0.72, -pad * 0.72],
+      ];
+      for (const [ox, oy] of offs) {
+        if (!onDryIslandPt(px + ox, py + oy) || inAnyBuilding(px + ox, py + oy) || onAnyBridge(px + ox, py + oy)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    // 1. Lagoon Bricole (3-piling oak channel markers) flanking open Bacino di San Marco & Giudecca Canal margins
+    const bricolaModel = models.get('venice-bricola');
+    if (bricolaModel && land) {
+      const navSegs: { ax: number; ay: number; bx: number; by: number; len2: number; halfW: number }[] = [];
+      for (const e of canals.edges) {
+        const halfW = Math.max(18, e.width * 0.5 + 8);
+        for (let k = 0; k < e.pts.length - 2; k += 2) {
+          const ax = e.pts[k];
+          const ay = e.pts[k + 1];
+          const bx = e.pts[k + 2];
+          const by = e.pts[k + 3];
+          const len2 = (bx - ax) * (bx - ax) + (by - ay) * (by - ay);
+          if (len2 < 1) continue;
+          navSegs.push({ ax, ay, bx, by, len2, halfW });
+        }
+      }
+      const clearOfNavigation = (px: number, py: number): boolean => {
+        if (onDryIslandPt(px, py)) return false;
+        for (const [ox, oy] of [[3.5, 0], [-3.5, 0], [0, 3.5], [0, -3.5]]) {
+          if (onDryIslandPt(px + ox, py + oy)) return false;
+        }
+        for (const pt of pontoonPoses) {
+          if (Math.hypot(px - pt.x, py - pt.y) < 26) return false;
+        }
+        for (const st of canals.piers) {
+          if (Math.hypot(px - st.x, py - st.y) < 26) return false;
+        }
+        for (let i = 0; i < navSegs.length; i += 1) {
+          const s = navSegs[i];
+          const t = Math.max(0, Math.min(1, ((px - s.ax) * (s.bx - s.ax) + (py - s.ay) * (s.by - s.ay)) / s.len2));
+          const cx = s.ax + (s.bx - s.ax) * t;
+          const cy = s.ay + (s.by - s.ay) * t;
+          if (Math.hypot(px - cx, py - cy) < s.halfW) return false;
+        }
+        return true;
+      };
+      const bricolaCandidates: readonly [number, number, number][] = [
+        // Bacino di San Marco southern & eastern channel markers
+        [340, -680, 0.3],
+        [450, -700, 0.4],
+        [560, -730, 0.5],
+        [680, -750, 0.6],
+        [810, -740, 0.4],
+        [940, -760, 0.3],
+        [1080, -790, 0.2],
+        [1220, -830, 0.5],
+        [240, -760, 0.2],
+        [120, -820, 0.4],
+        // Canale della Giudecca open shipping margins
+        [-220, -840, 0.1],
+        [-380, -830, 0.2],
+        [-540, -810, 0.3],
+        [-700, -790, 0.2],
+        [-880, -760, 0.1],
+        [-1060, -740, 0.3],
+        // Outer lagoon markers east of Arsenale & Sant'Elena + north Fondamente Nove
+        [1420, -900, 0.6],
+        [1580, -960, 0.4],
+        [1740, -1040, 0.5],
+        [540, 820, 0.2],
+        [720, 760, 0.3],
+        [920, 680, 0.4],
+        [1100, 560, 0.2],
+        [260, 890, 0.1],
+      ];
+      const bricoleSpots = bricolaCandidates.filter(([bx, by]) => clearOfNavigation(bx, by));
+      if (bricoleSpots.length > 0) {
+        const bMesh = new THREE.InstancedMesh(bricolaModel.geometry, flatModelMaterial(0.82, 0.04), bricoleSpots.length);
+        bMesh.name = 'venice-bricole';
+        bMesh.castShadow = true;
+        bMesh.receiveShadow = true;
+        bMesh.renderOrder = 6;
+        pScale.set(1, 1, 1);
+        for (let i = 0; i < bricoleSpots.length; i += 1) {
+          const [bx, by, rot] = bricoleSpots[i];
+          pQuat.setFromAxisAngle(pYAxis, rot);
+          pPos.set(bx, 0, -by);
+          pMat4.compose(pPos, pQuat, pScale);
+          bMesh.setMatrixAt(i, pMat4);
+        }
+        bMesh.count = bricoleSpots.length;
+        bMesh.instanceMatrix.needsUpdate = true;
+        group.add(bMesh);
+      }
+    }
+
+    // 2. Harbour mooring bollards along ACTV stone quays
+    const bollardModel = models.get('venice-bollard');
+    if (bollardModel) {
+      const bollardSpots: { x: number; y: number; rot: number }[] = [];
+      for (const pt of pontoonPoses) {
+        const nx = -Math.sin(pt.heading);
+        const ny = Math.cos(pt.heading);
+        const tx = Math.cos(pt.heading);
+        const ty = Math.sin(pt.heading);
+        for (const side of [1, -1]) {
+          for (const dist of [4.2, 6.2]) {
+            const bx0 = pt.x + nx * side * dist;
+            const by0 = pt.y + ny * side * dist;
+            if (!isClearDrySpot(bx0, by0, 0.55)) continue;
+            for (const along of [-4.2, 4.2]) {
+              const bx = bx0 + tx * along;
+              const by = by0 + ty * along;
+              if (
+                isClearDrySpot(bx, by, 0.55) &&
+                !bollardSpots.some((o) => Math.hypot(o.x - bx, o.y - by) < 3.0)
+              ) {
+                bollardSpots.push({ x: bx, y: by, rot: pt.heading });
+              }
+            }
+            break;
+          }
+        }
+      }
+      if (bollardSpots.length > 0) {
+        const boMesh = new THREE.InstancedMesh(bollardModel.geometry, flatModelMaterial(0.54, 0.35), bollardSpots.length);
+        boMesh.name = 'venice-bollards';
+        boMesh.castShadow = false;
+        boMesh.receiveShadow = true;
+        boMesh.renderOrder = 6;
+        pScale.set(1, 1, 1);
+        for (let i = 0; i < bollardSpots.length; i += 1) {
+          const s = bollardSpots[i];
+          pQuat.setFromAxisAngle(pYAxis, s.rot);
+          pPos.set(s.x, elevationAt(s.x, s.y), -s.y);
+          pMat4.compose(pPos, pQuat, pScale);
+          boMesh.setMatrixAt(i, pMat4);
+        }
+        boMesh.count = bollardSpots.length;
+        boMesh.instanceMatrix.needsUpdate = true;
+        group.add(boMesh);
+      }
+    }
+
+    // 3. Istrian stone benches & Mediterranean olive urns in historic campi, teak benches in Giardinetti Reali
+    const stoneBenchModel = models.get('venice-bench-stone');
+    const teakBenchModel = models.get('venice-bench-teak');
+    const urnModel = models.get('venice-olive-urn');
+    const stoneBenchSpots: { x: number; y: number; rot: number }[] = [];
+    const teakBenchSpots: { x: number; y: number; rot: number }[] = [];
+    const urnSpots: { x: number; y: number; rot: number }[] = [];
+
+    for (const c of places.campi) {
+      if (c.id === 'piazza-san-marco') continue;
+      const rBench = Math.max(5.5, Math.min(11.5, c.radius * 0.32));
+      for (let k = 0; k < 3; k += 1) {
+        const a = k * ((Math.PI * 2) / 3) + 0.9;
+        const bx = c.x + Math.cos(a) * rBench;
+        const by = c.y + Math.sin(a) * rBench;
+        if (
+          stoneBenchModel &&
+          isClearDrySpot(bx, by, 1.35) &&
+          !validWellSpots.some((w) => Math.hypot(w.x - bx, w.y - by) < 3.4) &&
+          !stoneBenchSpots.some((o) => Math.hypot(o.x - bx, o.y - by) < 3.2)
+        ) {
+          stoneBenchSpots.push({ x: bx, y: by, rot: a + Math.PI * 0.5 });
+        }
+      }
+      if (urnModel) {
+        for (let k = 0; k < 2; k += 1) {
+          const a = k * Math.PI + 0.4;
+          const ux = c.x + Math.cos(a) * (rBench + 2.4);
+          const uy = c.y + Math.sin(a) * (rBench + 2.4);
+          if (
+            isClearDrySpot(ux, uy, 0.85) &&
+            !validWellSpots.some((w) => Math.hypot(w.x - ux, w.y - uy) < 3.0) &&
+            !stoneBenchSpots.some((o) => Math.hypot(o.x - ux, o.y - uy) < 2.2)
+          ) {
+            urnSpots.push({ x: ux, y: uy, rot: a });
+          }
+        }
+      }
+    }
+
+    if (teakBenchModel && land) {
+      const giardinetti = land.surfaces.find(
+        (s) => (s.kind === 'park' || s.kind === 'garden') && pointInFlatRing(445, -495, s.poly.outer),
+      );
+      if (giardinetti) {
+        for (let gx = 402; gx <= 496; gx += 18) {
+          for (let gy = -520; gy <= -474; gy += 16) {
+            if (!pointInFlatRing(gx, gy, giardinetti.poly.outer)) continue;
+            if (isClearDrySpot(gx, gy, 1.35)) {
+              teakBenchSpots.push({ x: gx, y: gy, rot: 0.45 });
+            }
+          }
+        }
+      }
+    }
+
+    const addInstancedProp = (
+      model: NonNullable<ReturnType<Models['get']>> | undefined,
+      name: string,
+      spots: readonly { x: number; y: number; rot: number }[],
+      roughness: number,
+    ): void => {
+      if (!model || spots.length === 0) return;
+      const mesh = new THREE.InstancedMesh(model.geometry, flatModelMaterial(roughness, 0.04), spots.length);
+      mesh.name = name;
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      mesh.renderOrder = 6;
+      pScale.set(1, 1, 1);
+      for (let i = 0; i < spots.length; i += 1) {
+        const s = spots[i];
+        pQuat.setFromAxisAngle(pYAxis, s.rot);
+        pPos.set(s.x, elevationAt(s.x, s.y), -s.y);
+        pMat4.compose(pPos, pQuat, pScale);
+        mesh.setMatrixAt(i, pMat4);
+      }
+      mesh.count = spots.length;
+      mesh.instanceMatrix.needsUpdate = true;
+      group.add(mesh);
+    };
+    addInstancedProp(stoneBenchModel, 'venice-benches-stone', stoneBenchSpots, 0.78);
+    addInstancedProp(teakBenchModel, 'venice-benches-teak', teakBenchSpots, 0.76);
+    addInstancedProp(urnModel, 'venice-olive-urns', urnSpots, 0.76);
+  }
+
   // ---- MOSE Lagoon Floodgate Barriers (yellow buoyant steel gates at SE lagoon inlet) -----
   const moseBuilder = new MeshBuilder();
   const moseYellow = rgb(0xeab52d);
@@ -361,12 +669,15 @@ export function buildProps(
     moseGates,
     pontoons,
     treesMesh,
-    lanternsMesh: polesMesh,
+    lanternsMesh,
     update(tide, nightStrength): void {
       pontoons.position.y = tide.lagoonLevelM;
       moseGates.position.y = -2.4 + tide.moseElevation * 3.5;
       lanternGlowMat.opacity = 0.18 + nightStrength * 0.82;
       lanternGlowMat.color.setHex(0xffd27a).multiplyScalar(1 + nightStrength * 2.1);
+      if (lanternModelMat) {
+        lanternModelMat.emissiveIntensity = 0.08 + nightStrength * 2.65;
+      }
       pierGlowMat.opacity = 0.15 + nightStrength * 0.85;
       pierGlowMat.color.setHex(0xffe49a).multiplyScalar(1 + nightStrength * 1.35);
     },

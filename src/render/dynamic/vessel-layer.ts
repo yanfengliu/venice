@@ -6,7 +6,8 @@ import * as THREE from 'three';
 import { lerpAngle } from '../../sim/behaviour/geometry.ts';
 import type { Vessel } from '../../sim/marine/marine.ts';
 import type { VesselClass } from '../../sim/marine/physics.ts';
-import { flatModelMaterial, glowingModelMaterial, type Models } from '../models/library.ts';
+import { flatModelMaterial, glowingModelMaterial, skinnedCrowdMaterial, type Models } from '../models/library.ts';
+import { CLIP_IDLE, type HumanoidMotionAtlas } from '../models/motions.ts';
 import { MAX_WAKES, type WakeEmitter } from '../static/water.ts';
 
 const CLASS_TO_MODEL: Record<VesselClass, { id: string; max: number; glowHex: number }> = {
@@ -20,6 +21,12 @@ const CLASS_TO_MODEL: Record<VesselClass, { id: string; max: number; glowHex: nu
 };
 
 const mat4 = new THREE.Matrix4();
+const crewLocalM = new THREE.Matrix4();
+const crewMat4 = new THREE.Matrix4();
+const crewPos = new THREE.Vector3();
+const crewEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+const crewQuat = new THREE.Quaternion();
+const crewScale = new THREE.Vector3(0.92, 0.92, 0.92);
 const pos = new THREE.Vector3();
 const euler = new THREE.Euler(0, 0, 0, 'YXZ');
 const quat = new THREE.Quaternion();
@@ -41,12 +48,16 @@ interface PrevVesselPose {
 export class VesselLayer {
   readonly group = new THREE.Group();
   private readonly meshes = new Map<VesselClass, THREE.InstancedMesh>();
+  private readonly gondolierMesh: THREE.InstancedMesh | null = null;
+  private readonly gondolierStride: THREE.InstancedBufferAttribute | null = null;
+  private readonly gondolierIdle: THREE.InstancedBufferAttribute | null = null;
+  private readonly gondolierClip: THREE.InstancedBufferAttribute | null = null;
   private readonly glowMats: { kind: VesselClass; mat: THREE.MeshStandardMaterial }[] = [];
   private readonly prevById = new Map<number, PrevVesselPose>();
   private readonly renderedById = new Map<number, { x: number; y: number; h: number }>();
   readonly wakes: WakeEmitter[] = [];
 
-  constructor(models: Models) {
+  constructor(models: Models, motionAtlas: HumanoidMotionAtlas | null = null) {
     this.group.name = 'venice-vessels';
     for (const [kind, spec] of Object.entries(CLASS_TO_MODEL) as [VesselClass, (typeof CLASS_TO_MODEL)[VesselClass]][]) {
       const model = models.get(spec.id);
@@ -73,6 +84,37 @@ export class VesselLayer {
       mesh.userData.vesselIds = [] as number[];
       this.meshes.set(kind, mesh);
       this.group.add(mesh);
+    }
+
+    // Sculpted 3d-maker striped-maglia gondoliers standing on gondola poppa & traghetto bow/stern decks
+    const gondolier = models.get('venice-gondolier');
+    if (gondolier) {
+      const maxCrew = CLASS_TO_MODEL.gondola.max + CLASS_TO_MODEL.traghetto.max * 2;
+      const gGeo = gondolier.geometry.clone();
+      const gStride = new THREE.InstancedBufferAttribute(new Float32Array(maxCrew * 2), 2);
+      gStride.setUsage(THREE.DynamicDrawUsage);
+      gGeo.setAttribute('aStride', gStride);
+      const gIdle = new THREE.InstancedBufferAttribute(new Float32Array(maxCrew * 2), 2);
+      gIdle.setUsage(THREE.DynamicDrawUsage);
+      gGeo.setAttribute('aIdle', gIdle);
+      const gClip = new THREE.InstancedBufferAttribute(new Float32Array(maxCrew), 1);
+      gClip.setUsage(THREE.DynamicDrawUsage);
+      gGeo.setAttribute('aClip', gClip);
+      const gMat = skinnedCrowdMaterial(undefined, motionAtlas?.texture ?? null);
+      const gMesh = new THREE.InstancedMesh(gGeo, gMat, maxCrew);
+      gMesh.name = 'vessels-gondoliers';
+      gMesh.count = 0;
+      gMesh.castShadow = true;
+      gMesh.receiveShadow = true;
+      gMesh.frustumCulled = false;
+      gMesh.renderOrder = 6;
+      gMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      gMesh.userData.vesselIds = [] as number[];
+      this.gondolierMesh = gMesh;
+      this.gondolierStride = gStride;
+      this.gondolierIdle = gIdle;
+      this.gondolierClip = gClip;
+      this.group.add(gMesh);
     }
   }
 
@@ -128,6 +170,7 @@ export class VesselLayer {
     const t = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     const counts = new Map<VesselClass, number>();
     for (const k of this.meshes.keys()) counts.set(k, 0);
+    let crewCount = 0;
 
     // Night cabin window glow + flashing emergency beacon
     for (const item of this.glowMats) {
@@ -184,6 +227,34 @@ export class VesselLayer {
       mesh.setMatrixAt(idx, mat4);
       (mesh.userData.vesselIds as number[])[idx] = v.id;
       counts.set(v.kind, idx + 1);
+
+      if (this.gondolierMesh && (v.kind === 'gondola' || v.kind === 'traghetto')) {
+        const mounts: readonly [number, number, number][] =
+          v.kind === 'gondola'
+            ? [[0.08, 0.44, -3.35]]
+            : [
+                [0.08, 0.48, -3.85],
+                [-0.08, 0.48, 3.65],
+              ];
+        const rowing = v.waterSpeedMs > 0.15;
+        const rowPhase = animSeconds * (1.8 + Math.min(1.2, v.waterSpeedMs * 0.5)) + v.id * 1.13;
+        const rowSway = rowing ? Math.sin(rowPhase) * 0.14 : Math.sin(animSeconds * 0.7 + v.id) * 0.025;
+        for (let mi = 0; mi < mounts.length; mi += 1) {
+          if (crewCount >= this.gondolierMesh.instanceMatrix.count) break;
+          const [mx, my, mz] = mounts[mi];
+          crewPos.set(mx, my, mz);
+          crewEuler.set(0.08 + rowSway, mi === 1 ? -0.18 : 0.18, 0);
+          crewQuat.setFromEuler(crewEuler);
+          crewLocalM.compose(crewPos, crewQuat, crewScale);
+          crewMat4.multiplyMatrices(mat4, crewLocalM);
+          this.gondolierMesh.setMatrixAt(crewCount, crewMat4);
+          (this.gondolierMesh.userData.vesselIds as number[])[crewCount] = v.id;
+          this.gondolierStride?.setXY(crewCount, 0, 0);
+          this.gondolierIdle?.setXY(crewCount, rowPhase, rowing ? 0.45 : 0.25);
+          this.gondolierClip?.setX(crewCount, CLIP_IDLE);
+          crewCount += 1;
+        }
+      }
 
       // Collect directional Kelvin V-wake candidates with exact 3-tier frustum priority (F24, F45):
       // Trigger strictly on hydrodynamic wakeIntensity / waterSpeedMs (matching physics.ts — NEVER groundSpeedMs
@@ -244,6 +315,17 @@ export class VesselLayer {
       // Keep InstancedMesh raycast boundingSphere fresh as craft move across the lagoon (F22)
       if (count > 0) mesh.computeBoundingSphere();
       else mesh.boundingSphere = null;
+    }
+
+    if (this.gondolierMesh) {
+      this.gondolierMesh.count = crewCount;
+      (this.gondolierMesh.userData.vesselIds as number[]).length = crewCount;
+      this.gondolierMesh.instanceMatrix.needsUpdate = true;
+      if (this.gondolierStride) this.gondolierStride.needsUpdate = true;
+      if (this.gondolierIdle) this.gondolierIdle.needsUpdate = true;
+      if (this.gondolierClip) this.gondolierClip.needsUpdate = true;
+      if (crewCount > 0) this.gondolierMesh.computeBoundingSphere();
+      else this.gondolierMesh.boundingSphere = null;
     }
 
     return this.wakes;

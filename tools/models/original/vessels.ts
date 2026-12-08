@@ -169,9 +169,6 @@ function makeGondola(): AuthoredModel {
   const gold = b.addColor(0xdca845);
   const silver = b.addColor(0xdce2e8);
   const wood = b.addColor(0x8a5d3b);
-  const shirt = b.addColor(0xf0ece4);
-  const skin = b.addColor(0xe6b994);
-  const hat = b.addColor(0xe2c37c);
 
   b.hull(
     [
@@ -192,12 +189,8 @@ function makeGondola(): AuthoredModel {
   b.box(0, 0.85, -1.25, 1.12, 0.45, 0.3, crimson);
   b.box(-0.58, 0.68, -0.3, 0.08, 0.24, 1.8, gold);
   b.box(0.58, 0.68, -0.3, 0.08, 0.24, 1.8, gold);
-  // Rowing gondolier at stern (leaning forward under bridges, max Y = 1.50 m)
-  b.box(0.12, 0.62, -3.4, 0.34, 0.48, 0.26, black);
-  b.box(0.12, 1.04, -3.4, 0.42, 0.42, 0.28, shirt);
-  b.box(0.12, 1.34, -3.4, 0.24, 0.22, 0.24, skin);
-  b.box(0.12, 1.46, -3.4, 0.42, 0.08, 0.42, hat);
-  b.box(0.65, 0.82, -2.5, 0.08, 0.08, 3.6, wood);
+  // Wooden stern rowing oar resting on the starboard forcola (sculpted 3d-maker gondolier mounts on poppa in VesselLayer)
+  b.box(0.56, 0.82, -2.5, 0.07, 0.07, 3.6, wood);
 
   return b.finish('venice-gondola', 'Venetian Gondola', 'vessel');
 }
@@ -207,8 +200,6 @@ function makeTraghetto(): AuthoredModel {
   const b = new ModelBuilder();
   const black = b.addColor(0x1b1e22);
   const wood = b.addColor(0x885c3c);
-  const shirt = b.addColor(0x284e78);
-  const skin = b.addColor(0xe6b994);
 
   b.hull(
     [
@@ -221,13 +212,11 @@ function makeTraghetto(): AuthoredModel {
     black,
     wood,
   );
-  // Wooden passenger benches & two oarsmen (bow & stern)
+  // Wooden passenger benches & starboard/port rowing oars (sculpted 3d-maker oarsmen mount at bow & stern in VesselLayer)
   b.box(-0.58, 0.62, 0, 0.28, 0.26, 4.4, wood);
   b.box(0.58, 0.62, 0, 0.28, 0.26, 4.4, wood);
-  for (const z of [-3.9, 3.7]) {
-    b.box(0, 0.96, z, 0.42, 0.72, 0.3, shirt);
-    b.box(0, 1.46, z, 0.24, 0.24, 0.24, skin);
-  }
+  b.box(0.68, 0.86, -3.1, 0.07, 0.07, 3.4, wood);
+  b.box(-0.68, 0.86, 2.9, 0.07, 0.07, 3.4, wood);
 
   return b.finish('venice-traghetto', 'Grand Canal Traghetto', 'vessel');
 }

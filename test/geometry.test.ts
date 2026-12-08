@@ -12,7 +12,14 @@ import { MeshBuilder, fillFlatPolygon, rgb } from '../src/render/builder.ts';
 import { BirdsLayer } from '../src/render/dynamic/birds-layer.ts';
 import { PeopleLayer } from '../src/render/dynamic/people-layer.ts';
 import { VesselLayer } from '../src/render/dynamic/vessel-layer.ts';
-import { assertRequiredModels, decodeModel, type Model, type ModelInfo } from '../src/render/models/library.ts';
+import {
+  assertRequiredModels,
+  CHARACTER_MODEL_IDS,
+  decodeModel,
+  type Model,
+  type ModelInfo,
+} from '../src/render/models/library.ts';
+import { buildHumanoidMotionAtlas, evaluateSkinnedVertex, VENICE_CLIP_NAMES } from '../src/render/models/motions.ts';
 import { hazeFor, stepHaze } from '../src/render/stage.ts';
 import { buildBridgesAndRails } from '../src/render/static/bridges.ts';
 import { buildBuildings } from '../src/render/static/buildings.ts';
@@ -370,13 +377,61 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     // F23: partially zeroing a real vessel binary leaving only 1 surviving triangle MUST also throw!
     const vapInfo = vessels.find((m) => m.id === 'venice-vaporetto')!;
     const partialZero = new Uint8Array(readFileSync(join(repoRoot, 'public/models', vapInfo.file)));
-    for (let i = 2190; i <= 3119 && i < partialZero.length; i += 1) partialZero[i] = 0;
+    const vapIdxOff = Math.ceil((vapInfo.vertices * 6 + vapInfo.vertices) / 4) * 4;
+    for (let i = vapIdxOff + 6; i < vapIdxOff + vapInfo.triangles * 6 && i < partialZero.length; i += 1) partialZero[i] = 0;
     expect(() => decodeModel(vapInfo, partialZero.buffer.slice(partialZero.byteOffset, partialZero.byteOffset + partialZero.byteLength))).toThrow(
       /degenerate model geometry/i,
     );
     const corrupt = new ArrayBuffer(offset + sampleInfo.triangles * 6);
     new Uint16Array(corrupt, offset, 3).set([0, 1, sampleInfo.vertices + 5]);
     expect(() => decodeModel(sampleInfo, corrupt)).toThrow(/Corrupt index/);
+
+    // M3: verify ALL 36 3d-maker + original Venetian models decode cleanly, all 15 characters are skinned
+    // on the 19-bone studio rig, and humanoid-motions.bin decodes all 85 CC0 clips with grounded 0 mm soles.
+    expect(index.models.length, 'shipped 3d-maker + original model count').toBeGreaterThanOrEqual(36);
+    for (const cid of CHARACTER_MODEL_IDS) {
+      const cInfo = index.models.find((m) => m.id === cid);
+      expect(cInfo, `character silhouette ${cid} present in index.json`).toBeDefined();
+      expect(cInfo!.skinned, `${cid} carries 19-bone skin weights`).toBe(true);
+    }
+    for (const info of index.models) {
+      const buf = readFileSync(join(repoRoot, 'public/models', info.file));
+      expect(buf.byteLength, `${info.file} strictly under 512 KiB tracked-binary limit`).toBeLessThan(512 * 1024);
+      const m = decodeModel(info, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+      if (info.skinned) {
+        const si = m.geometry.getAttribute('aSkinIndex');
+        const sw = m.geometry.getAttribute('aSkinWeight');
+        expect(si && si.count === info.vertices, `${info.id} aSkinIndex count`).toBe(true);
+        expect(sw && sw.count === info.vertices, `${info.id} aSkinWeight count`).toBe(true);
+      }
+      m.geometry.dispose();
+    }
+    const motionBytes = readFileSync(join(repoRoot, 'public/models/humanoid-motions.bin'));
+    expect(motionBytes.byteLength, 'humanoid-motions.bin strictly under 512 KiB').toBeLessThan(512 * 1024);
+    const motionAtlas = buildHumanoidMotionAtlas(motionBytes);
+    expect(motionAtlas.totalPackClips).toBe(85);
+    expect(motionAtlas.clipDurations.length).toBe(VENICE_CLIP_NAMES.length);
+    for (let i = 0; i < motionAtlas.data.length; i += 1) {
+      expect(Number.isFinite(motionAtlas.data[i]), `finite bone matrix entry ${i}`).toBe(true);
+    }
+    const personInfo = index.models.find((m) => m.id === 'venice-person')!;
+    const personBuf = readFileSync(join(repoRoot, 'public/models', personInfo.file));
+    const personModel = decodeModel(personInfo, personBuf.buffer.slice(personBuf.byteOffset, personBuf.byteOffset + personBuf.byteLength));
+    const ppPos = personModel.geometry.getAttribute('position');
+    const ppSi = personModel.geometry.getAttribute('aSkinIndex');
+    const ppSw = personModel.geometry.getAttribute('aSkinWeight');
+    const skOut = new THREE.Vector3();
+    for (let c = 0; c < VENICE_CLIP_NAMES.length; c += 1) {
+      let minSkY = Infinity;
+      for (let i = 0; i < ppPos.count; i += 1) {
+        evaluateSkinnedVertex(motionAtlas, c, 0.7, 1, ppPos.getX(i), ppPos.getY(i), ppPos.getZ(i), ppSi.getX(i), ppSi.getY(i), ppSw.getX(i), ppSw.getY(i), skOut);
+        if (skOut.y < minSkY) minSkY = skOut.y;
+      }
+      expect(minSkY, `clip ${VENICE_CLIP_NAMES[c]} grounded sole >= 0 and <= 0.04 m`).toBeGreaterThanOrEqual(0);
+      expect(minSkY, `clip ${VENICE_CLIP_NAMES[c]} grounded sole <= 0.04 m`).toBeLessThanOrEqual(0.04);
+    }
+    personModel.geometry.dispose();
+    motionAtlas.dispose();
 
     const handcartInfo = index.models.find((m) => m.id === 'venice-handcart')!;
     const hcBuf = readFileSync(join(repoRoot, 'public/models', handcartInfo.file));
@@ -932,7 +987,6 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     // Dynamic foreground street-furniture occlusion check across real Piazza San Marco cafés & Rialto market stalls (Round 9 Finding 6)
     {
       const sfRc = new THREE.Raycaster();
-      const sfCrowd = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
       const sfM = new THREE.Matrix4();
       const propBoxes: [number, number, number, number][] = [];
       for (const name of ['venice-campo-cafes', 'venice-market-stalls']) {
@@ -947,47 +1001,48 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       let checkedSfBlocked = 0;
       let attempts = 0;
       const sfCam = new THREE.PerspectiveCamera(42, 1920 / 1080, 0.5, 5000);
-      for (let i = 0; i < sfCrowd.count && checkedSfBlocked < 5 && attempts < 24; i += 1) {
-        sfCrowd.getMatrixAt(i, sfM);
-        const px = sfM.elements[12];
-        const py = sfM.elements[13] + 0.9;
-        const pz = sfM.elements[14];
-        // Find a real street-life prop within 16 m of this live pedestrian
-        let targetProp: [number, number, number, number] | null = null;
-        for (let c = 0; c < propBoxes.length; c += 1) {
-          const d = Math.hypot(propBoxes[c][0] - px, propBoxes[c][2] - pz);
-          if (d >= 2.2 && d <= 16.0) {
-            targetProp = propBoxes[c];
-            break;
+      for (const sfCrowd of pLayer.crowdMeshes) {
+        for (let i = 0; i < sfCrowd.count && checkedSfBlocked < 5 && attempts < 24; i += 1) {
+          sfCrowd.getMatrixAt(i, sfM);
+          const px = sfM.elements[12];
+          const py = sfM.elements[13] + 0.9;
+          const pz = sfM.elements[14];
+          let targetProp: [number, number, number, number] | null = null;
+          for (let c = 0; c < propBoxes.length; c += 1) {
+            const d = Math.hypot(propBoxes[c][0] - px, propBoxes[c][2] - pz);
+            if (d >= 2.2 && d <= 16.0) {
+              targetProp = propBoxes[c];
+              break;
+            }
           }
+          if (!targetProp) continue;
+          attempts += 1;
+          const vx = targetProp[0] - px;
+          const vy = targetProp[1] - py;
+          const vz = targetProp[2] - pz;
+          const vLen = Math.hypot(vx, vy, vz) || 1;
+          const camDist = 5.0;
+          sfCam.position.set(
+            targetProp[0] + (vx / vLen) * camDist,
+            targetProp[1] + (vy / vLen) * camDist,
+            targetProp[2] + (vz / vLen) * camDist,
+          );
+          sfCam.lookAt(px, py, pz);
+          sfCam.updateMatrixWorld(true);
+          const sp = screenOf(sfCam, px, -pz, py, 1920, 1080);
+          if (!sp.onScreen || sp.sx < 2 || sp.sx > 1918 || sp.sy < 2 || sp.sy > 1078) continue;
+          const pDist = Math.hypot(px - sfCam.position.x, py - sfCam.position.y, pz - sfCam.position.z);
+          sfRc.setFromCamera(new THREE.Vector2((sp.sx / 1920) * 2 - 1, -(sp.sy / 1080) * 2 + 1), sfCam);
+          const sfHits = sfRc.intersectObject(streetLife.group, true);
+          if (sfHits.length === 0 || sfHits[0].distance >= pDist - 0.35) continue;
+          const pick = pickEntity(sim, sfCam, sp.sx, sp.sy, 1920, 1080, prodOccluders, vLayer.group, pLayer.group);
+          expect(pick, `pedestrian occluded behind foreground street-life prop`).not.toEqual({
+            kind: 'person',
+            id: (sfCrowd.userData.personIds as number[])[i],
+          });
+          checkedSfBlocked += 1;
         }
-        if (!targetProp) continue;
-        attempts += 1;
-        // Place camera collinear along (pedestrian -> canopyCenter) extended 5 m past the canopy so the ray pierces the solid awning!
-        const vx = targetProp[0] - px;
-        const vy = targetProp[1] - py;
-        const vz = targetProp[2] - pz;
-        const vLen = Math.hypot(vx, vy, vz) || 1;
-        const camDist = 5.0;
-        sfCam.position.set(
-          targetProp[0] + (vx / vLen) * camDist,
-          targetProp[1] + (vy / vLen) * camDist,
-          targetProp[2] + (vz / vLen) * camDist,
-        );
-        sfCam.lookAt(px, py, pz);
-        sfCam.updateMatrixWorld(true);
-        const sp = screenOf(sfCam, px, -pz, py, 1920, 1080);
-        if (!sp.onScreen || sp.sx < 2 || sp.sx > 1918 || sp.sy < 2 || sp.sy > 1078) continue;
-        const pDist = Math.hypot(px - sfCam.position.x, py - sfCam.position.y, pz - sfCam.position.z);
-        sfRc.setFromCamera(new THREE.Vector2((sp.sx / 1920) * 2 - 1, -(sp.sy / 1080) * 2 + 1), sfCam);
-        const sfHits = sfRc.intersectObject(streetLife.group, true);
-        if (sfHits.length === 0 || sfHits[0].distance >= pDist - 0.35) continue;
-        const pick = pickEntity(sim, sfCam, sp.sx, sp.sy, 1920, 1080, prodOccluders, vLayer.group, pLayer.group);
-        expect(pick, `pedestrian occluded behind foreground street-life prop`).not.toEqual({
-          kind: 'person',
-          id: (sfCrowd.userData.personIds as number[])[i],
-        });
-        checkedSfBlocked += 1;
+        if (checkedSfBlocked >= 5) break;
       }
       expect(checkedSfBlocked).toBeGreaterThanOrEqual(3);
     }
@@ -996,28 +1051,30 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     pLayer.group.traverse((obj) => {
       if (obj instanceof THREE.InstancedMesh && obj.count > 0) obj.computeBoundingSphere();
     });
-    const riCrowd = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
     const riM = new THREE.Matrix4();
     let riDirectVerified = 0;
-    for (let i = 0; i < riCrowd.count && riDirectVerified < 5; i += 1) {
-      riCrowd.getMatrixAt(i, riM);
-      const sp = screenOf(riCam, riM.elements[12], -riM.elements[14], riM.elements[13] + 1.0, 1920, 1080);
-      if (!sp.onScreen || sp.sx < 2 || sp.sx > 1918 || sp.sy < 2 || sp.sy > 1078) continue;
-      riRc.setFromCamera(new THREE.Vector2((sp.sx / 1920) * 2 - 1, -(sp.sy / 1080) * 2 + 1), riCam);
-      const riPHits = riRc.intersectObject(pLayer.group, true);
-      if (riPHits.length === 0 || riPHits[0].instanceId === undefined) continue;
-      const riVHits = riRc.intersectObject(vLayer.group, true);
-      const riOcc = riRc.intersectObjects(prodOccluders, true);
-      const occD = riOcc[0]?.distance ?? Infinity;
-      const vD = riVHits[0]?.distance ?? Infinity;
-      if (riPHits[0].distance >= occD - 0.05 || riPHits[0].distance >= vD) continue;
-      const expectedPid = (riPHits[0].object.userData?.personIds as number[])?.[riPHits[0].instanceId];
-      expect(expectedPid).toBeDefined();
-      expect(pickEntity(sim, riCam, sp.sx, sp.sy, 1920, 1080, prodOccluders, vLayer.group, pLayer.group)).toEqual({
-        kind: 'person',
-        id: expectedPid,
-      });
-      riDirectVerified += 1;
+    for (const riCrowd of pLayer.crowdMeshes) {
+      for (let i = 0; i < riCrowd.count && riDirectVerified < 5; i += 1) {
+        riCrowd.getMatrixAt(i, riM);
+        const sp = screenOf(riCam, riM.elements[12], -riM.elements[14], riM.elements[13] + 1.0, 1920, 1080);
+        if (!sp.onScreen || sp.sx < 2 || sp.sx > 1918 || sp.sy < 2 || sp.sy > 1078) continue;
+        riRc.setFromCamera(new THREE.Vector2((sp.sx / 1920) * 2 - 1, -(sp.sy / 1080) * 2 + 1), riCam);
+        const riPHits = riRc.intersectObject(pLayer.group, true);
+        if (riPHits.length === 0 || riPHits[0].instanceId === undefined) continue;
+        const riVHits = riRc.intersectObject(vLayer.group, true);
+        const riOcc = riRc.intersectObjects(prodOccluders, true);
+        const occD = riOcc[0]?.distance ?? Infinity;
+        const vD = riVHits[0]?.distance ?? Infinity;
+        if (riPHits[0].distance >= occD - 0.05 || riPHits[0].distance >= vD) continue;
+        const expectedPid = (riPHits[0].object.userData?.personIds as number[])?.[riPHits[0].instanceId];
+        expect(expectedPid).toBeDefined();
+        expect(pickEntity(sim, riCam, sp.sx, sp.sy, 1920, 1080, prodOccluders, vLayer.group, pLayer.group)).toEqual({
+          kind: 'person',
+          id: expectedPid,
+        });
+        riDirectVerified += 1;
+      }
+      if (riDirectVerified >= 5) break;
     }
     expect(riDirectVerified, 'verified unobstructed Rialto pedestrians').toBeGreaterThanOrEqual(3);
     // In 11:30 Overview, EVERY unobstructed vessel mesh hit must pick that exact vessel ID (never a neighbor!),
@@ -1084,7 +1141,6 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(propBldgPenetrations).toBe(0);
     let verifiedPeopleAcrossPresets = 0;
     let presetsWithHits = 0;
-    const crowdForPick = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
     const pmTmp = new THREE.Matrix4();
     const isSolidForPick = (x: number, y: number): boolean => {
       const onIsl = layout.land.islands.some(
@@ -1107,19 +1163,21 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     };
     for (const preset of PRESETS) {
       const cam = makeProdCam(preset.id);
-      // Sort on-screen crowd candidates nearest-to-camera first so unobstructed foreground people are found in ~5 raycasts instead of 500!
-      const cands: { i: number; sx: number; sy: number; d2: number }[] = [];
-      for (let i = 0; i < crowdForPick.count; i += 1) {
-        crowdForPick.getMatrixAt(i, pmTmp);
-        const wx = pmTmp.elements[12];
-        const wy = pmTmp.elements[13] + 1.0;
-        const wz = pmTmp.elements[14];
-        const sp = screenOf(cam, wx, -wz, wy, 1920, 1080);
-        if (!sp.onScreen || sp.sx < 2 || sp.sx > 1918 || sp.sy < 2 || sp.sy > 1078) continue;
-        const dx = wx - cam.position.x;
-        const dy = wy - cam.position.y;
-        const dz = wz - cam.position.z;
-        cands.push({ i, sx: sp.sx, sy: sp.sy, d2: dx * dx + dy * dy + dz * dz });
+      // Sort on-screen crowd candidates across ALL 15 silhouettes nearest-to-camera first (F22)
+      const cands: { sx: number; sy: number; d2: number }[] = [];
+      for (const crowdForPick of pLayer.crowdMeshes) {
+        for (let i = 0; i < crowdForPick.count; i += 1) {
+          crowdForPick.getMatrixAt(i, pmTmp);
+          const wx = pmTmp.elements[12];
+          const wy = pmTmp.elements[13] + 1.0;
+          const wz = pmTmp.elements[14];
+          const sp = screenOf(cam, wx, -wz, wy, 1920, 1080);
+          if (!sp.onScreen || sp.sx < 2 || sp.sx > 1918 || sp.sy < 2 || sp.sy > 1078) continue;
+          const dx = wx - cam.position.x;
+          const dy = wy - cam.position.y;
+          const dz = wz - cam.position.z;
+          cands.push({ sx: sp.sx, sy: sp.sy, d2: dx * dx + dy * dy + dz * dz });
+        }
       }
       cands.sort((a, b) => a.d2 - b.d2);
       let perPreset = 0;
@@ -1161,30 +1219,50 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
 
     // F32: PeopleLayer verifies EVERY decoded shoe & handcart wheel vertex sits strictly on solid stone,
     // piecewise-linear rendered bridge decks, or deployed Acqua Alta passerelle WITHOUT floating (and shadows stay grounded!)
-    const maxDeckZAt = (x: number, y: number): number => {
-      let best = -Infinity;
-      for (const br of layout.streets.bridges) {
+    const brFast = layout.streets.bridges
+      .map((br) => {
         const dx = br.x1 - br.x0;
         const dy = br.y1 - br.y0;
         const len = Math.hypot(dx, dy);
-        if (len < 1) continue;
-        const proj = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
-        if (proj < 0 || proj > len) continue;
-        const perp = Math.abs(-(x - br.x0) * dy + (y - br.y0) * dx) / len;
-        if (perp > br.width * 0.5) continue;
+        const hw = br.width * 0.5;
         const segs =
           br.style === 'rialto'
             ? 16
             : br.style === 'accademia' || br.style === 'scalzi' || br.style === 'costituzione'
               ? 12
               : 6;
-        const u = Math.max(0, Math.min(1, proj / len));
-        const segF = u * segs;
-        const i0 = Math.min(segs - 1, Math.floor(segF));
+        return {
+          x0: br.x0,
+          y0: br.y0,
+          dx,
+          dy,
+          len,
+          hw,
+          segs,
+          arch: br.arch,
+          baseZ: elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5),
+          minX: Math.min(br.x0, br.x1) - hw - 0.5,
+          maxX: Math.max(br.x0, br.x1) + hw + 0.5,
+          minY: Math.min(br.y0, br.y1) - hw - 0.5,
+          maxY: Math.max(br.y0, br.y1) + hw + 0.5,
+        };
+      })
+      .filter((b) => b.len >= 1);
+    const maxDeckZAt = (x: number, y: number): number => {
+      let best = -Infinity;
+      for (let i = 0; i < brFast.length; i += 1) {
+        const br = brFast[i];
+        if (x < br.minX || x > br.maxX || y < br.minY || y > br.maxY) continue;
+        const proj = ((x - br.x0) * br.dx + (y - br.y0) * br.dy) / br.len;
+        if (proj < 0 || proj > br.len) continue;
+        const perp = Math.abs(-(x - br.x0) * br.dy + (y - br.y0) * br.dx) / br.len;
+        if (perp > br.hw) continue;
+        const u = Math.max(0, Math.min(1, proj / br.len));
+        const segF = u * br.segs;
+        const i0 = Math.min(br.segs - 1, Math.floor(segF));
         const frac = segF - i0;
-        const baseZ = elevationAt((br.x0 + br.x1) * 0.5, (br.y0 + br.y1) * 0.5);
-        const z0 = baseZ + 0.25 + bridgeArchOffset(i0 / segs, br.arch);
-        const z1 = baseZ + 0.25 + bridgeArchOffset((i0 + 1) / segs, br.arch);
+        const z0 = br.baseZ + 0.25 + bridgeArchOffset(i0 / br.segs, br.arch);
+        const z1 = br.baseZ + 0.25 + bridgeArchOffset((i0 + 1) / br.segs, br.arch);
         const z = z0 + (z1 - z0) * frac;
         if (z > best) best = z;
       }
@@ -1206,10 +1284,35 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       }
       return false;
     };
+    const makeRingBox = (outer: readonly number[], holes?: readonly (readonly number[])[]) => {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < outer.length; i += 2) {
+        if (outer[i] < x0) x0 = outer[i];
+        if (outer[i] > x1) x1 = outer[i];
+        if (outer[i + 1] < y0) y0 = outer[i + 1];
+        if (outer[i + 1] > y1) y1 = outer[i + 1];
+      }
+      return { x0, y0, x1, y1, outer, holes };
+    };
+    const islFast = layout.land.islands.map((isl) => makeRingBox(isl.poly.outer, isl.poly.holes));
+    const cutFast = layout.land.canalCutouts.map((c) => makeRingBox(c.outer, c.holes));
     const isSolid = (x: number, y: number): boolean => {
-      const inIsl = layout.land.islands.some((i) => pointInFlatRing(x, y, i.poly.outer) && !(i.poly.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
+      let inIsl = false;
+      for (let i = 0; i < islFast.length; i += 1) {
+        const b = islFast[i];
+        if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) continue;
+        if (pointInFlatRing(x, y, b.outer) && !(b.holes?.some((h) => pointInFlatRing(x, y, h)))) {
+          inIsl = true;
+          break;
+        }
+      }
       if (!inIsl) return false;
-      return !layout.land.canalCutouts.some((c) => pointInFlatRing(x, y, c.outer) && !(c.holes ?? []).some((h) => pointInFlatRing(x, y, h)));
+      for (let i = 0; i < cutFast.length; i += 1) {
+        const b = cutFast[i];
+        if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) continue;
+        if (pointInFlatRing(x, y, b.outer) && !(b.holes?.some((h) => pointInFlatRing(x, y, h)))) return false;
+      }
+      return true;
     };
     const pMod = models.get('venice-person')!;
     const cMod = models.get('venice-handcart')!;
@@ -1239,7 +1342,6 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     let shadowDefects = 0;
     const auditPeopleSnapshot = (people: typeof sim.people.people, tSec: number, passerelleOn = false): void => {
       pLayer.update(people, tSec, passerelleOn);
-      const crowdMesh = pLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
       const shadowMesh = pLayer.group.getObjectByName('venice-crowd-shadows') as THREE.InstancedMesh;
       const cartMesh = pLayer.group.getObjectByName('venice-handcarts') as THREE.InstancedMesh;
       const shSamples: [number, number, number][] = [];
@@ -1247,40 +1349,42 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         for (const sz of [-0.3, 0, 0.3]) shSamples.push([sx, 0, sz]);
       }
       const pByIdSnap = new Map(people.map((pp) => [pp.id, pp]));
-      const snapIds = crowdMesh.userData.personIds as number[];
       const plBridgeCheck = pLayer as unknown as {
         deckInfoAt: (x: number, y: number, targetZ?: number) => { z: number } | null;
       };
-      for (let i = 0; i < crowdMesh.count; i += 1) {
-        crowdMesh.getMatrixAt(i, mTmp);
-        const pRec = pByIdSnap.get(snapIds[i]);
-        const onGroundUnderpass = pRec !== undefined && pRec.z <= elevationAt(pRec.x, pRec.y) + 0.08;
-        const targetZ = onGroundUnderpass ? -1e9 : (pRec?.z ?? Infinity);
-        let minSoleGap = Infinity;
-        for (const [lx, ly, lz] of pSoles) {
-          vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
-          const wx = vTmp.x, wy = -vTmp.z, wz = vTmp.y;
-          const dzAny = maxDeckZAt(wx, wy);
-          if (dzAny === -Infinity && !isSolid(wx, wy)) {
-            overWaterPeople += 1;
-            break;
+      for (const crowdMesh of pLayer.crowdMeshes) {
+        const snapIds = crowdMesh.userData.personIds as number[];
+        for (let i = 0; i < crowdMesh.count; i += 1) {
+          crowdMesh.getMatrixAt(i, mTmp);
+          const pRec = pByIdSnap.get(snapIds[i]);
+          const onGroundUnderpass = pRec !== undefined && pRec.z <= elevationAt(pRec.x, pRec.y) + 0.08;
+          const targetZ = onGroundUnderpass ? -1e9 : (pRec?.z ?? Infinity);
+          let minSoleGap = Infinity;
+          for (const [lx, ly, lz] of pSoles) {
+            vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
+            const wx = vTmp.x, wy = -vTmp.z, wz = vTmp.y;
+            const dzAny = maxDeckZAt(wx, wy);
+            if (dzAny === -Infinity && !isSolid(wx, wy)) {
+              overWaterPeople += 1;
+              break;
+            }
+            const ownDeck = plBridgeCheck.deckInfoAt(wx, wy, targetZ)?.z ?? -Infinity;
+            const surf = ownDeck > -Infinity ? ownDeck : passerelleOn && isOnRenderedPasserella(wx, wy) ? 1.48 : elevationAt(wx, wy);
+            if (wz < surf - 0.01) {
+              belowDeckPeople += 1;
+              break;
+            }
+            if (wz - surf < minSoleGap) minSoleGap = wz - surf;
           }
-          const ownDeck = plBridgeCheck.deckInfoAt(wx, wy, targetZ)?.z ?? -Infinity;
-          const surf = ownDeck > -Infinity ? ownDeck : passerelleOn && isOnRenderedPasserella(wx, wy) ? 1.48 : elevationAt(wx, wy);
-          if (wz < surf - 0.01) {
-            belowDeckPeople += 1;
-            break;
-          }
-          if (wz - surf < minSoleGap) minSoleGap = wz - surf;
-        }
-        if (minSoleGap > 0.12) floatingPeople += 1;
-        for (const [lx, ly, lz] of pShins) {
-          vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
-          const wx = vTmp.x, wy = -vTmp.z, wz = vTmp.y;
-          const ownDeck = plBridgeCheck.deckInfoAt(wx, wy, targetZ)?.z ?? -Infinity;
-          if (ownDeck > -Infinity && wz < ownDeck - 0.01) {
-            belowDeckPeople += 1;
-            break;
+          if (minSoleGap > 0.12) floatingPeople += 1;
+          for (const [lx, ly, lz] of pShins) {
+            vTmp.set(lx, ly, lz).applyMatrix4(mTmp);
+            const wx = vTmp.x, wy = -vTmp.z, wz = vTmp.y;
+            const ownDeck = plBridgeCheck.deckInfoAt(wx, wy, targetZ)?.z ?? -Infinity;
+            if (ownDeck > -Infinity && wz < ownDeck - 0.01) {
+              belowDeckPeople += 1;
+              break;
+            }
           }
         }
       }
@@ -1806,6 +1910,30 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     }
     expect(ghostCanalWalls).toBe(0);
 
+    // 8b. M3: Verify 3d-maker instanced Venetian street props (ferale lanterns, wellheads, bricole, bollards, urns, benches)
+    const propsModels = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets, models);
+    for (const propName of ['venice-lantern-posts', 'venice-wellheads', 'venice-bricole', 'venice-bollards', 'venice-benches-stone', 'venice-olive-urns']) {
+      const im = propsModels.group.getObjectByName(propName) as THREE.InstancedMesh | undefined;
+      expect(im, `3d-maker prop batch ${propName} exists`).toBeDefined();
+      expect(im!.count, `3d-maker prop batch ${propName} has >= 1 valid placement`).toBeGreaterThan(0);
+    }
+    const bricoleMesh = propsModels.group.getObjectByName('venice-bricole') as THREE.InstancedMesh;
+    const brM = new THREE.Matrix4();
+    let bricoleOnLand = 0;
+    for (let i = 0; i < bricoleMesh.count; i += 1) {
+      bricoleMesh.getMatrixAt(i, brM);
+      const bx = brM.elements[12];
+      const by = -brM.elements[14];
+      const onIsl = layout.land.islands.some(
+        (isl) => pointInFlatRing(bx, by, isl.poly.outer) && !(isl.poly.holes ?? []).some((h) => pointInFlatRing(bx, by, h)),
+      );
+      const inCut = layout.land.canalCutouts.some(
+        (c) => pointInFlatRing(bx, by, c.outer) && !(c.holes ?? []).some((h) => pointInFlatRing(bx, by, h)),
+      );
+      if (onIsl && !inCut) bricoleOnLand += 1;
+    }
+    expect(bricoleOnLand, 'zero lagoon bricole sit on dry island paving (M3)').toBe(0);
+
     for (const m of models.values()) m.geometry.dispose();
   });
 
@@ -1848,9 +1976,10 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     vesselLayer.capturePrev(sim.marine.vessels);
     sim.step();
 
-    const pMesh = peopleLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
-    const strideAttr = pMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
-    expect(strideAttr).toBeDefined();
+    expect(peopleLayer.crowdMeshes.length, 'all 15 diverse Venetian character silhouettes instantiated').toBeGreaterThanOrEqual(15);
+    for (const cm of peopleLayer.crowdMeshes) {
+      expect(cm.geometry.getAttribute('aStride')).toBeDefined();
+    }
 
     const alphas = [0, 0.25, 0.5, 0.75, 1.0];
     const pTraj = new Map<number, { x: number; y: number; z: number }[]>();
@@ -1865,22 +1994,25 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const a = alphas[ai];
       peopleLayer.update(sim.people.people, 1.0 + a, sim.tide.passerelleDeployed, a);
       vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 1.0 + a, 0, 0, undefined, a);
-      const pIds = pMesh.userData.personIds as number[];
-      for (let i = 0; i < pMesh.count; i += 1) {
-        pMesh.getMatrixAt(i, tmpM);
-        tmpP.setFromMatrixPosition(tmpM);
-        const id = pIds[i];
-        let arr = pTraj.get(id);
-        if (!arr) {
-          arr = [];
-          pTraj.set(id, arr);
-        }
-        arr.push({ x: tmpP.x, y: -tmpP.z, z: tmpP.y });
-        if (ai === 2) {
-          const pObj = personById.get(id);
-          const amp = strideAttr.getY(i);
-          if (pObj && pObj.speedMs > 0.5 && amp > 0.3) walkingGaitActive += 1;
-          if (pObj && pObj.speedMs < 0.05 && amp === 0) standingGaitZero += 1;
+      for (const pMesh of peopleLayer.crowdMeshes) {
+        const strideAttr = pMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+        const pIds = pMesh.userData.personIds as number[];
+        for (let i = 0; i < pMesh.count; i += 1) {
+          pMesh.getMatrixAt(i, tmpM);
+          tmpP.setFromMatrixPosition(tmpM);
+          const id = pIds[i];
+          let arr = pTraj.get(id);
+          if (!arr) {
+            arr = [];
+            pTraj.set(id, arr);
+          }
+          arr.push({ x: tmpP.x, y: -tmpP.z, z: tmpP.y });
+          if (ai === 2) {
+            const pObj = personById.get(id);
+            const amp = strideAttr.getY(i);
+            if (pObj && pObj.speedMs > 0.5 && amp > 0.3) walkingGaitActive += 1;
+            if (pObj && pObj.speedMs < 0.05 && amp === 0) standingGaitZero += 1;
+          }
         }
       }
       for (const v of sim.marine.vessels) {
@@ -1940,7 +2072,6 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const openSim = new Sim(layout, { seed: 7, startTime: 9 * 3600 });
     openSim.run(300);
     const openPl = new PeopleLayer(models, layout);
-    const openMesh = openPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
     openPl.update(openSim.people.people, 0, openSim.tide.passerelleDeployed, 1);
     const prevOpen = new Map<number, { x: number; y: number; z: number; state: string }>();
     let openMaxH = 0;
@@ -1953,23 +2084,25 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       for (let sub = 1; sub <= 10; sub += 1) {
         const a = sub / 10;
         openPl.update(openSim.people.people, sec + a, openSim.tide.passerelleDeployed, a);
-        const ids = openMesh.userData.personIds as number[];
-        for (let i = 0; i < openMesh.count; i += 1) {
-          const id = ids[i];
-          openMesh.getMatrixAt(i, tmpM);
-          tmpP.setFromMatrixPosition(tmpM);
-          const po = byId.get(id);
-          if (!po) continue;
-          const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y, state: po.state };
-          const pr = prevOpen.get(id);
-          if (pr && pr.state === cur.state && isWalkState(po.state)) {
-            const dh = Math.hypot(cur.x - pr.x, cur.y - pr.y);
-            const dz = Math.abs(cur.z - pr.z);
-            if (dh > openMaxH) openMaxH = dh;
-            if (dz > openMaxZ) openMaxZ = dz;
-            if (dz > 0.22) openVertJumps += 1;
+        for (const openMesh of openPl.crowdMeshes) {
+          const ids = openMesh.userData.personIds as number[];
+          for (let i = 0; i < openMesh.count; i += 1) {
+            const id = ids[i];
+            openMesh.getMatrixAt(i, tmpM);
+            tmpP.setFromMatrixPosition(tmpM);
+            const po = byId.get(id);
+            if (!po) continue;
+            const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y, state: po.state };
+            const pr = prevOpen.get(id);
+            if (pr && pr.state === cur.state && isWalkState(po.state)) {
+              const dh = Math.hypot(cur.x - pr.x, cur.y - pr.y);
+              const dz = Math.abs(cur.z - pr.z);
+              if (dh > openMaxH) openMaxH = dh;
+              if (dz > openMaxZ) openMaxZ = dz;
+              if (dz > 0.22) openVertJumps += 1;
+            }
+            prevOpen.set(id, cur);
           }
-          prevOpen.set(id, cur);
         }
       }
     }
@@ -1980,17 +2113,21 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const appOpenSim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - 720 });
     appOpenSim.warmUp(719);
     const appOpenPl = new PeopleLayer(models, layout);
-    const appOpenMesh = appOpenPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
     appOpenPl.update(appOpenSim.people.people, 0, appOpenSim.tide.passerelleDeployed, 1);
     appOpenPl.capturePrev();
     appOpenSim.step();
     appOpenPl.update(appOpenSim.people.people, 0, appOpenSim.tide.passerelleDeployed, 1);
     const prevApp = new Map<number, { x: number; y: number; z: number; state: string }>();
-    const appStride = appOpenMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
     const appVertAttr = models.get('venice-person')!.geometry.getAttribute('position');
     const appBodyVerts: [number, number, number][] = [];
+    const seenAppV = new Set<string>();
     for (let vi = 0; vi < appVertAttr.count; vi += 1) {
-      appBodyVerts.push([appVertAttr.getX(vi), appVertAttr.getY(vi), appVertAttr.getZ(vi)]);
+      const vx = appVertAttr.getX(vi), vy = appVertAttr.getY(vi), vz = appVertAttr.getZ(vi);
+      const vk = `${Math.round(vx * 50)},${Math.round(vy * 50)},${Math.round(vz * 50)}`;
+      if (!seenAppV.has(vk)) {
+        seenAppV.add(vk);
+        appBodyVerts.push([vx, vy, vz]);
+      }
     }
     const evalAppBody = (e: readonly number[], gPhase: number, gAmp: number): Float64Array => {
       const out = new Float64Array(appBodyVerts.length * 3);
@@ -2067,29 +2204,35 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         appOpenPl.update(appOpenSim.people.people, sec + a0, appOpenSim.tide.passerelleDeployed, a0);
         const z0 = new Map<number, number>();
         const v0 = isEnd ? new Map<number, Float64Array>() : null;
-        const ids0 = appOpenMesh.userData.personIds as number[];
-        for (let i = 0; i < appOpenMesh.count; i += 1) {
-          appOpenMesh.getMatrixAt(i, tmpM);
-          z0.set(ids0[i], tmpM.elements[13]);
-          if (v0) v0.set(ids0[i], evalAppBody(tmpM.elements, appStride.getX(i), appStride.getY(i)));
+        for (const appOpenMesh of appOpenPl.crowdMeshes) {
+          const appStride = appOpenMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+          const ids0 = appOpenMesh.userData.personIds as number[];
+          for (let i = 0; i < appOpenMesh.count; i += 1) {
+            appOpenMesh.getMatrixAt(i, tmpM);
+            z0.set(ids0[i], tmpM.elements[13]);
+            if (v0) v0.set(ids0[i], evalAppBody(tmpM.elements, appStride.getX(i), appStride.getY(i)));
+          }
         }
         appOpenPl.update(appOpenSim.people.people, sec + a1, appOpenSim.tide.passerelleDeployed, a1);
-        const ids1 = appOpenMesh.userData.personIds as number[];
-        for (let i = 0; i < appOpenMesh.count; i += 1) {
-          appOpenMesh.getMatrixAt(i, tmpM);
-          const prevZ = z0.get(ids1[i]);
-          if (prevZ !== undefined) {
-            const mdz = Math.abs(tmpM.elements[13] - prevZ);
-            if (mdz > maxMicroAll) maxMicroAll = mdz;
-            if (isEnd && mdz > maxEndpointMicro) maxEndpointMicro = mdz;
-          }
-          if (v0) {
-            const pv = v0.get(ids1[i]);
-            if (pv) {
-              const cv = evalAppBody(tmpM.elements, appStride.getX(i), appStride.getY(i));
-              for (let k = 0; k < cv.length; k += 3) {
-                const dv = Math.hypot(cv[k] - pv[k], cv[k + 1] - pv[k + 1], cv[k + 2] - pv[k + 2]);
-                if (dv > maxEndpointBodyVertMicro) maxEndpointBodyVertMicro = dv;
+        for (const appOpenMesh of appOpenPl.crowdMeshes) {
+          const appStride = appOpenMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+          const ids1 = appOpenMesh.userData.personIds as number[];
+          for (let i = 0; i < appOpenMesh.count; i += 1) {
+            appOpenMesh.getMatrixAt(i, tmpM);
+            const prevZ = z0.get(ids1[i]);
+            if (prevZ !== undefined) {
+              const mdz = Math.abs(tmpM.elements[13] - prevZ);
+              if (mdz > maxMicroAll) maxMicroAll = mdz;
+              if (isEnd && mdz > maxEndpointMicro) maxEndpointMicro = mdz;
+            }
+            if (v0) {
+              const pv = v0.get(ids1[i]);
+              if (pv) {
+                const cv = evalAppBody(tmpM.elements, appStride.getX(i), appStride.getY(i));
+                for (let k = 0; k < cv.length; k += 3) {
+                  const dv = Math.hypot(cv[k] - pv[k], cv[k + 1] - pv[k + 1], cv[k + 2] - pv[k + 2]);
+                  if (dv > maxEndpointBodyVertMicro) maxEndpointBodyVertMicro = dv;
+                }
               }
             }
           }
@@ -2102,39 +2245,42 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       for (let sub = 0; sub <= 60; sub += 1) {
         const a = sub / 60;
         appOpenPl.update(appOpenSim.people.people, sec + a, appOpenSim.tide.passerelleDeployed, a);
-        const ids = appOpenMesh.userData.personIds as number[];
-        for (let i = 0; i < appOpenMesh.count; i += 1) {
-          const id = ids[i];
-          const gA = appStride.getY(i);
-          if (gA > (secMaxAmp.get(id) ?? 0)) secMaxAmp.set(id, gA);
-          appOpenMesh.getMatrixAt(i, tmpM);
-          tmpP.setFromMatrixPosition(tmpM);
-          if (sub === 0) secStartXY.set(id, [tmpP.x, -tmpP.z]);
-          const po = byId.get(id);
-          if (!po) continue;
-          const pzPrev = secPrevZ.get(id);
-          if (sub > 0 && pzPrev !== undefined) {
-            const subDz = Math.abs(tmpP.y - pzPrev);
-            if (subDz > steepest.dz) steepest = { id, dz: subDz, lo: (sub - 1) / 60, hi: a };
-          }
-          secPrevZ.set(id, tmpP.y);
-          if (sub === 60) {
-            const sxy = secStartXY.get(id);
-            if (sxy && isWalkState(po.state) && Math.hypot(tmpP.x - sxy[0], -tmpP.z - sxy[1]) > 0.8 && (secMaxAmp.get(id) ?? 0) < 0.05) {
-              rigidGaitSlides += 1;
+        for (const appOpenMesh of appOpenPl.crowdMeshes) {
+          const appStride = appOpenMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+          const ids = appOpenMesh.userData.personIds as number[];
+          for (let i = 0; i < appOpenMesh.count; i += 1) {
+            const id = ids[i];
+            const gA = appStride.getY(i);
+            if (gA > (secMaxAmp.get(id) ?? 0)) secMaxAmp.set(id, gA);
+            appOpenMesh.getMatrixAt(i, tmpM);
+            tmpP.setFromMatrixPosition(tmpM);
+            if (sub === 0) secStartXY.set(id, [tmpP.x, -tmpP.z]);
+            const po = byId.get(id);
+            if (!po) continue;
+            const pzPrev = secPrevZ.get(id);
+            if (sub > 0 && pzPrev !== undefined) {
+              const subDz = Math.abs(tmpP.y - pzPrev);
+              if (subDz > steepest.dz) steepest = { id, dz: subDz, lo: (sub - 1) / 60, hi: a };
             }
+            secPrevZ.set(id, tmpP.y);
+            if (sub === 60) {
+              const sxy = secStartXY.get(id);
+              if (sxy && isWalkState(po.state) && Math.hypot(tmpP.x - sxy[0], -tmpP.z - sxy[1]) > 0.8 && (secMaxAmp.get(id) ?? 0) < 0.05) {
+                rigidGaitSlides += 1;
+              }
+            }
+            if (sub === 0) continue;
+            const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y, state: po.state };
+            const pr = prevApp.get(id);
+            if (pr && pr.state === cur.state && isWalkState(po.state)) {
+              const dh = Math.hypot(cur.x - pr.x, cur.y - pr.y);
+              const dz = Math.abs(cur.z - pr.z);
+              if (dh > appMaxH) appMaxH = dh;
+              if (dz > appMaxZ) appMaxZ = dz;
+              if (dz > 0.06) appJumps += 1;
+            }
+            prevApp.set(id, cur);
           }
-          if (sub === 0) continue;
-          const cur = { x: tmpP.x, y: -tmpP.z, z: tmpP.y, state: po.state };
-          const pr = prevApp.get(id);
-          if (pr && pr.state === cur.state && isWalkState(po.state)) {
-            const dh = Math.hypot(cur.x - pr.x, cur.y - pr.y);
-            const dz = Math.abs(cur.z - pr.z);
-            if (dh > appMaxH) appMaxH = dh;
-            if (dz > appMaxZ) appMaxZ = dz;
-            if (dz > 0.06) appJumps += 1;
-          }
-          prevApp.set(id, cur);
         }
       }
       // Bisect the steepest 60 Hz vertical transition of this second down to ~2 microseconds (catches ANY hidden step!)
@@ -2179,9 +2325,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     floodSim.run(120);
     expect(floodSim.tide.passerelleDeployed).toBe(true);
     const floodPl = new PeopleLayer(models, layout);
-    const floodMesh = floodPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
     const floodShMesh = floodPl.group.getObjectByName('venice-crowd-shadows') as THREE.InstancedMesh;
-    const floodStride = floodMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
     const floodGround = buildGround(layout.land, layout.canals, layout.buildings, layout.streets);
     const renderedPasserelle = floodGround.group.getObjectByName('acqua-alta-passerelle') as THREE.Mesh;
     expect(renderedPasserelle).toBeDefined();
@@ -2209,41 +2353,43 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       for (let sub = 1; sub <= 20; sub += 1) {
         const a = sub / 20;
         floodPl.update(floodSim.people.people, sec + a, true, a);
-        for (let i = 0; i < floodMesh.count; i += 1) {
-          floodMesh.getMatrixAt(i, tmpM);
-          const cx = tmpM.elements[12];
-          const cy = -tmpM.elements[14];
-          const cz = tmpM.elements[13];
-          const nearPassAny = floodPlAny.isNearPasserella(cx, cy, 1.0) && floodPlAny.deckInfoAt(cx, cy, cz) === null;
-          if (nearPassAny) {
-            const onFlatPass =
-              (floodPlAny.isOnPasserella(cx, cy) || (Math.abs(cz - 1.48) < 0.04 && floodPlAny.isNearPasserella(cx, cy, 1.0))) &&
-              cz >= 1.44;
-            const gPhase = floodStride.getX(i);
-            const gAmp = floodStride.getY(i);
-            const gSin = gAmp > 0.0001 ? Math.sin(gPhase) : 0;
-            const gSwing = gSin * 0.44 * gAmp;
-            const cL = Math.cos(gSwing);
-            const sPos = Math.sin(gSwing);
-            for (let k = 0; k < floodPlAny.soleVerts.length; k += 3) {
-              const vx = floodPlAny.soleVerts[k];
-              const vy = floodPlAny.soleVerts[k + 1];
-              const vz = floodPlAny.soleVerts[k + 2];
-              let ty = vy;
-              let tz = vz;
-              if (gAmp > 0.0001 && vy < 0.80 && Math.abs(vx) > 0.02) {
-                const sL = vx < 0 ? sPos : -sPos;
-                ty = Math.max(0, 0.80 + (vy - 0.80) * cL - vz * sL);
-                tz = (vy - 0.80) * sL + vz * cL;
+        for (const floodMesh of floodPl.crowdMeshes) {
+          const floodStride = floodMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+          for (let i = 0; i < floodMesh.count; i += 1) {
+            floodMesh.getMatrixAt(i, tmpM);
+            const cx = tmpM.elements[12];
+            const cy = -tmpM.elements[14];
+            const cz = tmpM.elements[13];
+            const nearPassAny = floodPlAny.isNearPasserella(cx, cy, 1.0) && floodPlAny.deckInfoAt(cx, cy, cz) === null;
+            if (nearPassAny) {
+              const onFlatPass =
+                (floodPlAny.isOnPasserella(cx, cy) || (Math.abs(cz - 1.48) < 0.04 && floodPlAny.isNearPasserella(cx, cy, 1.0))) &&
+                cz >= 1.44;
+              const gPhase = floodStride.getX(i);
+              const gAmp = floodStride.getY(i);
+              const gSin = gAmp > 0.0001 ? Math.sin(gPhase) : 0;
+              const gSwing = gSin * 0.44 * gAmp;
+              const cL = Math.cos(gSwing);
+              const sPos = Math.sin(gSwing);
+              for (let k = 0; k < floodPlAny.soleVerts.length; k += 3) {
+                const vx = floodPlAny.soleVerts[k];
+                const vy = floodPlAny.soleVerts[k + 1];
+                const vz = floodPlAny.soleVerts[k + 2];
+                let ty = vy;
+                let tz = vz;
+                if (gAmp > 0.0001 && vy < 0.80 && Math.abs(vx) > 0.02) {
+                  const sL = vx < 0 ? sPos : -sPos;
+                  ty = Math.max(0, 0.80 + (vy - 0.80) * cL - vz * sL);
+                  tz = (vy - 0.80) * sL + vz * cL;
+                }
+                const wp = new THREE.Vector3(vx, ty, tz).applyMatrix4(tmpM);
+                if (onFlatPass && !floodPlAny.isOnPasserella(wp.x, -wp.z)) passerellaOffTimber += 1;
+                passRay.set(new THREE.Vector3(wp.x, 4.0, wp.z), downRayDir);
+                const rHits = passRay.intersectObject(renderedPasserelle, false);
+                const highestSup = Math.max(elevationAt(wp.x, -wp.z), rHits.length > 0 ? rHits[0].point.y : -Infinity);
+                if (highestSup - wp.y > 0.02) allPasserellaSunk += 1;
+                if (wp.y - highestSup > 0.15) allPasserellaAir += 1;
               }
-              const wp = new THREE.Vector3(vx, ty, tz).applyMatrix4(tmpM);
-              if (onFlatPass && !floodPlAny.isOnPasserella(wp.x, -wp.z)) passerellaOffTimber += 1;
-              // Raycast actual rendered `acqua-alta-passerelle` mesh + stone paving beneath EVERY animated sole vertex (Round 14!)
-              passRay.set(new THREE.Vector3(wp.x, 4.0, wp.z), downRayDir);
-              const rHits = passRay.intersectObject(renderedPasserelle, false);
-              const highestSup = Math.max(elevationAt(wp.x, -wp.z), rHits.length > 0 ? rHits[0].point.y : -Infinity);
-              if (highestSup - wp.y > 0.02) allPasserellaSunk += 1;
-              if (wp.y - highestSup > 0.15) allPasserellaAir += 1;
             }
           }
         }
@@ -2338,69 +2484,77 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const pickWorld = buildStaticWorld(layout);
     expect(pickWorld.occluders.some((o) => o.name === 'venice-lantern-posts')).toBe(true);
     const pickCam = new THREE.PerspectiveCamera(45, 2560 / 1440, 0.5, 4000);
-    const posAttr = pMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
-    const idxAttr = pMesh.geometry.getIndex();
-    const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
-    const evalV = (vi: number, gAmp: number, gSin: number, gSwing: number): THREE.Vector3 => {
-      const x = posAttr.getX(vi), origY = posAttr.getY(vi);
-      let y = origY, z = posAttr.getZ(vi);
-      if (gAmp > 0.0001) {
-        if (origY < 0.80 && Math.abs(x) > 0.02) {
-          const cL = Math.cos(gSwing), sL = x < 0 ? Math.sin(gSwing) : -Math.sin(gSwing);
-          const dy = origY - 0.80, dz = z;
-          y = Math.max(0, 0.80 + dy * cL - dz * sL);
-          z = dy * sL + dz * cL;
-        }
-        if (origY >= 0.80) y += Math.abs(gSin) * 0.032 * gAmp;
-      }
-      return new THREE.Vector3(x, y, z);
-    };
     peopleLayer.update(sim.people.people, 1.5, sim.tide.passerelleDeployed, 0.5);
     const rcStatic = new THREE.Raycaster();
     let swungTests = 0;
     let swungHits = 0;
-    const pIdsNow = pMesh.userData.personIds as number[];
-    for (let i = 0; i < pMesh.count && swungTests < 6; i += 1) {
-      const gAmp = strideAttr.getY(i);
-      const gSin = Math.sin(strideAttr.getX(i));
-      if (gAmp < 0.7 || Math.abs(gSin) < 0.75) continue;
-      const pid = pIdsNow[i];
-      pMesh.getMatrixAt(i, tmpM);
-      const gSwing = gSin * 0.44 * gAmp;
-      for (let t = 0; t < triCount; t += 1) {
-        const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
-        const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
-        const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2;
-        if (posAttr.getY(i0) > 0.5 || posAttr.getY(i1) > 0.5 || posAttr.getY(i2) > 0.5) continue;
-        const a = evalV(i0, gAmp, gSin, gSwing).applyMatrix4(tmpM);
-        const b = evalV(i1, gAmp, gSin, gSwing).applyMatrix4(tmpM);
-        const c = evalV(i2, gAmp, gSin, gSwing).applyMatrix4(tmpM);
-        const n = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a)).normalize();
-        if (n.lengthSq() < 0.5 || Math.abs(n.y) > 0.5) continue;
-        const cent = a.clone().add(b).add(c).multiplyScalar(1 / 3);
-        pickCam.position.copy(cent).addScaledVector(n, 2.5);
-        pickCam.lookAt(cent);
-        pickCam.updateMatrixWorld(true);
-        const ndc = cent.clone().project(pickCam);
-        rcStatic.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), pickCam);
-        if (rcStatic.intersectObject(pMesh, false).length > 0) continue;
-        const picked = pickEntity(sim, pickCam, (ndc.x * 0.5 + 0.5) * 2560, (-ndc.y * 0.5 + 0.5) * 1440, 2560, 1440, [], vesselLayer.group, peopleLayer.group);
-        swungTests += 1;
-        if (picked?.kind === 'person' && picked.id === pid) swungHits += 1;
-        break;
+    for (const pMesh of peopleLayer.crowdMeshes) {
+      const posAttr = pMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+      const idxAttr = pMesh.geometry.getIndex();
+      const strideAttr = pMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+      const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
+      const evalV = (vi: number, gAmp: number, gSin: number, gSwing: number): THREE.Vector3 => {
+        const x = posAttr.getX(vi), origY = posAttr.getY(vi);
+        let y = origY, z = posAttr.getZ(vi);
+        if (gAmp > 0.0001) {
+          if (origY < 0.80 && Math.abs(x) > 0.02) {
+            const cL = Math.cos(gSwing), sL = x < 0 ? Math.sin(gSwing) : -Math.sin(gSwing);
+            const dy = origY - 0.80, dz = z;
+            y = Math.max(0, 0.80 + dy * cL - dz * sL);
+            z = dy * sL + dz * cL;
+          }
+          if (origY >= 0.80) y += Math.abs(gSin) * 0.032 * gAmp;
+        }
+        return new THREE.Vector3(x, y, z);
+      };
+      const pIdsNow = pMesh.userData.personIds as number[];
+      for (let i = 0; i < pMesh.count && swungTests < 6; i += 1) {
+        const gAmp = strideAttr.getY(i);
+        const gSin = Math.sin(strideAttr.getX(i));
+        if (gAmp < 0.7 || Math.abs(gSin) < 0.75) continue;
+        const pid = pIdsNow[i];
+        pMesh.getMatrixAt(i, tmpM);
+        const gSwing = gSin * 0.44 * gAmp;
+        for (let t = 0; t < triCount; t += 1) {
+          const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
+          const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
+          const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2;
+          if (posAttr.getY(i0) > 0.5 || posAttr.getY(i1) > 0.5 || posAttr.getY(i2) > 0.5) continue;
+          const a = evalV(i0, gAmp, gSin, gSwing).applyMatrix4(tmpM);
+          const b = evalV(i1, gAmp, gSin, gSwing).applyMatrix4(tmpM);
+          const c = evalV(i2, gAmp, gSin, gSwing).applyMatrix4(tmpM);
+          const n = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a)).normalize();
+          if (n.lengthSq() < 0.5 || Math.abs(n.y) > 0.5) continue;
+          const cent = a.clone().add(b).add(c).multiplyScalar(1 / 3);
+          pickCam.position.copy(cent).addScaledVector(n, 2.5);
+          pickCam.lookAt(cent);
+          pickCam.updateMatrixWorld(true);
+          const ndc = cent.clone().project(pickCam);
+          rcStatic.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), pickCam);
+          if (rcStatic.intersectObject(pMesh, false).length > 0) continue;
+          const picked = pickEntity(sim, pickCam, (ndc.x * 0.5 + 0.5) * 2560, (-ndc.y * 0.5 + 0.5) * 1440, 2560, 1440, [], vesselLayer.group, peopleLayer.group);
+          swungTests += 1;
+          if (picked?.kind === 'person' && picked.id === pid) swungHits += 1;
+          break;
+        }
       }
+      if (swungTests >= 6) break;
     }
     expect(swungTests).toBeGreaterThanOrEqual(4);
     expect(swungHits).toBe(swungTests);
     const lampX = layout.places.lamps[0];
     const lampY = layout.places.lamps[1];
-    const lampTarget = new THREE.Vector3(lampX, 2.2, -lampY);
     const occPerson = sim.people.people.find((p) => isWalkState(p.state))!;
     occPerson.x = lampX + 3.0;
     occPerson.y = lampY;
     occPerson.z = 1.2;
     peopleLayer.update(sim.people.people, 2.0, false, 1);
-    pickCam.position.set(lampX - 4.0, 2.2, -lampY);
+    const occPos = peopleLayer.renderedPositionOf(occPerson.id)!;
+    const dxLamp = occPos.x - lampX;
+    const dyLamp = occPos.y - lampY;
+    const dLamp = Math.hypot(dxLamp, dyLamp) || 1;
+    const lampTarget = new THREE.Vector3(lampX, occPos.h, -lampY);
+    pickCam.position.set(lampX - (dxLamp / dLamp) * 4.0, occPos.h, -(lampY - (dyLamp / dLamp) * 4.0));
     pickCam.lookAt(lampTarget);
     pickCam.updateMatrixWorld(true);
     const ndcLamp = lampTarget.clone().project(pickCam);
@@ -2420,13 +2574,19 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     subPerson.heading = 0; // Facing +X so toes protrude toward +X clearly in front of shins
     subPerson.speedMs = 0;
     peopleLayer.update(sim.people.people, 3.0, false, 1);
-    const subSlot = (pMesh.userData.personIds as number[]).indexOf(subPerson.id);
+    const subMesh = peopleLayer.crowdMeshes.find((m) => (m.userData.personIds as number[]).includes(subPerson.id))!;
+    expect(subMesh, 'subPerson rendered in one of the 15 crowd silhouette meshes').toBeDefined();
+    const subSlot = (subMesh.userData.personIds as number[]).indexOf(subPerson.id);
     expect(subSlot).toBeGreaterThanOrEqual(0);
-    pMesh.getMatrixAt(subSlot, tmpM);
+    subMesh.getMatrixAt(subSlot, tmpM);
+    const posAttr = subMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const idxAttr = subMesh.geometry.getIndex();
+    const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
     // Locate the LOWEST outward-facing bottom shoe triangle (y ~0.84 m, ~2 cm above paving,
     // ~26 cm beneath +1.10 m Acqua Alta floodwater!) so shoeLeadM sits strictly inside (0.008, 0.045) m.
     let shoeAim: THREE.Vector3 | null = null;
     let shoeNorm: THREE.Vector3 | null = null;
+    const minShoeTargetY = elevationAt(442.0, -384.0) + 0.024;
     for (let t = 0; t < triCount; t += 1) {
       const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
       const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
@@ -2436,21 +2596,17 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const b = new THREE.Vector3(posAttr.getX(i1), posAttr.getY(i1), posAttr.getZ(i1)).applyMatrix4(tmpM);
       const c = new THREE.Vector3(posAttr.getX(i2), posAttr.getY(i2), posAttr.getZ(i2)).applyMatrix4(tmpM);
       const n = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a)).normalize();
-      if (n.x > 0.3 || Math.abs(n.z) > 0.5) {
-        // Pick a point strictly inside the shoe triangle near its lowest sole edge (~2 cm above paving)
-        // so ray lead over stone sits cleanly inside (0.008, 0.040) m, strictly distinguishing 5 mm vs 50 mm epsilon!
+      if (n.x > 0.5) {
         const lowV = a.y <= b.y && a.y <= c.y ? a : b.y <= c.y ? b : c;
         const cent = a.clone().add(b).add(c).multiplyScalar(1 / 3).lerp(lowV, 0.35);
-        if (cent.y < 1.02 && (!shoeAim || cent.y < shoeAim.y)) {
+        if (cent.y >= minShoeTargetY && cent.y < minShoeTargetY + 0.035 && (!shoeAim || cent.x > shoeAim.x)) {
           shoeAim = cent;
           shoeNorm = n;
         }
       }
     }
     expect(shoeAim, 'decoded person model has outward shoe triangle').not.toBeNull();
-    // Steep downward angle hitting the bottom sole triangle so shoe leads stone paving by strictly 0.008–0.04 m
-    // (directly distinguishing 5 mm lead epsilon from the old 50 mm tolerance while still staying below +1.10 m floodwater!)
-    pickCam.position.copy(shoeAim!).addScaledVector(shoeNorm!, 0.25).add(new THREE.Vector3(0, 4.2, 0));
+    pickCam.position.copy(shoeAim!).addScaledVector(shoeNorm!, 0.75).add(new THREE.Vector3(0, 2.2, 0));
     pickCam.lookAt(shoeAim!);
     pickCam.updateMatrixWorld(true);
     const ndcShoe = shoeAim!.clone().project(pickCam);
@@ -2459,7 +2615,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     waterMeshObj.position.y = 0.35;
     waterMeshObj.updateMatrixWorld(true);
     rcStatic.setFromCamera(new THREE.Vector2(ndcShoe.x, ndcShoe.y), pickCam);
-    const shoeRayHits = rcStatic.intersectObject(pMesh, false);
+    const shoeRayHits = rcStatic.intersectObject(subMesh, false);
     const paveRayHits = rcStatic.intersectObjects(pickWorld.occluders, true);
     expect(shoeRayHits.length).toBeGreaterThan(0);
     expect(paveRayHits.length).toBeGreaterThan(0);
@@ -2713,7 +2869,15 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       pSim.step();
       const pPos = models.get('venice-person')!.geometry.getAttribute('position');
       const bodyVerts: [number, number, number][] = [];
-      for (let i = 0; i < pPos.count; i += 1) bodyVerts.push([pPos.getX(i), pPos.getY(i), pPos.getZ(i)]);
+      const seenBv = new Set<string>();
+      for (let i = 0; i < pPos.count; i += 1) {
+        const vx = pPos.getX(i), vy = pPos.getY(i), vz = pPos.getZ(i);
+        const bk = `${Math.round(vx * 50)},${Math.round(vy * 50)},${Math.round(vz * 50)}`;
+        if (!seenBv.has(bk)) {
+          seenBv.add(bk);
+          bodyVerts.push([vx, vy, vz]);
+        }
+      }
       const brInfo = layout.streets.bridges.map((br) => {
         const dx = br.x1 - br.x0;
         const dy = br.y1 - br.y0;
@@ -2771,8 +2935,6 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           }
         }
       }
-      const pMeshPar = pPl.group.getObjectByName('venice-crowd') as THREE.InstancedMesh;
-      const pStride = pMeshPar.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
       const m4Par = new THREE.Matrix4();
       const evalParBody = (e: readonly number[], gPhase: number, gAmp: number): Float64Array => {
         const out = new Float64Array(bodyVerts.length * 3);
@@ -2818,148 +2980,159 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const byIdPar = new Map(pSim.people.people.map((p) => [p.id, p]));
         if (sec > 0) {
           pPl.update(pSim.people.people, sec + 0.000001, pSim.tide.passerelleDeployed, 0.000001);
-          const idsStart = pMeshPar.userData.personIds as number[];
-          for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
-            const pv = prevEndVerts.get(idsStart[idxI]);
-            if (!pv) continue;
-            pMeshPar.getMatrixAt(idxI, m4Par);
-            const cv = evalParBody(m4Par.elements, pStride.getX(idxI), pStride.getY(idxI));
-            for (let k = 0; k < cv.length; k += 3) {
-              if (Math.hypot(cv[k] - pv[k], cv[k + 1] - pv[k + 1], cv[k + 2] - pv[k + 2]) > 0.001) {
-                crossTickOver1mm += 1;
-                break;
+          for (const pMeshPar of pPl.crowdMeshes) {
+            const pStride = pMeshPar.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+            const idsStart = pMeshPar.userData.personIds as number[];
+            for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+              const pv = prevEndVerts.get(idsStart[idxI]);
+              if (!pv) continue;
+              pMeshPar.getMatrixAt(idxI, m4Par);
+              const cv = evalParBody(m4Par.elements, pStride.getX(idxI), pStride.getY(idxI));
+              for (let k = 0; k < cv.length; k += 3) {
+                if (Math.hypot(cv[k] - pv[k], cv[k + 1] - pv[k + 1], cv[k + 2] - pv[k + 2]) > 0.001) {
+                  crossTickOver1mm += 1;
+                  break;
+                }
               }
             }
           }
         }
-        // Collect EVERY person's steepest > 15 mm 60 Hz frame in this second so a 28 mm jump on one pedestrian
-        // can never hide behind a steeper smooth stair climb on another pedestrian (R21).
+        // Collect EVERY person's steepest > 15 mm 60 Hz frame in this second across ALL 15 silhouettes (R21).
         const secSteepByPid = new Map<number, { sub: number; dz: number }>();
         for (let sub = 0; sub < 60; sub += 1) {
           const alpha = sub / 60;
           pPl.update(pSim.people.people, sec + alpha, pSim.tide.passerelleDeployed, alpha);
-          const idsNow = pMeshPar.userData.personIds as number[];
-          for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
-            const pid = idsNow[idxI];
-            pMeshPar.getMatrixAt(idxI, m4Par);
-            const e = m4Par.elements;
-            const wx0 = e[12], wy0 = -e[14], wz0 = e[13];
-            const prevZVal = prevZPar.get(pid);
-            if (prevZVal !== undefined) {
-              const dzFrame = Math.abs(wz0 - prevZVal);
-              if (dzFrame > 0.06) full45sVertJumps += 1;
-              if (sub > 0 && dzFrame > 0.015) {
-                const curBest = secSteepByPid.get(pid);
-                if (!curBest || dzFrame > curBest.dz) {
-                  secSteepByPid.set(pid, { sub, dz: dzFrame });
-                }
-              }
-            }
-            prevZPar.set(pid, wz0);
-            const gPhase = pStride.getX(idxI), gAmp = pStride.getY(idxI);
-            const po = byIdPar.get(pid);
-            let histArr = rollHist.get(pid);
-            if (!histArr) {
-              histArr = [];
-              rollHist.set(pid, histArr);
-            }
-            histArr.push({ x: wx0, y: wy0, amp: gAmp, walk: po ? isWalkPar(po.state) : false });
-            if (histArr.length > 60) histArr.shift();
-            if (histArr.length === 60 && histArr.every((f) => f.walk)) {
-              if (Math.hypot(histArr[59].x - histArr[0].x, histArr[59].y - histArr[0].y) > 0.8) {
-                let mA = 0;
-                for (let fi = 0; fi < 60; fi += 1) if (histArr[fi].amp > mA) mA = histArr[fi].amp;
-                if (mA < 0.05) rollingRigidSlides += 1;
-              }
-            }
-            const bList = bGrid.get(`${Math.floor(wx0 / CELL)},${Math.floor(wy0 / CELL)}`);
-            let bv: Float64Array | null = null;
-            if (wz0 > elevationAt(wx0, wy0) + 0.28) {
-              bv = evalParBody(e, gPhase, gAmp);
-              let minSoleClr = Infinity;
-              for (let si = 0; si < soleVertIdxs.length; si += 1) {
-                const vi = soleVertIdxs[si];
-                const sx = bv[vi * 3];
-                const sy = bv[vi * 3 + 1];
-                const sz = bv[vi * 3 + 2];
-                let surf = elevationAt(sx, sy);
-                if (bList) {
-                  for (let bi = 0; bi < bList.length; bi += 1) {
-                    const b = bList[bi];
-                    const proj = ((sx - b.br.x0) * b.dx + (sy - b.br.y0) * b.dy) / b.len;
-                    if (proj < -0.35 || proj > b.len + 0.35) continue;
-                    const perp = Math.abs(-(sx - b.br.x0) * b.dy + (sy - b.br.y0) * b.dx) / b.len;
-                    if (perp > b.outerHW + 0.20) continue;
-                    const dzS = deckZ(b, Math.max(0, Math.min(b.len, proj)));
-                    if (dzS > surf) surf = dzS;
+          for (const pMeshPar of pPl.crowdMeshes) {
+            const pStride = pMeshPar.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+            const idsNow = pMeshPar.userData.personIds as number[];
+            for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+              const pid = idsNow[idxI];
+              pMeshPar.getMatrixAt(idxI, m4Par);
+              const e = m4Par.elements;
+              const wx0 = e[12], wy0 = -e[14], wz0 = e[13];
+              const prevZVal = prevZPar.get(pid);
+              if (prevZVal !== undefined) {
+                const dzFrame = Math.abs(wz0 - prevZVal);
+                if (dzFrame > 0.06) full45sVertJumps += 1;
+                if (sub > 0 && dzFrame > 0.015) {
+                  const curBest = secSteepByPid.get(pid);
+                  if (!curBest || dzFrame > curBest.dz) {
+                    secSteepByPid.set(pid, { sub, dz: dzFrame });
                   }
                 }
-                const clr = sz - surf;
-                if (clr < minSoleClr) minSoleClr = clr;
               }
-              if (minSoleClr > 0.35) full45sFloaters += 1;
-            }
-            if (!bList) continue;
-            for (let bi = 0; bi < bList.length; bi += 1) {
-              const b = bList[bi];
-              const projC = ((wx0 - b.br.x0) * b.dx + (wy0 - b.br.y0) * b.dy) / b.len;
-              if (projC < -0.7 || projC > b.len + 0.7) continue;
-              const perpC = Math.abs(-(wx0 - b.br.x0) * b.dy + (wy0 - b.br.y0) * b.dx) / b.len;
-              if (perpC > b.outerHW + 0.7) continue;
-              if (!bv) bv = evalParBody(e, gPhase, gAmp);
-              let hitP = false;
-              let hitD = false;
-              for (let vi = 0; vi < bodyVerts.length; vi += 1) {
-                const wx = bv[vi * 3];
-                const wy = bv[vi * 3 + 1];
-                const wz = bv[vi * 3 + 2];
-                const proj = ((wx - b.br.x0) * b.dx + (wy - b.br.y0) * b.dy) / b.len;
-                if (proj <= 0.002 || proj >= b.len - 0.002) continue;
-                const perp = Math.abs(-(wx - b.br.x0) * b.dy + (wy - b.br.y0) * b.dx) / b.len;
-                if (perp >= b.outerHW - 0.002) continue;
-                const dz = deckZ(b, proj);
-                if (perp > b.innerHW + 0.002) {
-                  if (wz >= dz - b.deckThick + 0.002 && wz <= dz + b.paraH - 0.002) {
-                    hitP = true;
-                    break;
-                  }
-                } else if (wz >= dz - b.deckThick + 0.002 && wz <= dz - 0.0005) {
-                  hitD = true;
+              prevZPar.set(pid, wz0);
+              const gPhase = pStride.getX(idxI), gAmp = pStride.getY(idxI);
+              const po = byIdPar.get(pid);
+              let histArr = rollHist.get(pid);
+              if (!histArr) {
+                histArr = [];
+                rollHist.set(pid, histArr);
+              }
+              histArr.push({ x: wx0, y: wy0, amp: gAmp, walk: po ? isWalkPar(po.state) : false });
+              if (histArr.length > 60) histArr.shift();
+              if (histArr.length === 60 && histArr.every((f) => f.walk)) {
+                if (Math.hypot(histArr[59].x - histArr[0].x, histArr[59].y - histArr[0].y) > 0.8) {
+                  let mA = 0;
+                  for (let fi = 0; fi < 60; fi += 1) if (histArr[fi].amp > mA) mA = histArr[fi].amp;
+                  if (mA < 0.05) rollingRigidSlides += 1;
                 }
               }
-              if (hitP) parapetPenetrations += 1;
-              if (hitD) deckPenetrations += 1;
+              const bList = bGrid.get(`${Math.floor(wx0 / CELL)},${Math.floor(wy0 / CELL)}`);
+              let bv: Float64Array | null = null;
+              if (wz0 > elevationAt(wx0, wy0) + 0.28) {
+                bv = evalParBody(e, gPhase, gAmp);
+                let minSoleClr = Infinity;
+                for (let si = 0; si < soleVertIdxs.length; si += 1) {
+                  const vi = soleVertIdxs[si];
+                  const sx = bv[vi * 3];
+                  const sy = bv[vi * 3 + 1];
+                  const sz = bv[vi * 3 + 2];
+                  let surf = elevationAt(sx, sy);
+                  if (bList) {
+                    for (let bi = 0; bi < bList.length; bi += 1) {
+                      const b = bList[bi];
+                      const proj = ((sx - b.br.x0) * b.dx + (sy - b.br.y0) * b.dy) / b.len;
+                      if (proj < -0.35 || proj > b.len + 0.35) continue;
+                      const perp = Math.abs(-(sx - b.br.x0) * b.dy + (sy - b.br.y0) * b.dx) / b.len;
+                      if (perp > b.outerHW + 0.20) continue;
+                      const dzS = deckZ(b, Math.max(0, Math.min(b.len, proj)));
+                      if (dzS > surf) surf = dzS;
+                    }
+                  }
+                  const clr = sz - surf;
+                  if (clr < minSoleClr) minSoleClr = clr;
+                }
+                if (minSoleClr > 0.35) full45sFloaters += 1;
+              }
+              if (!bList) continue;
+              for (let bi = 0; bi < bList.length; bi += 1) {
+                const b = bList[bi];
+                const projC = ((wx0 - b.br.x0) * b.dx + (wy0 - b.br.y0) * b.dy) / b.len;
+                if (projC < -0.7 || projC > b.len + 0.7) continue;
+                const perpC = Math.abs(-(wx0 - b.br.x0) * b.dy + (wy0 - b.br.y0) * b.dx) / b.len;
+                if (perpC > b.outerHW + 0.7) continue;
+                if (!bv) bv = evalParBody(e, gPhase, gAmp);
+                let hitP = false;
+                let hitD = false;
+                for (let vi = 0; vi < bodyVerts.length; vi += 1) {
+                  const wx = bv[vi * 3];
+                  const wy = bv[vi * 3 + 1];
+                  const wz = bv[vi * 3 + 2];
+                  const proj = ((wx - b.br.x0) * b.dx + (wy - b.br.y0) * b.dy) / b.len;
+                  if (proj <= 0.002 || proj >= b.len - 0.002) continue;
+                  const perp = Math.abs(-(wx - b.br.x0) * b.dy + (wy - b.br.y0) * b.dx) / b.len;
+                  if (perp >= b.outerHW - 0.002) continue;
+                  const dz = deckZ(b, proj);
+                  if (perp > b.innerHW + 0.002) {
+                    if (wz >= dz - b.deckThick + 0.002 && wz <= dz + b.paraH - 0.002) {
+                      hitP = true;
+                      break;
+                    }
+                  } else if (wz >= dz - b.deckThick + 0.002 && wz <= dz - 0.0005) {
+                    hitD = true;
+                  }
+                }
+                if (hitP) parapetPenetrations += 1;
+                if (hitD) deckPenetrations += 1;
+              }
             }
           }
         }
         // Also check the final 59/60 -> 1.0 interval so steepest >15 mm frames at the tick end are never skipped (R22).
         pPl.update(pSim.people.people, sec + 1, pSim.tide.passerelleDeployed, 1);
-        const idsAt1 = pMeshPar.userData.personIds as number[];
-        for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
-          const pid = idsAt1[idxI];
-          pMeshPar.getMatrixAt(idxI, m4Par);
-          const wz1 = m4Par.elements[13];
-          const prevZVal = prevZPar.get(pid);
-          if (prevZVal !== undefined) {
-            const dzFrame = Math.abs(wz1 - prevZVal);
-            if (dzFrame > 0.06) full45sVertJumps += 1;
-            if (dzFrame > 0.015) {
-              const curBest = secSteepByPid.get(pid);
-              if (!curBest || dzFrame > curBest.dz) {
-                secSteepByPid.set(pid, { sub: 60, dz: dzFrame });
+        for (const pMeshPar of pPl.crowdMeshes) {
+          const idsAt1 = pMeshPar.userData.personIds as number[];
+          for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+            const pid = idsAt1[idxI];
+            pMeshPar.getMatrixAt(idxI, m4Par);
+            const wz1 = m4Par.elements[13];
+            const prevZVal = prevZPar.get(pid);
+            if (prevZVal !== undefined) {
+              const dzFrame = Math.abs(wz1 - prevZVal);
+              if (dzFrame > 0.06) full45sVertJumps += 1;
+              if (dzFrame > 0.015) {
+                const curBest = secSteepByPid.get(pid);
+                if (!curBest || dzFrame > curBest.dz) {
+                  secSteepByPid.set(pid, { sub: 60, dz: dzFrame });
+                }
               }
             }
+            prevZPar.set(pid, wz1);
           }
-          prevZPar.set(pid, wz1);
         }
         for (const [candPid, cand] of secSteepByPid) {
           const zAt = (a: number): number | null => {
             pPl.update(pSim.people.people, sec + a, pSim.tide.passerelleDeployed, a);
-            const idsQ = pMeshPar.userData.personIds as number[];
-            const ii = idsQ.indexOf(candPid);
-            if (ii < 0) return null;
-            pMeshPar.getMatrixAt(ii, m4Par);
-            return m4Par.elements[13];
+            for (const pMeshPar of pPl.crowdMeshes) {
+              const idsQ = pMeshPar.userData.personIds as number[];
+              const ii = idsQ.indexOf(candPid);
+              if (ii >= 0) {
+                pMeshPar.getMatrixAt(ii, m4Par);
+                return m4Par.elements[13];
+              }
+            }
+            return null;
           };
           let lo = (cand.sub - 1) / 60;
           let hi = cand.sub / 60;
@@ -2984,10 +3157,13 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         }
         pPl.update(pSim.people.people, sec + 0.999999, pSim.tide.passerelleDeployed, 0.999999);
         prevEndVerts = new Map<number, Float64Array>();
-        const idsEnd = pMeshPar.userData.personIds as number[];
-        for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
-          pMeshPar.getMatrixAt(idxI, m4Par);
-          prevEndVerts.set(idsEnd[idxI], evalParBody(m4Par.elements, pStride.getX(idxI), pStride.getY(idxI)));
+        for (const pMeshPar of pPl.crowdMeshes) {
+          const pStride = pMeshPar.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+          const idsEnd = pMeshPar.userData.personIds as number[];
+          for (let idxI = 0; idxI < pMeshPar.count; idxI += 1) {
+            pMeshPar.getMatrixAt(idxI, m4Par);
+            prevEndVerts.set(idsEnd[idxI], evalParBody(m4Par.elements, pStride.getX(idxI), pStride.getY(idxI)));
+          }
         }
         pPl.capturePrev();
         pSim.step();
@@ -3231,6 +3407,30 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     parityMesh.getMatrixAt(0, parityMat);
     // vh = +pi/2 => yaw = vh + pi/2 = pi => local +z maps to -z (elements[10] === -1), NOT +z (+1)
     expect(parityMat.elements[10], 'VesselLayer -pi rotation must sweep +pi matching MarineSim sweptHullsOverlap (R22)').toBeCloseTo(-1, 5);
+
+    // 8b. M3: Verify 3d-maker instanced Venetian street props (ferale lanterns, wellheads, bricole, bollards, urns, benches)
+    const propsModels = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets, models);
+    for (const propName of ['venice-lantern-posts', 'venice-wellheads', 'venice-bricole', 'venice-bollards', 'venice-benches-stone', 'venice-olive-urns']) {
+      const im = propsModels.group.getObjectByName(propName) as THREE.InstancedMesh | undefined;
+      expect(im, `3d-maker prop batch ${propName} exists`).toBeDefined();
+      expect(im!.count, `3d-maker prop batch ${propName} has >= 1 valid placement`).toBeGreaterThan(0);
+    }
+    const bricoleMesh = propsModels.group.getObjectByName('venice-bricole') as THREE.InstancedMesh;
+    const brM = new THREE.Matrix4();
+    let bricoleOnLand = 0;
+    for (let i = 0; i < bricoleMesh.count; i += 1) {
+      bricoleMesh.getMatrixAt(i, brM);
+      const bx = brM.elements[12];
+      const by = -brM.elements[14];
+      const onIsl = layout.land.islands.some(
+        (isl) => pointInFlatRing(bx, by, isl.poly.outer) && !(isl.poly.holes ?? []).some((h) => pointInFlatRing(bx, by, h)),
+      );
+      const inCut = layout.land.canalCutouts.some(
+        (c) => pointInFlatRing(bx, by, c.outer) && !(c.holes ?? []).some((h) => pointInFlatRing(bx, by, h)),
+      );
+      if (onIsl && !inCut) bricoleOnLand += 1;
+    }
+    expect(bricoleOnLand, 'zero lagoon bricole sit on dry island paving (M3)').toBe(0);
 
     for (const m of models.values()) m.geometry.dispose();
   });

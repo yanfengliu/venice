@@ -80,20 +80,50 @@ export const PIAZZA_SAN_MARCO_RING: readonly number[] = [
   513.2, -305.4, 363.1, -397.6, 382.9, -451.9,
 ];
 
-function distToPiazzaRing(x: number, y: number): number {
-  if (x >= 362 && x <= 576 && y >= -453 && y <= -267 && pointInFlatRing(x, y, PIAZZA_SAN_MARCO_RING)) {
-    return 0;
-  }
-  let bestSq = Infinity;
+const PIAZZA_MIN_X = 363.1;
+const PIAZZA_MAX_X = 574.2;
+const PIAZZA_MIN_Y = -451.9;
+const PIAZZA_MAX_Y = -268.4;
+
+// Precomputed Piazza San Marco edge segments [ax, ay, dx, dy, invL2] for division-free distance queries (R22).
+const PIAZZA_EDGES = ((): Float64Array => {
   const r = PIAZZA_SAN_MARCO_RING;
-  for (let i = 0; i < r.length; i += 2) {
+  const n = r.length / 2;
+  const out = new Float64Array(n * 5);
+  for (let idx = 0; idx < n; idx += 1) {
+    const i = idx * 2;
     const j = i + 2 < r.length ? i + 2 : 0;
     const ax = r[i];
     const ay = r[i + 1];
     const dx = r[j] - ax;
     const dy = r[j + 1] - ay;
     const l2 = dx * dx + dy * dy;
-    let t = l2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+    out[idx * 5] = ax;
+    out[idx * 5 + 1] = ay;
+    out[idx * 5 + 2] = dx;
+    out[idx * 5 + 3] = dy;
+    out[idx * 5 + 4] = l2 > 0 ? 1 / l2 : 0;
+  }
+  return out;
+})();
+
+function distToPiazzaRing(x: number, y: number): number {
+  if (x >= PIAZZA_MIN_X && x <= PIAZZA_MAX_X && y >= PIAZZA_MIN_Y && y <= PIAZZA_MAX_Y) {
+    if (pointInFlatRing(x, y, PIAZZA_SAN_MARCO_RING)) return 0;
+  } else {
+    const bx = x < PIAZZA_MIN_X ? PIAZZA_MIN_X - x : x > PIAZZA_MAX_X ? x - PIAZZA_MAX_X : 0;
+    const by = y < PIAZZA_MIN_Y ? PIAZZA_MIN_Y - y : y > PIAZZA_MAX_Y ? y - PIAZZA_MAX_Y : 0;
+    if (bx * bx + by * by >= 214 * 214) return 215;
+  }
+  let bestSq = Infinity;
+  const e = PIAZZA_EDGES;
+  for (let i = 0; i < e.length; i += 5) {
+    const ax = e[i];
+    const ay = e[i + 1];
+    const dx = e[i + 2];
+    const dy = e[i + 3];
+    const invL2 = e[i + 4];
+    let t = invL2 > 0 ? ((x - ax) * dx + (y - ay) * dy) * invL2 : 0;
     if (t < 0) t = 0;
     else if (t > 1) t = 1;
     const px = x - (ax + dx * t);
@@ -118,24 +148,29 @@ export function elevationAt(x: number, y: number): number {
   const dPiazza = x > 140 && x < 790 && y > -680 && y < -60 ? distToPiazzaRing(x, y) : Infinity;
   if (dPiazza <= 24) return 0.82;
 
-  const dRialto = Math.hypot(x - RIALTO_XY[0], y - RIALTO_XY[1]);
-  const dAccademia = Math.hypot(x - ACCADEMIA_XY[0], y - ACCADEMIA_XY[1]);
-  const dRail = Math.hypot(x - SANTA_LUCIA_XY[0], y - SANTA_LUCIA_XY[1]);
-
   let elev = 1.22;
   // Rialto waterfront depression
-  if (dRialto < 180) {
-    const t = 1 - dRialto / 180;
+  const dxR = x - RIALTO_XY[0];
+  const dyR = y - RIALTO_XY[1];
+  const dR2 = dxR * dxR + dyR * dyR;
+  if (dR2 < 180 * 180) {
+    const t = 1 - Math.sqrt(dR2) / 180;
     elev -= 0.22 * t * t;
   }
   // Low Campo Accademia / Dorsoduro bend
-  if (dAccademia < 150) {
-    const t = 1 - dAccademia / 150;
+  const dxA = x - ACCADEMIA_XY[0];
+  const dyA = y - ACCADEMIA_XY[1];
+  const dA2 = dxA * dxA + dyA * dyA;
+  if (dA2 < 150 * 150) {
+    const t = 1 - Math.sqrt(dA2) / 150;
     elev -= 0.14 * t * t;
   }
   // Elevated railway/port/Tronchetto/Castello areas
-  if (dRail < 420) {
-    const t = 1 - dRail / 420;
+  const dxS = x - SANTA_LUCIA_XY[0];
+  const dyS = y - SANTA_LUCIA_XY[1];
+  const dS2 = dxS * dxS + dyS * dyS;
+  if (dS2 < 420 * 420) {
+    const t = 1 - Math.sqrt(dS2) / 420;
     elev += 0.18 * t;
   }
   const s = sestiereAt(x, y);

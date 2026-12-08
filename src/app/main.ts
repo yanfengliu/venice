@@ -7,6 +7,7 @@ import { BirdsLayer } from '../render/dynamic/birds-layer.ts';
 import { PeopleLayer } from '../render/dynamic/people-layer.ts';
 import { VesselLayer } from '../render/dynamic/vessel-layer.ts';
 import { assertRequiredModels, loadModels, type Models } from '../render/models/library.ts';
+import { loadHumanoidMotions, type HumanoidMotionAtlas } from '../render/models/motions.ts';
 import { Stage } from '../render/stage.ts';
 import { buildStreetLife } from '../render/static/street-life.ts';
 import { buildStaticWorld } from '../render/world.ts';
@@ -61,12 +62,14 @@ async function start(): Promise<void> {
   let layout;
   let provenance;
   let models: Models;
+  let motionAtlas: HumanoidMotionAtlas;
   try {
     const modelsPromise = loadModels();
+    const motionsPromise = loadHumanoidMotions();
     const loaded = await loadLayout((done, total) => setProgress((done / total) * 0.5, 'Loading Venice OSM geometry…'));
     layout = loaded.layout;
     provenance = loaded.provenance;
-    models = await modelsPromise;
+    [models, motionAtlas] = await Promise.all([modelsPromise, motionsPromise]);
     assertRequiredModels(models);
   } catch (err: unknown) {
     stage.dispose();
@@ -78,11 +81,11 @@ async function start(): Promise<void> {
   setProgress(0.68, 'Building palazzi, canals, bridges & lagoon water…');
   await nextFrame();
 
-  const world = buildStaticWorld(layout);
+  const world = buildStaticWorld(layout, models);
   const streetLife = buildStreetLife(layout, models);
   const pickOccluders: THREE.Object3D[] = [...world.occluders, streetLife.group];
-  const vesselLayer = new VesselLayer(models);
-  const peopleLayer = new PeopleLayer(models, layout);
+  const vesselLayer = new VesselLayer(models, motionAtlas);
+  const peopleLayer = new PeopleLayer(models, layout, motionAtlas);
   const birdsLayer = new BirdsLayer();
   stage.scene.add(world.group, streetLife.group, vesselLayer.group, peopleLayer.group, birdsLayer.group);
   stage.bindReflectiveMaterials(stage.scene);
@@ -364,18 +367,18 @@ async function start(): Promise<void> {
       ...peopleLayer.renderedCount(),
     }),
     pauseAudit: () => {
-      const pMesh = peopleLayer.group.getObjectByName('venice-crowd') as THREE.InstancedMesh | undefined;
-      const stride = pMesh?.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute | undefined;
       const sampleStrides: [number, number][] = [];
       const samplePeoplePos: [number, number, number][] = [];
       const m4 = new THREE.Matrix4();
-      if (pMesh && stride) {
-        const lim = Math.min(pMesh.count, 16);
-        for (let i = 0; i < lim; i += 1) {
+      for (const pMesh of peopleLayer.crowdMeshes) {
+        const stride = pMesh.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute | undefined;
+        if (!stride) continue;
+        for (let i = 0; i < pMesh.count && sampleStrides.length < 16; i += 1) {
           sampleStrides.push([stride.getX(i), stride.getY(i)]);
           pMesh.getMatrixAt(i, m4);
           samplePeoplePos.push([m4.elements[12], m4.elements[13], m4.elements[14]]);
         }
+        if (sampleStrides.length >= 16) break;
       }
       const bMesh = birdsLayer.group.children[0] as THREE.InstancedMesh | undefined;
       const sampleBirds: [number, number, number][] = [];

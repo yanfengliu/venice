@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import type { Layout } from '../shared/layout.ts';
 import type { TideSim } from '../sim/water/tide.ts';
+import type { Models } from './models/library.ts';
 import { buildBridgesAndRails } from './static/bridges.ts';
 import { buildBuildings } from './static/buildings.ts';
 import { buildGround } from './static/ground.ts';
@@ -39,14 +40,14 @@ export interface StaticWorld {
   dispose(): void;
 }
 
-export function buildStaticWorld(layout: Layout): StaticWorld {
+export function buildStaticWorld(layout: Layout, models?: Models): StaticWorld {
   const group = new THREE.Group();
   group.name = 'venice-world';
 
   const ground = buildGround(layout.land, layout.canals, layout.buildings, layout.streets);
   const buildings = buildBuildings(layout.buildings);
   const bridges = buildBridgesAndRails(layout.streets);
-  const props = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets);
+  const props = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets, models);
   const water = createWaterLayer();
 
   group.add(ground.group, buildings.group, bridges, props.group, water.mesh);
@@ -54,8 +55,17 @@ export function buildStaticWorld(layout: Layout): StaticWorld {
   const reflectionHidden: THREE.Object3D[] = [...ground.reflectionHidden, ...buildings.reflectionHidden];
   const bridgeRails = bridges.getObjectByName('venice-bridge-rails');
   if (bridgeRails) reflectionHidden.push(bridgeRails);
-  const lanternPosts = props.group.getObjectByName('venice-lantern-posts');
-  if (lanternPosts) reflectionHidden.push(lanternPosts);
+  for (const hideName of [
+    'venice-lantern-posts',
+    'venice-bollards',
+    'venice-benches-stone',
+    'venice-benches-teak',
+    'venice-olive-urns',
+    'venice-wellheads',
+  ]) {
+    const obj = props.group.getObjectByName(hideName);
+    if (obj) reflectionHidden.push(obj);
+  }
 
   return {
     group,
