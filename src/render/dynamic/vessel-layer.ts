@@ -124,7 +124,7 @@ export class VesselLayer {
     return total;
   }
 
-  /** Capture vessel poses immediately before a 1 Hz sim step so 60 FPS rendering interpolates smoothly. */
+  /** Capture vessel poses before a 10 Hz movement sub-step (or 60x 1 s batch) for silky 60 FPS rendering. */
   capturePrev(vessels: readonly Vessel[]): void {
     for (let i = 0; i < vessels.length; i += 1) {
       const v = vessels[i];
@@ -197,7 +197,7 @@ export class VesselLayer {
       const idx = counts.get(v.kind) ?? 0;
       if (idx >= mesh.instanceMatrix.count) continue;
 
-      // Smooth 60 FPS sub-tick interpolation between 1 Hz simulation ticks
+      // Smooth 60 FPS interpolation across 10 Hz physical movement sub-steps (<= 0.72 m, <= 3.4 deg) or 60x batches
       let vx = v.x;
       let vy = v.y;
       let vh = v.heading;

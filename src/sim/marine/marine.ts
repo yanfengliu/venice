@@ -10,7 +10,7 @@
 // - Cargo barges execute 2-leg origin -> destination manifested runs with exact crate accounting.
 // - Waste barges haul only staged bins (never fabricating bins at empty wharves).
 
-import { angleDiff, clamp } from '../behaviour/geometry.ts';
+import { angleDiff, clamp, lerpAngle } from '../behaviour/geometry.ts';
 import { bridgeArchOffset, pointInFlatRing } from '../../shared/geo.ts';
 import type { BuildingData, CanalEdge, Canals, Land, Streets } from '../../shared/layout.ts';
 import {
@@ -26,7 +26,7 @@ import { CONFIG } from '../config.ts';
 import type { Rng } from '../rng.ts';
 import type { TideSim } from '../water/tide.ts';
 import { CanalNet, type DirectedEdge } from './net.ts';
-import { specFor, stepHydrodynamics, type VesselClass } from './physics.ts';
+import { specFor, stepHydrodynamics, waveAttitude, type VesselClass } from './physics.ts';
 
 const HASH_F64 = new Float64Array(1);
 const HASH_U32 = new Uint32Array(HASH_F64.buffer);
@@ -432,6 +432,31 @@ export class MarineSim {
   private tickPlannedGroundSpd = new Float64Array(0);
   private internalWaterSpeed = new Float64Array(0);
   private reportedWaterSpeed = new Float64Array(0);
+  /** Zero-allocation per-vessel 10 Hz kinematic sub-step trajectory plans built once per 1 Hz strategic second. */
+  private readonly subPlans: {
+    mode: 0 | 1 | 2 | 3;
+    startX: number;
+    startY: number;
+    startH: number;
+    endX: number;
+    endY: number;
+    endH: number;
+    endHeave: number;
+    endPitch: number;
+    endRoll: number;
+    endGroundSpd: number;
+    endWaterSpd: number;
+    endWake: number;
+    startDe: DirectedEdge | null;
+    endDe: DirectedEdge | null;
+    startLat: number;
+    endLat: number;
+    startRouteIdx: number;
+    endRouteIdx: number;
+    startProg: number;
+    endProg: number;
+    edgeKind: CanalEdge['kind'] | 'docked';
+  }[] = [];
   private readonly hasTerrainIndex: boolean;
   private readonly landRef: Land | undefined;
   private readonly buildingsRef: readonly BuildingData[] | undefined;
@@ -5655,7 +5680,12 @@ export class MarineSim {
     const uInterp = uDist2 <= 324;
     const maxStepDist = Math.max(vInterp ? Math.sqrt(vDist2) : 0, uInterp ? Math.sqrt(uDist2) : 0);
     const maxStepAng = Math.max(vInterp ? Math.abs(dhV) : 0, uInterp ? Math.abs(dhU) : 0);
-    const steps = Math.min(24, Math.max(10, Math.ceil(Math.max(maxStepDist / 0.3, maxStepAng / 0.06))));
+    // Match 60 Hz sub-frame sampling whenever either hull executes a sharp (> 0.35 rad) docking/turning swing
+    // so a 24 m vaporetto's stern swing at f = 1/60 can never slip past k = 1/18.
+    const steps =
+      maxStepAng > 0.35
+        ? 60
+        : Math.min(24, Math.max(10, Math.ceil(Math.max(maxStepDist / 0.3, maxStepAng / 0.06))));
     const subMargin = Math.max(margin, 0.08);
     for (let k = 1; k < steps; k += 1) {
       const t = k / steps;
@@ -5743,7 +5773,18 @@ export class MarineSim {
     }
   }
 
+  /** O(1) lookup of a vessel by id (zero-allocation access for 10 Hz passenger syncing). */
+  vessel(id: number): Vessel | undefined {
+    return this.vesselById.get(id);
+  }
+
+  /** Execute one full 1 Hz strategic & physical second (backward-compatible direct caller helper). */
   step(timeS: number, secondsOfDay: number, dt: number, tide: TideSim): void {
+    this.beginSecond(timeS, secondsOfDay, dt, tide);
+  }
+
+  /** 1 Hz strategic/traffic/schedule/lock/hydrodynamics planner that builds verified 10 Hz kinematic trajectories. */
+  beginSecond(timeS: number, secondsOfDay: number, dt: number, tide: TideSim): void {
     this.lastLagoonLevelM = tide.lagoonLevelM;
     this.lastSecondsOfDay = secondsOfDay;
     const clearLvl = this.clearanceLevelFor(tide);
@@ -5774,11 +5815,37 @@ export class MarineSim {
       this.tickPlannedGroundSpd = new Float64Array(this.vessels.length);
       this.internalWaterSpeed = new Float64Array(this.vessels.length);
       this.reportedWaterSpeed = new Float64Array(this.vessels.length);
+      this.subPlans.length = 0;
       this.vesselIndexById.clear();
       for (let i = 0; i < this.vessels.length; i += 1) {
-        this.vesselIndexById.set(this.vessels[i].id, i);
-        this.internalWaterSpeed[i] = this.vessels[i].waterSpeedMs;
-        this.reportedWaterSpeed[i] = this.vessels[i].waterSpeedMs;
+        const vi0 = this.vessels[i];
+        this.vesselIndexById.set(vi0.id, i);
+        this.internalWaterSpeed[i] = vi0.waterSpeedMs;
+        this.reportedWaterSpeed[i] = vi0.waterSpeedMs;
+        this.subPlans.push({
+          mode: 0,
+          startX: vi0.x,
+          startY: vi0.y,
+          startH: vi0.heading,
+          endX: vi0.x,
+          endY: vi0.y,
+          endH: vi0.heading,
+          endHeave: vi0.heaveM,
+          endPitch: vi0.pitchRad,
+          endRoll: vi0.rollRad,
+          endGroundSpd: vi0.groundSpeedMs,
+          endWaterSpd: vi0.waterSpeedMs,
+          endWake: vi0.wakeIntensity,
+          startDe: null,
+          endDe: null,
+          startLat: 0,
+          endLat: 0,
+          startRouteIdx: vi0.routeIndex,
+          endRouteIdx: vi0.routeIndex,
+          startProg: vi0.edgeProgressM,
+          endProg: vi0.edgeProgressM,
+          edgeKind: 'docked',
+        });
       }
     }
     for (let i = 0; i < this.vessels.length; i += 1) {
@@ -5789,6 +5856,13 @@ export class MarineSim {
       this.tickStartX[i] = vi0.x;
       this.tickStartY[i] = vi0.y;
       this.tickStartH[i] = vi0.heading;
+      const sp = this.subPlans[i];
+      sp.startX = vi0.x;
+      sp.startY = vi0.y;
+      sp.startH = vi0.heading;
+      sp.startRouteIdx = vi0.routeIndex;
+      sp.startProg = vi0.edgeProgressM;
+      sp.startDe = vi0.routeIndex < vi0.route.length ? vi0.route[vi0.routeIndex] : null;
       const curEdge = vi0.route[vi0.routeIndex]?.edge ?? this.net.adj[vi0.nodeId]?.[0]?.edge;
       this.tickEdgeWidth[i] = curEdge ? curEdge.width : 24;
       this.tickShelter[i] = curEdge ? (curEdge.kind === 'rio' ? 0.25 : curEdge.kind === 'grand' ? 0.65 : 1.0) : 0.65;
@@ -7427,6 +7501,205 @@ export class MarineSim {
 
     // Independent per-tick physical hull collision, berth capacity & edge legality audit
     this.auditInvariants(tide);
+  }
+
+  /** Build verified 10 Hz kinematic trajectory plans after people.beginSecond() finishes mutating hails/bookings,
+   *  and rewind vessel poses to the start of the active second for stepMove(0..9). */
+  prepareSubsteps(): void {
+    for (let i = 0; i < this.vessels.length; i += 1) {
+      const v = this.vessels[i];
+      const sp = this.subPlans[i];
+      sp.endX = v.x;
+      sp.endY = v.y;
+      sp.endH = v.heading;
+      sp.endHeave = v.heaveM;
+      sp.endPitch = v.pitchRad;
+      sp.endRoll = v.rollRad;
+      sp.endGroundSpd = v.groundSpeedMs;
+      sp.endWaterSpd = v.waterSpeedMs;
+      sp.endWake = v.wakeIntensity;
+      sp.endRouteIdx = v.routeIndex;
+      sp.endProg = v.edgeProgressM;
+      sp.endDe = v.routeIndex < v.route.length ? v.route[v.routeIndex] : null;
+      sp.edgeKind = v.state === 'underway' && sp.endDe ? sp.endDe.edge.kind : 'docked';
+
+      const moved = Math.hypot(sp.endX - sp.startX, sp.endY - sp.startY);
+      const dH = Math.abs(angleDiff(sp.endH, sp.startH));
+      if (moved < 1e-6 && dH < 1e-6) {
+        sp.mode = 0;
+      } else if (
+        sp.startDe !== null &&
+        sp.endDe === sp.startDe &&
+        sp.endRouteIdx === sp.startRouteIdx &&
+        v.state === 'underway' &&
+        !v.mergingOntoLane &&
+        v.dockingTarget === null &&
+        v.idleGlideTarget === null &&
+        Math.abs(sp.endProg - sp.startProg) > 1e-4
+      ) {
+        const lat = this.starboardOf(sp.startDe);
+        const p0 = this.net.sampleDirected(sp.startDe, sp.startProg, lat);
+        const p1 = this.net.sampleDirected(sp.startDe, sp.endProg, lat);
+        if (Math.hypot(p0.x - sp.startX, p0.y - sp.startY) < 0.05 && Math.hypot(p1.x - sp.endX, p1.y - sp.endY) < 0.05) {
+          sp.mode = 1;
+          sp.startLat = lat;
+          sp.endLat = lat;
+          // Guard against outside-bend polyline normal kinks jumping > spec.maxSpeedMs * dtMove on one 0.1 s sub-step
+          if (sp.startDe.edge.pts.length > 4 && Math.abs(lat) > 0.1) {
+            const subCap = specFor(v.kind).maxSpeedMs * CONFIG.dtMove + 1e-4;
+            let px = sp.startX;
+            let py = sp.startY;
+            for (let k = 1; k <= CONFIG.moveSubsteps; k += 1) {
+              const f = k / CONFIG.moveSubsteps;
+              const pk = k === CONFIG.moveSubsteps ? { x: sp.endX, y: sp.endY } : this.net.sampleDirected(sp.startDe, sp.startProg + (sp.endProg - sp.startProg) * f, lat);
+              if (Math.hypot(pk.x - px, pk.y - py) > subCap) {
+                sp.mode = 3;
+                break;
+              }
+              px = pk.x;
+              py = pk.y;
+            }
+          }
+        } else {
+          sp.mode = 3;
+        }
+      } else if (
+        sp.startDe !== null &&
+        sp.endDe !== null &&
+        sp.endRouteIdx === sp.startRouteIdx + 1 &&
+        v.state === 'underway' &&
+        !v.mergingOntoLane &&
+        v.dockingTarget === null &&
+        v.idleGlideTarget === null
+      ) {
+        const lat0 = this.starboardOf(sp.startDe);
+        const lat1 = this.starboardOf(sp.endDe);
+        const p0 = this.net.sampleDirected(sp.startDe, sp.startProg, lat0);
+        const j0 = this.net.sampleDirected(sp.startDe, sp.startDe.edge.length, lat0);
+        const j1 = this.net.sampleDirected(sp.endDe, 0, lat1);
+        const p1 = this.net.sampleDirected(sp.endDe, sp.endProg, lat1);
+        if (
+          Math.hypot(p0.x - sp.startX, p0.y - sp.startY) < 0.05 &&
+          Math.hypot(j1.x - j0.x, j1.y - j0.y) < 0.5 &&
+          Math.hypot(p1.x - sp.endX, p1.y - sp.endY) < 0.05
+        ) {
+          sp.mode = 2;
+          sp.startLat = lat0;
+          sp.endLat = lat1;
+          const subCap = specFor(v.kind).maxSpeedMs * CONFIG.dtMove + 1e-4;
+          const seg0 = Math.max(0, sp.startDe.edge.length - sp.startProg);
+          let px = sp.startX;
+          let py = sp.startY;
+          for (let k = 1; k <= CONFIG.moveSubsteps; k += 1) {
+            const f = k / CONFIG.moveSubsteps;
+            let pk: { x: number; y: number };
+            if (k === CONFIG.moveSubsteps) {
+              pk = { x: sp.endX, y: sp.endY };
+            } else {
+              const arc = (seg0 + sp.endProg) * f;
+              pk =
+                arc <= seg0
+                  ? this.net.sampleDirected(sp.startDe, sp.startProg + arc, lat0)
+                  : this.net.sampleDirected(sp.endDe, arc - seg0, lat1);
+            }
+            if (Math.hypot(pk.x - px, pk.y - py) > subCap) {
+              sp.mode = 3;
+              break;
+            }
+            px = pk.x;
+            py = pk.y;
+          }
+        } else {
+          sp.mode = 3;
+        }
+      } else {
+        sp.mode = 3;
+      }
+
+      if (sp.mode !== 0) {
+        v.x = sp.startX;
+        v.y = sp.startY;
+        v.heading = sp.startH;
+        if (sp.mode === 1 || sp.mode === 2) {
+          v.routeIndex = sp.startRouteIdx;
+          v.edgeProgressM = sp.startProg;
+        }
+      }
+    }
+  }
+
+  /** Advance all vessels one 10 Hz physical movement sub-step (dtMove = 0.1 s) along their verified canal curves/glides. */
+  stepMove(substepIdx: number, timeS: number, dtMove: number, tide: TideSim, computeAttitude = true): void {
+    const finalSub = substepIdx >= CONFIG.moveSubsteps - 1;
+    const frac = (substepIdx + 1) / CONFIG.moveSubsteps;
+    for (let i = 0; i < this.vessels.length; i += 1) {
+      const v = this.vessels[i];
+      const sp = this.subPlans[i];
+      if (!sp) continue;
+      if (finalSub) {
+        v.x = sp.endX;
+        v.y = sp.endY;
+        v.heading = sp.endH;
+        v.heaveM = sp.endHeave;
+        v.pitchRad = sp.endPitch;
+        v.rollRad = sp.endRoll;
+        v.groundSpeedMs = sp.endGroundSpd;
+        v.waterSpeedMs = sp.endWaterSpd;
+        v.wakeIntensity = sp.endWake;
+        if ((sp.mode === 1 || sp.mode === 2) && sp.endRouteIdx < v.route.length && v.route[sp.endRouteIdx] === sp.endDe) {
+          v.routeIndex = sp.endRouteIdx;
+          v.edgeProgressM = sp.endProg;
+        }
+        continue;
+      }
+      if (sp.mode === 0 && !computeAttitude) continue;
+      const prevSubX = v.x;
+      const prevSubY = v.y;
+      if (sp.mode === 1 && sp.startDe) {
+        const sK = sp.startProg + (sp.endProg - sp.startProg) * frac;
+        const pose = this.net.sampleDirected(sp.startDe, sK, sp.startLat);
+        v.x = pose.x;
+        v.y = pose.y;
+        v.heading = lerpAngle(sp.startH, sp.endH, frac);
+        v.edgeProgressM = sK;
+      } else if (sp.mode === 2 && sp.startDe && sp.endDe) {
+        const seg0 = Math.max(0, sp.startDe.edge.length - sp.startProg);
+        const arc = (seg0 + sp.endProg) * frac;
+        if (arc <= seg0) {
+          const sK = sp.startProg + arc;
+          const pose = this.net.sampleDirected(sp.startDe, sK, sp.startLat);
+          v.x = pose.x;
+          v.y = pose.y;
+          if (sp.startRouteIdx < v.route.length && v.route[sp.startRouteIdx] === sp.startDe) {
+            v.routeIndex = sp.startRouteIdx;
+            v.edgeProgressM = sK;
+          }
+        } else {
+          const sK = arc - seg0;
+          const pose = this.net.sampleDirected(sp.endDe, sK, sp.endLat);
+          v.x = pose.x;
+          v.y = pose.y;
+          if (sp.endRouteIdx < v.route.length && v.route[sp.endRouteIdx] === sp.endDe) {
+            v.routeIndex = sp.endRouteIdx;
+            v.edgeProgressM = sK;
+          }
+        }
+        v.heading = lerpAngle(sp.startH, sp.endH, frac);
+      } else if (sp.mode === 3) {
+        v.x = sp.startX + (sp.endX - sp.startX) * frac;
+        v.y = sp.startY + (sp.endY - sp.startY) * frac;
+        v.heading = lerpAngle(sp.startH, sp.endH, frac);
+      }
+      if (computeAttitude) {
+        const att = waveAttitude(v.kind, sp.edgeKind, tide.waveHeightM, timeS, v.id, sp.endWaterSpd);
+        v.heaveM = att.heaveM;
+        v.pitchRad = att.pitchRad;
+        v.rollRad = att.rollRad;
+      }
+      v.groundSpeedMs = sp.mode === 0 ? 0 : Math.hypot(v.x - prevSubX, v.y - prevSubY) / dtMove;
+      v.waterSpeedMs = sp.endWaterSpd;
+      v.wakeIntensity = sp.endWake;
+    }
   }
 
   private handleBlockedEdge(v: Vessel, lagoonLevelM: number): void {

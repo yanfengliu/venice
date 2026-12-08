@@ -137,6 +137,7 @@ async function start(): Promise<void> {
   let owed = 0;
   let animSeconds = 0;
   let fpsSmoothed = 60;
+  let lastStepDt: number = CONFIG.dtMove;
   let renderedFrames = 0;
   let lastFrameCalls = 0;
   let lastFrameTriangles = 0;
@@ -320,7 +321,11 @@ async function start(): Promise<void> {
   window.render_game_to_text = renderStateText;
   window.advanceTime = (ms: number): void => {
     const secs = Math.max(0, ms / 1000);
-    sim.run(secs);
+    if (secs >= 2.0 && sim.substepIndex === 0 && Math.abs(secs - Math.round(secs)) < 1e-6) {
+      sim.run(secs);
+    } else {
+      sim.runMove(secs);
+    }
     animSeconds += secs;
     owed = 0;
     vesselLayer.resetInterpolation();
@@ -395,7 +400,7 @@ async function start(): Promise<void> {
       return {
         speed,
         animSeconds,
-        interpAlpha: Math.min(1, Math.max(0, owed / CONFIG.dt)),
+        interpAlpha: Math.min(1, Math.max(0, owed / lastStepDt)),
         waterTime,
         haze: stage.haze,
         fogDensity: stage.fog.density,
@@ -430,31 +435,52 @@ async function start(): Promise<void> {
 
     if (speed > 0) {
       owed += dt * speed;
-      const maxSteps = 120;
-      let ran = 0;
-      if (owed >= CONFIG.dt) {
-        // Snapshot right before advancing sim steps so 60 FPS sub-tick interpolation glides smoothly
-        // without double-updating 1,600+ crowd instances inside a single 60x fast-forward frame (R22).
-        vesselLayer.capturePrev(sim.marine.vessels);
-        peopleLayer.capturePrev();
+      if (speed <= 5) {
+        // Live 1x & 5x play: step genuine 10 Hz physical movement (dtMove = 0.1 s) for silky curves & bridge steps
+        lastStepDt = CONFIG.dtMove;
+        const maxMoveSteps = 120;
+        let ran = 0;
+        if (owed >= CONFIG.dtMove) {
+          vesselLayer.capturePrev(sim.marine.vessels);
+          peopleLayer.capturePrev();
+        }
+        while (owed >= CONFIG.dtMove && ran < maxMoveSteps) {
+          sim.stepMove();
+          owed -= CONFIG.dtMove;
+          ran += 1;
+        }
+        if (ran === maxMoveSteps) owed = 0;
+      } else {
+        // Fast-forward 15x & 60x: align to second boundary then advance whole 1-second batches (10x stepMove inside step())
+        lastStepDt = CONFIG.dt;
+        const maxSteps = 120;
+        let ran = 0;
+        if (owed >= CONFIG.dt || (sim.substepIndex !== 0 && owed >= CONFIG.dtMove)) {
+          vesselLayer.capturePrev(sim.marine.vessels);
+          peopleLayer.capturePrev();
+        }
+        while (sim.substepIndex !== 0 && owed >= CONFIG.dtMove) {
+          sim.stepMove();
+          owed -= CONFIG.dtMove;
+        }
+        while (owed >= CONFIG.dt && ran < maxSteps) {
+          sim.step();
+          owed -= CONFIG.dt;
+          ran += 1;
+        }
+        if (ran === maxSteps) owed = 0;
       }
-      while (owed >= CONFIG.dt && ran < maxSteps) {
-        sim.step();
-        owed -= CONFIG.dt;
-        ran += 1;
-      }
-      if (ran === maxSteps) owed = 0;
       animSeconds += dt * Math.min(speed, 12);
     }
 
-    const interpAlpha = Math.min(1, Math.max(0, owed / CONFIG.dt));
+    const interpAlpha = Math.min(1, Math.max(0, owed / lastStepDt));
     const simDt = speed > 0 ? dt : 0;
     camera.update(dt);
     const v = camera.view();
     stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, simDt);
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
     const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera, interpAlpha);
-    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha);
+    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha, lastStepDt);
     streetLife.update(sim.tide.lagoonLevelM);
     birdsLayer.update(animSeconds, stage.day);
     world.update(

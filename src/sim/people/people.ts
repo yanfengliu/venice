@@ -139,14 +139,32 @@ export class PeopleSim {
   private readonly mainPiers: readonly Pier[];
   private readonly gondolaStazi: readonly Stazio[];
   private readonly edgeGeoLengths: Float64Array;
+  private readonly edgeHeadingAB: Float64Array;
+  private readonly edgeHeadingBA: Float64Array;
+  private readonly edgeWalkMult: Float64Array;
+  private readonly edgePorterMult: Float64Array;
+  private readonly edgeWalkStamp: Int32Array;
+  private readonly edgePorterStamp: Int32Array;
+  private slowTickStamp = 0;
 
   constructor(layout: Layout, rng: Rng, economy: EconomySim, marine: MarineSim, startSecondsOfDay: number) {
     this.layout = layout;
     this.walkNet = new WalkNet(layout.streets);
-    this.edgeGeoLengths = new Float64Array(layout.streets.edges.length);
-    for (let i = 0; i < layout.streets.edges.length; i += 1) {
+    const nEdges = layout.streets.edges.length;
+    this.edgeGeoLengths = new Float64Array(nEdges);
+    this.edgeHeadingAB = new Float64Array(nEdges);
+    this.edgeHeadingBA = new Float64Array(nEdges);
+    this.edgeWalkMult = new Float64Array(nEdges);
+    this.edgePorterMult = new Float64Array(nEdges);
+    this.edgeWalkStamp = new Int32Array(nEdges);
+    this.edgePorterStamp = new Int32Array(nEdges);
+    for (let i = 0; i < nEdges; i += 1) {
       const e = layout.streets.edges[i];
-      this.edgeGeoLengths[i] = Math.max(0.5, Math.hypot(this.walkNet.x(e.b) - this.walkNet.x(e.a), this.walkNet.y(e.b) - this.walkNet.y(e.a)));
+      const dx = this.walkNet.x(e.b) - this.walkNet.x(e.a);
+      const dy = this.walkNet.y(e.b) - this.walkNet.y(e.a);
+      this.edgeGeoLengths[i] = Math.max(0.5, Math.hypot(dx, dy));
+      this.edgeHeadingAB[i] = Math.atan2(dy, dx);
+      this.edgeHeadingBA[i] = Math.atan2(-dy, -dx);
     }
     this.rng = rng;
     this.economy = economy;
@@ -911,51 +929,51 @@ export class PeopleSim {
     return false;
   }
 
-  private stepPorter(p: Person, dt: number, tide: TideSim): void {
-    if (p.state === 'porter-idle') {
-      p.speedMs = 0;
-      p.dwellRemainingS -= dt;
-      if (p.dwellRemainingS > 0) return;
+  private stepPorterSlow(p: Person, dt: number, tide: TideSim): void {
+    if (p.state !== 'porter-idle') return;
+    p.speedMs = 0;
+    p.dwellRemainingS -= dt;
+    if (p.dwellRemainingS > 0) return;
 
-      // Only claim tasks whose wharf AND target business lie on the porter's walkable island component!
-      const task = this.economy.claimWharfTask(p.assignedWharfId ?? undefined, (t) => {
-        const w = this.marine.net.wharfById.get(t.wharfId);
-        const b = this.economy.byId.get(t.businessId);
-        if (!w || !b) return false;
-        return this.walkNet.sameIsland(p.nodeId, w.streetNode) && this.walkNet.sameIsland(w.streetNode, b.site.streetNode);
-      });
-      if (!task) {
-        p.dwellRemainingS = 12;
-        return;
-      }
-      const wharf = this.marine.net.wharfById.get(task.wharfId);
-      if (!wharf) {
-        this.economy.requeueWharfTask(task, false);
-        p.dwellRemainingS = 12;
-        return;
-      }
-      const path = this.walkNet.findPath(p.nodeId, wharf.streetNode, tide.lagoonLevelM > 0.85, tide.lagoonLevelM, tide.passerelleDeployed);
-      if (path === null) {
-        // Unreachable route: never pretend arrival — requeue task cleanly!
-        this.economy.requeueWharfTask(task, false);
-        p.dwellRemainingS = 15;
-        return;
-      }
-      p.cartTask = task;
-      p.cartPickedUp = false;
-      if (path.length > 0) {
-        p.path = path;
-        p.pathIdx = 0;
-        p.edgeProgressM = 0;
-        p.state = 'porter-to-wharf';
-      } else {
-        // Confirmed p.nodeId === wharf.streetNode: physically pick up and start delivery
-        this.startPorterDeliveryLeg(p, tide);
-      }
+    // Only claim tasks whose wharf AND target business lie on the porter's walkable island component!
+    const task = this.economy.claimWharfTask(p.assignedWharfId ?? undefined, (t) => {
+      const w = this.marine.net.wharfById.get(t.wharfId);
+      const b = this.economy.byId.get(t.businessId);
+      if (!w || !b) return false;
+      return this.walkNet.sameIsland(p.nodeId, w.streetNode) && this.walkNet.sameIsland(w.streetNode, b.site.streetNode);
+    });
+    if (!task) {
+      p.dwellRemainingS = 12;
       return;
     }
+    const wharf = this.marine.net.wharfById.get(task.wharfId);
+    if (!wharf) {
+      this.economy.requeueWharfTask(task, false);
+      p.dwellRemainingS = 12;
+      return;
+    }
+    const path = this.walkNet.findPath(p.nodeId, wharf.streetNode, tide.lagoonLevelM > 0.85, tide.lagoonLevelM, tide.passerelleDeployed);
+    if (path === null) {
+      // Unreachable route: never pretend arrival — requeue task cleanly!
+      this.economy.requeueWharfTask(task, false);
+      p.dwellRemainingS = 15;
+      return;
+    }
+    p.cartTask = task;
+    p.cartPickedUp = false;
+    if (path.length > 0) {
+      p.path = path;
+      p.pathIdx = 0;
+      p.edgeProgressM = 0;
+      p.state = 'porter-to-wharf';
+    } else {
+      // Confirmed p.nodeId === wharf.streetNode: physically pick up and start delivery
+      this.startPorterDeliveryLeg(p, tide);
+    }
+  }
 
-    this.advanceWalker(p, dt, tide, true);
+  private stepPorterMove(p: Person, dtMove: number, tide: TideSim): void {
+    this.advanceWalker(p, dtMove, tide, true);
     if (p.pathIdx >= p.path.length) {
       if (p.state === 'porter-to-wharf') {
         this.startPorterDeliveryLeg(p, tide);
@@ -1036,8 +1054,25 @@ export class PeopleSim {
     }
   }
 
+  private edgeSpeedMult(edgeIdx: number, tide: TideSim, isPorter: boolean): number {
+    const stamp = this.slowTickStamp;
+    if (isPorter) {
+      if (this.edgePorterStamp[edgeIdx] !== stamp) {
+        this.edgePorterMult[edgeIdx] = this.walkNet.speedMultiplier(edgeIdx, tide.lagoonLevelM, tide.passerelleDeployed, true);
+        this.edgePorterStamp[edgeIdx] = stamp;
+      }
+      return this.edgePorterMult[edgeIdx];
+    }
+    if (this.edgeWalkStamp[edgeIdx] !== stamp) {
+      this.edgeWalkMult[edgeIdx] = this.walkNet.speedMultiplier(edgeIdx, tide.lagoonLevelM, tide.passerelleDeployed, false);
+      this.edgeWalkStamp[edgeIdx] = stamp;
+    }
+    return this.edgeWalkMult[edgeIdx];
+  }
+
   private advanceWalker(p: Person, dt: number, tide: TideSim, isPorter: boolean): void {
-    if (p.pathIdx >= p.path.length) {
+    const pathLen = p.path.length;
+    if (p.pathIdx >= pathLen) {
       p.speedMs = 0;
       return;
     }
@@ -1048,41 +1083,158 @@ export class PeopleSim {
         : CONFIG.people.walkSpeedTouristMs;
 
     const edgeIdx = p.path[p.pathIdx];
-    // Reads the symmetric Pass-1 edgeOccupancy snapshot (order-independent across all walkers on edge!)
-    const mult = this.walkNet.speedMultiplier(edgeIdx, tide.lagoonLevelM, tide.passerelleDeployed, isPorter);
-    p.speedMs = baseSpeed * mult;
-    p.edgeProgressM += p.speedMs * dt;
+    // Reads the symmetric Pass-1 edgeOccupancy snapshot (cached per 1 Hz second across all 10 Hz movement sub-steps!)
+    const spd = baseSpeed * this.edgeSpeedMult(edgeIdx, tide, isPorter);
+    p.speedMs = spd;
+    const nextProg = p.edgeProgressM + spd * dt;
+    const curLen = this.edgeGeoLengths[edgeIdx];
+    const edges = this.walkNet.streets.edges;
+    const nodes = this.walkNet.streets.nodes;
+    if (nextProg < curLen) {
+      p.edgeProgressM = nextProg;
+      const curEdge = edges[edgeIdx];
+      const fromA = curEdge.a === p.nodeId;
+      const a3 = (fromA ? curEdge.a : curEdge.b) * 3;
+      const b3 = (fromA ? curEdge.b : curEdge.a) * 3;
+      const t = nextProg / curLen;
+      p.x = nodes[a3] + (nodes[b3] - nodes[a3]) * t;
+      p.y = nodes[a3 + 1] + (nodes[b3 + 1] - nodes[a3 + 1]) * t;
+      p.z = this.walkNet.elevationOnEdge(edgeIdx, fromA ? t : 1 - t, tide.passerelleDeployed);
+      p.heading = fromA ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx];
+      return;
+    }
 
-    while (p.pathIdx < p.path.length && p.edgeProgressM >= this.edgeGeoLengths[p.path[p.pathIdx]]) {
+    p.edgeProgressM = nextProg;
+    while (p.pathIdx < pathLen && p.edgeProgressM >= this.edgeGeoLengths[p.path[p.pathIdx]]) {
       const doneIdx = p.path[p.pathIdx];
-      const doneEdge = this.walkNet.streets.edges[doneIdx];
+      const doneEdge = edges[doneIdx];
       p.edgeProgressM -= this.edgeGeoLengths[doneIdx];
       p.nodeId = doneEdge.a === p.nodeId ? doneEdge.b : doneEdge.a;
       p.pathIdx += 1;
     }
 
-    if (p.pathIdx < p.path.length) {
+    if (p.pathIdx < pathLen) {
       const curIdx = p.path[p.pathIdx];
-      const curEdge = this.walkNet.streets.edges[curIdx];
-      const from = p.nodeId;
-      const to = curEdge.a === from ? curEdge.b : curEdge.a;
-      const ax = this.walkNet.x(from);
-      const ay = this.walkNet.y(from);
-      const bx = this.walkNet.x(to);
-      const by = this.walkNet.y(to);
+      const curEdge = edges[curIdx];
+      const fromA = curEdge.a === p.nodeId;
+      const a3 = (fromA ? curEdge.a : curEdge.b) * 3;
+      const b3 = (fromA ? curEdge.b : curEdge.a) * 3;
       const t = clamp(p.edgeProgressM / this.edgeGeoLengths[curIdx], 0, 1);
-      p.x = ax + (bx - ax) * t;
-      p.y = ay + (by - ay) * t;
-      p.z = this.walkNet.elevationOnEdge(curIdx, curEdge.a === from ? t : 1 - t, tide.passerelleDeployed);
-      p.heading = Math.atan2(by - ay, bx - ax);
+      p.x = nodes[a3] + (nodes[b3] - nodes[a3]) * t;
+      p.y = nodes[a3 + 1] + (nodes[b3 + 1] - nodes[a3 + 1]) * t;
+      p.z = this.walkNet.elevationOnEdge(curIdx, fromA ? t : 1 - t, tide.passerelleDeployed);
+      p.heading = fromA ? this.edgeHeadingAB[curIdx] : this.edgeHeadingBA[curIdx];
     } else {
-      p.x = this.walkNet.x(p.nodeId);
-      p.y = this.walkNet.y(p.nodeId);
+      const n3 = p.nodeId * 3;
+      p.x = nodes[n3];
+      p.y = nodes[n3 + 1];
       p.z = this.walkNet.elev(p.nodeId);
     }
   }
 
+  /** Execute one full 1 Hz strategic & physical second (bit-identical to beginSecond + 10x stepMove). */
   step(secondsOfDay: number, dt: number, tide: TideSim): void {
+    this.beginSecond(secondsOfDay, dt, tide);
+    this.stepFullSecond(secondsOfDay, dt / CONFIG.moveSubsteps, CONFIG.moveSubsteps, tide);
+  }
+
+  /** Fast exact execution of `nSub` consecutive `dtMove` sub-steps within one 1 Hz second (100% bit-identical to `nSub` calls to `stepMove`). */
+  stepFullSecond(secEndSod: number, dtMove: number, nSub: number, tide: TideSim): void {
+    const secStartSod = secEndSod - nSub * dtMove;
+    const edges = this.walkNet.streets.edges;
+    const nodes = this.walkNet.streets.nodes;
+    const passDep = tide.passerelleDeployed;
+    const crossing: Person[] = [];
+
+    // 1. Advance interior walkers that stay strictly on one edge for all `nSub` sub-steps in O(1) with exact IEEE-754 accumulation;
+    //    collect only the ~5% of walkers/porters that cross an edge boundary or arrive during this second.
+    for (let i = this.people.length - 1; i >= 0; i -= 1) {
+      const p = this.people[i];
+      const isPorter = p.role === 'porter';
+      if (isPorter) {
+        if (p.state !== 'porter-to-wharf' && p.state !== 'porter-delivering') continue;
+      } else if (p.state !== 'walking') {
+        continue;
+      }
+      const pathLen = p.path.length;
+      if (p.pathIdx >= pathLen) {
+        crossing.push(p);
+        continue;
+      }
+      const edgeIdx = p.path[p.pathIdx];
+      const baseSpeed = isPorter
+        ? CONFIG.people.walkSpeedPorterMs
+        : p.role === 'resident' || p.role === 'worker'
+          ? CONFIG.people.walkSpeedResidentMs
+          : CONFIG.people.walkSpeedTouristMs;
+      const spd = baseSpeed * this.edgeSpeedMult(edgeIdx, tide, isPorter);
+      const step = spd * dtMove;
+      const curLen = this.edgeGeoLengths[edgeIdx];
+      let prog = p.edgeProgressM;
+      if (prog + step * nSub + 1e-9 < curLen) {
+        for (let k = 0; k < nSub; k += 1) prog += step;
+        p.speedMs = spd;
+        p.edgeProgressM = prog;
+        const curEdge = edges[edgeIdx];
+        const fromA = curEdge.a === p.nodeId;
+        const a3 = (fromA ? curEdge.a : curEdge.b) * 3;
+        const b3 = (fromA ? curEdge.b : curEdge.a) * 3;
+        const t = prog / curLen;
+        p.x = nodes[a3] + (nodes[b3] - nodes[a3]) * t;
+        p.y = nodes[a3 + 1] + (nodes[b3 + 1] - nodes[a3 + 1]) * t;
+        p.z = this.walkNet.elevationOnEdge(edgeIdx, fromA ? t : 1 - t, passDep);
+        p.heading = fromA ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx];
+      } else {
+        crossing.push(p);
+      }
+    }
+
+    // 2. Run the ~5% edge-crossing walkers/porters through all `nSub` sub-steps in exact reverse-array & sub-step order
+    //    so every arrival, departure splice, and RNG draw matches `nSub x stepMove()` bit-for-bit!
+    if (crossing.length > 0) {
+      for (let sub = 0; sub < nSub; sub += 1) {
+        const subSod = ((secStartSod + (sub + 1) * dtMove) % CONFIG.daySeconds + CONFIG.daySeconds) % CONFIG.daySeconds;
+        const hour = subSod / 3600;
+        for (let ci = 0; ci < crossing.length; ci += 1) {
+          const p = crossing[ci];
+          if (p.role === 'porter') {
+            if (p.state === 'porter-to-wharf' || p.state === 'porter-delivering') {
+              this.stepPorterMove(p, dtMove, tide);
+            }
+          } else if (p.state === 'walking') {
+            this.advanceWalker(p, dtMove, tide, false);
+            if (p.pathIdx >= p.path.length) {
+              const liveIdx = this.people.indexOf(p);
+              if (liveIdx >= 0 && this.handleWalkArrival(p, liveIdx, hour, tide)) {
+                p.state = 'visiting';
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Sync riding passengers once at the final sub-step end-of-second boat pose (identical to sub = nSub - 1)
+    for (let i = this.people.length - 1; i >= 0; i -= 1) {
+      const p = this.people[i];
+      if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') {
+        const boat = this.marine.vessel(p.ridingVesselId);
+        if (boat) {
+          p.x = boat.x;
+          p.y = boat.y;
+          p.z = tide.lagoonLevelM + 1.1;
+          p.heading = boat.heading;
+          p.speedMs = boat.groundSpeedMs;
+        } else {
+          p.state = 'visiting';
+          p.dwellRemainingS = 5;
+        }
+      }
+    }
+  }
+
+  /** 1 Hz strategic/behavioral tick: midnight hotel billing, symmetric crowd density, arrivals, discrete-choice planning & waits. */
+  beginSecond(secondsOfDay: number, dt: number, tide: TideSim): void {
     const hour = secondsOfDay / 3600;
 
     // Detect midnight rollover for multi-night hotel billing (F12)
@@ -1116,6 +1268,7 @@ export class PeopleSim {
     this.lastSecondsOfDay = secondsOfDay;
 
     // ---- Pass 1: Build symmetric, array-order-independent crowd occupancy snapshot ----------
+    this.slowTickStamp += 1;
     this.walkNet.clearOccupancy();
     for (let i = 0; i < this.people.length; i += 1) {
       const p = this.people[i];
@@ -1173,40 +1326,22 @@ export class PeopleSim {
       }
     }
 
-    // ---- Pass 2: Advance all people reading the frozen occupancy snapshot -------------------
-    const vesselById = new Map<number, Vessel>();
-    for (const v of this.marine.vessels) vesselById.set(v.id, v);
-
+    // ---- Pass 2 (1 Hz): Strategic decisions, dwell timers, waits & porter task claiming ----
     for (let i = this.people.length - 1; i >= 0; i -= 1) {
       const p = this.people[i];
 
       if (p.role === 'porter') {
-        this.stepPorter(p, dt, tide);
+        this.stepPorterSlow(p, dt, tide);
         continue;
       }
 
       p.hunger = clamp(p.hunger + dt * 0.000085, 0, 1);
       p.fatigue = clamp(p.fatigue + dt * (p.state === 'walking' ? 0.00009 : -0.00005), 0, 1);
 
-      if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') {
-        const boat = vesselById.get(p.ridingVesselId);
-        if (boat) {
-          p.x = boat.x;
-          p.y = boat.y;
-          p.z = tide.lagoonLevelM + 1.1;
-          p.heading = boat.heading;
-          p.speedMs = boat.groundSpeedMs;
-        } else {
-          p.state = 'visiting';
-          p.dwellRemainingS = 5;
-        }
-        continue;
-      }
-
       if (p.state === 'waiting-taxi') {
         p.speedMs = 0;
         p.dwellRemainingS += dt;
-        const boat = vesselById.get(p.ridingVesselId);
+        const boat = this.marine.vessel(p.ridingVesselId);
         if (!boat || boat.bookedPersonId !== p.id || p.dwellRemainingS > 600) {
           if (boat && boat.bookedPersonId === p.id) {
             this.marine.cancelTaxiBooking(boat, p.id);
@@ -1254,13 +1389,43 @@ export class PeopleSim {
         if (p.dwellRemainingS <= 0) {
           this.planNextGoal(p, i, hour, tide);
         }
+      }
+    }
+  }
+
+  /** 10 Hz physical pedestrian & porter movement sub-step (dtMove = 0.1 s, ~0.12 m/step across calli & bridges). */
+  stepMove(secondsOfDay: number, dtMove: number, tide: TideSim): void {
+    const hour = secondsOfDay / 3600;
+    for (let i = this.people.length - 1; i >= 0; i -= 1) {
+      const p = this.people[i];
+
+      if (p.role === 'porter') {
+        if (p.state === 'porter-to-wharf' || p.state === 'porter-delivering') {
+          this.stepPorterMove(p, dtMove, tide);
+        }
         continue;
       }
 
-      // Walking along street/bridge path
-      this.advanceWalker(p, dt, tide, false);
-      if (p.pathIdx >= p.path.length) {
-        this.handleWalkArrival(p, i, hour, tide);
+      if (p.state === 'walking') {
+        this.advanceWalker(p, dtMove, tide, false);
+        if (p.pathIdx >= p.path.length) {
+          this.handleWalkArrival(p, i, hour, tide);
+        }
+        continue;
+      }
+
+      if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') {
+        const boat = this.marine.vessel(p.ridingVesselId);
+        if (boat) {
+          p.x = boat.x;
+          p.y = boat.y;
+          p.z = tide.lagoonLevelM + 1.1;
+          p.heading = boat.heading;
+          p.speedMs = boat.groundSpeedMs;
+        } else {
+          p.state = 'visiting';
+          p.dwellRemainingS = 5;
+        }
       }
     }
   }

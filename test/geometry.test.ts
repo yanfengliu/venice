@@ -3432,6 +3432,81 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     }
     expect(bricoleOnLand, 'zero lagoon bricole sit on dry island paving (M3)').toBe(0);
 
+    // 8c. M4: Verify 10 Hz live PeopleLayer (stepDt = 0.1 s) gait rate, smooth vertical continuity, and < 12 ms CPU
+    const live10Sim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 });
+    live10Sim.warmUp(180);
+    const live10Pl = new PeopleLayer(models, layout);
+    live10Pl.update(live10Sim.people.people, 0, live10Sim.tide.passerelleDeployed, 1, 0.1);
+    const prevZ10 = new Map<number, { frame: number; y: number }>();
+    const prevPhase10 = new Map<number, { s: number; ph: number }>();
+    const subStartY10 = new Map<number, number>();
+    const subMaxDy10 = new Map<number, number>();
+    const cpu10Ms: number[] = [];
+    let maxPhaseDelta10 = 0;
+    let maxFlatDy10 = 0;
+    let maxAllDy10 = 0;
+    let frame10 = 0;
+    const m10 = new THREE.Matrix4();
+    for (const pm of live10Pl.crowdMeshes) {
+      const ids = pm.userData.personIds as number[];
+      for (let ii = 0; ii < pm.count; ii += 1) {
+        pm.getMatrixAt(ii, m10);
+        prevZ10.set(ids[ii], { frame: 0, y: m10.elements[13] });
+      }
+    }
+    for (let s10 = 0; s10 < 30; s10 += 1) {
+      subStartY10.clear();
+      subMaxDy10.clear();
+      for (const [pid, rec] of prevZ10) {
+        if (rec.frame === frame10) subStartY10.set(pid, rec.y);
+      }
+      live10Pl.capturePrev();
+      live10Sim.stepMove();
+      const t0 = performance.now();
+      for (let f = 1; f <= 6; f += 1) {
+        frame10 += 1;
+        const a = f / 6;
+        live10Pl.update(live10Sim.people.people, (s10 + a) * 0.1, live10Sim.tide.passerelleDeployed, a, 0.1);
+        for (const pm of live10Pl.crowdMeshes) {
+          const ids = pm.userData.personIds as number[];
+          const str = pm.geometry.getAttribute('aStride') as THREE.InstancedBufferAttribute;
+          for (let ii = 0; ii < pm.count; ii += 1) {
+            const pid = ids[ii];
+            pm.getMatrixAt(ii, m10);
+            const yNow = m10.elements[13];
+            const prev = prevZ10.get(pid);
+            if (prev !== undefined && prev.frame === frame10 - 1) {
+              const dy = Math.abs(yNow - prev.y);
+              if (dy > (subMaxDy10.get(pid) ?? 0)) subMaxDy10.set(pid, dy);
+              if (dy > maxAllDy10) maxAllDy10 = dy;
+            }
+            prevZ10.set(pid, { frame: frame10, y: yNow });
+            if (f === 6) {
+              const sy0 = subStartY10.get(pid);
+              const smd = subMaxDy10.get(pid) ?? 0;
+              if (sy0 !== undefined && Math.abs(yNow - sy0) <= 0.20 && smd > maxFlatDy10) maxFlatDy10 = smd;
+              if (str.getY(ii) > 0.1) {
+                const ph = str.getX(ii);
+                const prevPh = prevPhase10.get(pid);
+                if (prevPh !== undefined && prevPh.s === s10 - 1) {
+                  const dph = Math.abs((((ph - prevPh.ph) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
+                  if (dph > maxPhaseDelta10) maxPhaseDelta10 = dph;
+                }
+                prevPhase10.set(pid, { s: s10, ph });
+              }
+            }
+          }
+        }
+      }
+      cpu10Ms.push((performance.now() - t0) / 6);
+    }
+    cpu10Ms.sort((a, b) => a - b);
+    expect(maxPhaseDelta10, '10 Hz stride phase advances ~0.6-0.9 rad per 0.1 s sub-step, never 6.7 rad (M4)').toBeGreaterThan(0.35);
+    expect(maxPhaseDelta10, '10 Hz stride phase stays realistic (< 1.2 rad per 0.1 s sub-step, M4)').toBeLessThan(1.2);
+    expect(maxFlatDy10, 'zero > 90 mm single-frame vertical jumps on non-abutment 10 Hz sub-steps (M4)').toBeLessThanOrEqual(0.09);
+    expect(maxAllDy10, 'bridge abutment 0.1 s descents spread smoothly across 6 frames (<= 220 mm/frame, M4)').toBeLessThanOrEqual(0.22);
+    expect(cpu10Ms[15], '10 Hz live PeopleLayer.update median < 12 ms/frame (M4)').toBeLessThan(12);
+
     for (const m of models.values()) m.geometry.dispose();
   });
 });

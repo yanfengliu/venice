@@ -706,8 +706,10 @@ export class PeopleLayer {
       const headPts: [number, number][] = [];
       const armGaitL: [number, number][] = [];
       const armGaitR: [number, number][] = [];
-      const legGaitL: [number, number][] = [];
-      const legGaitR: [number, number][] = [];
+      const legLowL: [number, number][] = [];
+      const legLowR: [number, number][] = [];
+      const legHighL: [number, number][] = [];
+      const legHighR: [number, number][] = [];
 
       for (const { model } of loadedChars) {
         const pPos = model.geometry.getAttribute('position');
@@ -724,8 +726,13 @@ export class PeopleLayer {
           if (vy < 0.80 && Math.abs(vx) > 0.02) {
             const dy = vy - 0.80;
             az = Math.max(Math.abs(dy * sLMax + vz * cLMax), Math.abs(-dy * sLMax + vz * cLMax));
-            if (vx > 0) legGaitL.push([vx, vz]);
-            else legGaitR.push([vx, vz]);
+            if (vy <= 0.35) {
+              if (vx > 0) legLowL.push([vx, vz]);
+              else legLowR.push([vx, vz]);
+            } else {
+              if (vx > 0) legHighL.push([vx, vz]);
+              else legHighR.push([vx, vz]);
+            }
           } else if (vy >= 0.74 && vy <= 1.32 && Math.abs(vx) > 0.16) {
             const dy = vy - 1.30;
             az = Math.max(Math.abs(dy * sAMax + vz * cAMax), Math.abs(-dy * sAMax + vz * cAMax));
@@ -836,10 +843,16 @@ export class PeopleLayer {
         }
         this.bodyVerts.push(hx0, maxBY, hz0, hx1, maxBY, hz0, hx0, maxBY, hz1, hx1, maxBY, hz1);
       }
-      // Separate left/right limb octagons preserve exact opposite-sign hip/shoulder gait swing on inner & outer leg edges!
-      for (const pts of [legGaitL, legGaitR]) {
+      // Separate lower-leg (<= 0.35 m) and upper-leg (0.35..0.80 m) octagons preserve exact opposite-sign
+      // hip/shoulder gait swing without projecting wide hip/coat-hem widths down to ankle height!
+      for (const pts of [legLowL, legLowR]) {
         for (const [vx, vz] of boundingOctagon2D(pts)) {
           this.gaitVerts.push(vx, soleY, vz);
+          this.gaitVerts.push(vx, 0.35, vz);
+        }
+      }
+      for (const pts of [legHighL, legHighR]) {
+        for (const [vx, vz] of boundingOctagon2D(pts)) {
           this.gaitVerts.push(vx, 0.45, vz);
         }
       }
@@ -2555,7 +2568,7 @@ export class PeopleLayer {
     return Math.max(-0.58, Math.min(0.58, -Math.atan2(dz, 1.1)));
   }
 
-  update(people: readonly Person[], animSeconds: number, passerelleDeployed = false, alpha = 1): void {
+  update(people: readonly Person[], animSeconds: number, passerelleDeployed = false, alpha = 1, stepDt = 1.0): void {
     if (this.buckets.length === 0) return;
     if (passerelleDeployed !== this.lastPasserelleDeployed) {
       this.poseCache.clear();
@@ -2838,9 +2851,10 @@ export class PeopleLayer {
             }
           }
         }
-        // If a pedestrian's step chord from `anchor` cuts diagonally across a bridge parapet end post
+        // If a ground/fondamenta pedestrian's step chord from `anchor` cuts diagonally across a bridge parapet end post
         // (e.g. a fondamenta walker grazing `proj in [0, 0.5]`), step cleanly past the bridge end if dry stone is within <= 1.25 m.
-        if (hasAnchor && chordHitsParapet(anchorX, anchorY, rx, ry) && Math.hypot(rx - anchorX, ry - anchorY) <= 2.2) {
+        // Never apply this ground-deflection kick to a pedestrian already walking on the bridge deck (`simDeck !== null`).
+        if (hasAnchor && simDeck === null && chordHitsParapet(anchorX, anchorY, rx, ry) && Math.hypot(rx - anchorX, ry - anchorY) <= 2.2) {
           const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
           if (bList) {
             const hx = Math.cos(p.heading);
@@ -3155,7 +3169,7 @@ export class PeopleLayer {
             } else {
               interpMode = 'hold';
             }
-          } else if (sd > 0.005 && sd <= 4.5) {
+          } else if (sd > 0.0002 && sd <= 4.5) {
             // Precompute exact 5-knot piecewise-linear height spline (t = 0, 0.25, 0.50, 0.75, 1.0) once per 1 Hz tick!
             // Guarantees Lipschitz continuity down to microsecond sub-frame spacing with zero threshold jumps (Round 13)!
             const sameRegime = (entry.prevTargetZ < -1e6) === (maxDeckZ < -1e6);
@@ -3263,7 +3277,7 @@ export class PeopleLayer {
                     if (need > knots[3] && need <= Math.min(cZ + 0.18, surfK3 + 0.22)) knots[3] = need;
                   }
                 }
-                const maxSegDz = 2.12 * 0.25;
+                const maxSegDz = 2.12 * 0.25 * stepDt;
                 knots[0] = entry.prevRz;
                 knots[4] = rz;
                 for (let ki = 1; ki <= 3; ki += 1) {
@@ -3319,7 +3333,10 @@ export class PeopleLayer {
                 };
                 const prevOffBridge = this.deckInfoAt(entry.prevRx, entry.prevRy, entry.prevTargetZ) === null;
                 const curOffBridge = this.deckInfoAt(rx, ry, maxDeckZ) === null;
-                if (prevOffBridge !== curOffBridge) {
+                const onPassTransition =
+                  passerelleDeployed &&
+                  (this.isOnPasserella(entry.prevRx, entry.prevRy) || this.isOnPasserella(rx, ry));
+                if (prevOffBridge !== curOffBridge && !onPassTransition) {
                   // Exact 3-phase bridge-abutment step (R20): walk flat on paving up to exact stone step `uEdge`,
                   // step smoothly up/down the 25 cm bottom stair right at `uEdge` (<= 1.75 m/s, <= 0.25 m above paving),
                   // then follow bridge arch continuously with zero floating, zero slab clips, and C0 continuity (< 0.01 mm/us)!
@@ -3555,7 +3572,7 @@ export class PeopleLayer {
                       if (need > knots[3] && need <= Math.min(cZ + 0.18, cap3)) knots[3] = need;
                     }
                   }
-                  const maxSegDz = 2.12 * 0.25;
+                  const maxSegDz = 2.12 * 0.25 * stepDt;
                   knots[0] = entry.prevRz;
                   knots[4] = rz;
                   for (let ki = 1; ki <= 3; ki += 1) {
@@ -3579,7 +3596,7 @@ export class PeopleLayer {
         // Compute continuous 5-knot gait-amplitude spline + continuous walking phase across EVERY tick & mode
         // (zero 60-frame rigid slides on curves/ramps and zero 2-microsecond vertex jumps at alpha = 1, R18!).
         const stepDistNew = entry && entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
-        const canWalkNow = moving && (!entry || !entry.hasPrev || stepDistNew > 0.02);
+        const canWalkNow = moving && (!entry || !entry.hasPrev || stepDistNew > 0.02 * stepDt);
         const speedAmp = canWalkNow ? Math.min(1, p.speedMs / 1.25) : 0;
         const curGaitAmp = speedAmp * gaitScale;
         const nearBridgeTick =
@@ -3668,11 +3685,11 @@ export class PeopleLayer {
           const safeAmpAt = (t: number, capAmp = speedAmp): number => {
             if (capAmp <= 0) return 0;
             const { qx, qy, qz, qh } = evalPosAt(t);
-            const qSimZ = prevE.prevPz + (p.z - prevE.prevPz) * t;
+            const qSimZ = bridgeStep !== 0 ? qz : prevE.prevPz + (p.z - prevE.prevPz) * t;
             const qMaxDeck = this.bridgeTargetFor(qx, qy, qSimZ, passerelleDeployed);
             return speedAmp * this.maxGaitScaleAt(qx, qy, qh, s, qz, passerelleDeployed, qMaxDeck, Math.min(1.0, capAmp / speedAmp));
           };
-          const nearBrGait = nearBridgeTick;
+          const nearBrGait = nearBridgeTick && !(stepDistNew <= 0.25 && bridgeStep === 0 && interpMode === 'surface');
           if (!nearBrGait) {
             const a4 = safeAmpAt(0.50);
             if (
@@ -3726,9 +3743,9 @@ export class PeopleLayer {
         }
         const tauInit = Math.PI * 2;
         const gaitFreq = 3.8 + p.speedMs * 2.4;
-        const rawInitPhase = (animSeconds - clampedAlpha) * gaitFreq + p.id * 1.37;
+        const rawInitPhase = (animSeconds - clampedAlpha * stepDt) * gaitFreq + p.id * 1.37;
         const basePhase = entry && entry.hasPrev ? entry.prevPhase : ((rawInitPhase % tauInit) + tauInit) % tauInit;
-        const endPhase = canWalkNow ? basePhase + gaitFreq : basePhase;
+        const endPhase = canWalkNow ? basePhase + gaitFreq * stepDt : basePhase;
         if (entry) {
           entry.px = p.x;
           entry.py = p.y;
@@ -3869,7 +3886,11 @@ export class PeopleLayer {
 
       const stepDist = entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
       const zDist = entry.hasPrev ? Math.abs(rz - entry.prevRz) : 0;
-      const canInterp = entry.hasPrev && clampedAlpha < 1 && ((stepDist > 0.005 && stepDist <= 4.5) || (stepDist <= 0.005 && zDist > 0.05));
+      const hDist = entry.hasPrev ? Math.abs(lerpAngle(entry.prevH, p.heading, 1) - entry.prevH) : 0;
+      const canInterp =
+        entry.hasPrev &&
+        clampedAlpha < 1 &&
+        ((stepDist > 0.0002 && stepDist <= 4.5) || (stepDist <= 0.0002 && (zDist > 0.0005 || hDist > 0.001)));
       if (canInterp) {
         const ix = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
         const iy = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;

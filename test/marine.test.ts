@@ -1466,4 +1466,109 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     }
     expect(peak, 'route-clearing retry-backoff loop must trip < 180 s gate').toBeGreaterThanOrEqual(331);
   });
+
+  it('decouples 10 Hz physical vessel & pedestrian movement from 1 Hz strategy with exact determinism and zero mid-substep OBB overlaps (M4)', () => {
+    expect(CONFIG.dt).toBe(1.0);
+    expect(CONFIG.dtMove).toBe(0.1);
+    expect(CONFIG.moveSubsteps).toBe(10);
+
+    // 1. Exact bit-for-bit parity between 10x stepMove() and step() across 120 simulated seconds
+    const simA = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 });
+    const simB = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 });
+    simA.warmUp(60);
+    simB.warmUp(60);
+    expect(simA.checksum()).toBe(simB.checksum());
+
+    for (let s = 0; s < 120; s += 1) {
+      for (let k = 0; k < CONFIG.moveSubsteps; k += 1) simA.stepMove();
+      simB.step();
+    }
+    expect(simA.steps).toBe(simB.steps);
+    expect(simA.moveSteps).toBe(simB.moveSteps);
+    expect(simA.time).toBe(simB.time);
+    expect(simA.checksum()).toBe(simB.checksum());
+    expect(simA.marine.vessels.length).toBe(simB.marine.vessels.length);
+    for (let i = 0; i < simA.marine.vessels.length; i += 1) {
+      expect(simA.marine.vessels[i].x).toBe(simB.marine.vessels[i].x);
+      expect(simA.marine.vessels[i].y).toBe(simB.marine.vessels[i].y);
+      expect(simA.marine.vessels[i].heading).toBe(simB.marine.vessels[i].heading);
+    }
+
+    // 2. Live 10 Hz physical kinematics check over 300 s (3,000 movement sub-steps) at busy midday
+    let maxVesselStepExcess = 0;
+    let substepObbOverlaps = 0;
+    let substep60HzOverlaps = 0;
+    let maxPedHorizStep = 0;
+    let maxPedVertStep = 0;
+    let maxPedArchStep = 0;
+    let pedStepCount = 0;
+    let movingVesselSubsteps = 0;
+    let corruptRouteIndices = 0;
+    const prevVessel = new Map<number, { x: number; y: number; h: number }>();
+    const prevPed = new Map<number, { x: number; y: number; z: number; state: string; edgeIdx: number }>();
+
+    for (let step = 0; step < 3000; step += 1) {
+      prevVessel.clear();
+      for (const v of simA.marine.vessels) prevVessel.set(v.id, { x: v.x, y: v.y, h: v.heading });
+      prevPed.clear();
+      for (const p of simA.people.people) {
+        if (p.state === 'walking' || p.state === 'porter-to-wharf' || p.state === 'porter-delivering') {
+          const edgeIdx = p.pathIdx < p.path.length ? p.path[p.pathIdx] : -1;
+          prevPed.set(p.id, { x: p.x, y: p.y, z: p.z, state: p.state, edgeIdx });
+        }
+      }
+
+      simA.stepMove();
+
+      // Vessel 10 Hz step bound & pairwise OBB overlap audit
+      const vessels = simA.marine.vessels;
+      for (let i = 0; i < vessels.length; i += 1) {
+        const v = vessels[i];
+        if (v.state === 'underway' && v.routeIndex > v.route.length) corruptRouteIndices += 1;
+        const pv = prevVessel.get(v.id)!;
+        const spec = specFor(v.kind);
+        const d = Math.hypot(v.x - pv.x, v.y - pv.y);
+        if (d > 0.05) movingVesselSubsteps += 1;
+        const cap = spec.maxSpeedMs * CONFIG.dtMove + 0.02;
+        if (d > cap && d - cap > maxVesselStepExcess) maxVesselStepExcess = d - cap;
+        for (let j = i + 1; j < vessels.length; j += 1) {
+          const u = vessels[j];
+          if (Math.abs(v.x - u.x) > 32 || Math.abs(v.y - u.y) > 32) continue;
+          const su = specFor(u.kind);
+          if (hullsOverlap(v.x, v.y, v.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0)) {
+            substepObbOverlaps += 1;
+          }
+        }
+      }
+      if (step < 600) {
+        substep60HzOverlaps += countSubTickHullOverlaps(vessels, prevVessel, false);
+      }
+
+      // Pedestrian 10 Hz step bound (<= 0.20 m horizontally; <= 0.14 m vertically along active bridge arches)
+      for (const p of simA.people.people) {
+        if (p.state !== 'walking' && p.state !== 'porter-to-wharf' && p.state !== 'porter-delivering') continue;
+        const pp = prevPed.get(p.id);
+        if (!pp || pp.state !== p.state) continue;
+        const curEdgeIdx = p.pathIdx < p.path.length ? p.path[p.pathIdx] : -1;
+        const dh = Math.hypot(p.x - pp.x, p.y - pp.y);
+        const dz = Math.abs(p.z - pp.z);
+        if (dh > maxPedHorizStep) maxPedHorizStep = dh;
+        if (dz > maxPedVertStep) maxPedVertStep = dz;
+        if (curEdgeIdx >= 0 && curEdgeIdx === pp.edgeIdx && layout.streets.edges[curEdgeIdx]?.kind === 'bridge' && pp.z > 1.5 && p.z > 1.5) {
+          if (dz > maxPedArchStep) maxPedArchStep = dz;
+        }
+        if (dh > 0.02) pedStepCount += 1;
+      }
+    }
+
+    expect(corruptRouteIndices, 'zero stale subPlan routeIndex corruptions across 3,000 10 Hz sub-steps').toBe(0);
+    expect(movingVesselSubsteps, 'vessels physically move across 10 Hz sub-steps').toBeGreaterThan(20_000);
+    expect(pedStepCount, 'pedestrians physically walk across 10 Hz sub-steps').toBeGreaterThan(100_000);
+    expect(maxVesselStepExcess, 'every 0.1 s vessel sub-step <= spec.maxSpeedMs * 0.1 s').toBe(0);
+    expect(substepObbOverlaps, 'zero vessel OBB overlaps across all 3,000 10 Hz sub-steps').toBe(0);
+    expect(substep60HzOverlaps, 'zero 60 Hz interpolated overlaps across 10 Hz sub-steps').toBe(0);
+    expect(maxPedHorizStep, 'every 0.1 s pedestrian step <= 0.20 m horizontally').toBeLessThanOrEqual(0.20);
+    expect(maxPedArchStep, 'every 0.1 s intra-bridge arch climb <= 0.30 m (vs 1.7 m at 1 Hz)').toBeLessThanOrEqual(0.30);
+    expect(maxPedVertStep, 'every 0.1 s pedestrian vertical step <= 0.65 m even across abutments').toBeLessThanOrEqual(0.65);
+  });
 });

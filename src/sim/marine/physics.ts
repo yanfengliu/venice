@@ -48,6 +48,44 @@ export interface HydroStepOutput {
   rollRad: number;
 }
 
+const MASS_DAMP: Record<VesselClass, number> = {
+  vaporetto: clamp(Math.pow(4000 / Math.max(400, CONFIG.marine.classes.vaporetto.massKg), 0.34), 0.42, 1.85),
+  gondola: clamp(Math.pow(4000 / Math.max(400, CONFIG.marine.classes.gondola.massKg), 0.34), 0.42, 1.85),
+  traghetto: clamp(Math.pow(4000 / Math.max(400, CONFIG.marine.classes.traghetto.massKg), 0.34), 0.42, 1.85),
+  waterTaxi: clamp(Math.pow(4000 / Math.max(400, CONFIG.marine.classes.waterTaxi.massKg), 0.34), 0.42, 1.85),
+  cargoBarge: clamp(Math.pow(4000 / Math.max(400, CONFIG.marine.classes.cargoBarge.massKg), 0.34), 0.42, 1.85),
+  wasteBarge: clamp(Math.pow(4000 / Math.max(400, CONFIG.marine.classes.wasteBarge.massKg), 0.34), 0.42, 1.85),
+  emergency: clamp(Math.pow(4000 / Math.max(400, CONFIG.marine.classes.emergency.massKg), 0.34), 0.42, 1.85),
+};
+
+/** Continuous buoyancy heave, pitch & roll from local Adriatic wave chop, canal shelter and vessel mass inertia. */
+export function waveAttitude(
+  kind: VesselClass,
+  edgeKind: CanalEdge['kind'] | 'docked',
+  waveHeightM: number,
+  timeS: number,
+  vesselId: number,
+  waterSpeedMs: number,
+): { heaveM: number; pitchRad: number; rollRad: number } {
+  if (edgeKind === 'docked') {
+    const phase = timeS * 1.6 + vesselId * 1.9;
+    return {
+      heaveM: Math.sin(phase) * waveHeightM * 0.25,
+      pitchRad: 0,
+      rollRad: Math.cos(phase * 0.9) * waveHeightM * 0.08,
+    };
+  }
+  const spec = specFor(kind);
+  const localWave = waveHeightM * (edgeKind === 'rio' ? 0.22 : edgeKind === 'grand' ? 0.55 : 1.0);
+  const massDamp = MASS_DAMP[kind];
+  const phase = timeS * (1.8 + 0.35 * (vesselId % 5)) + vesselId * 1.73;
+  return {
+    heaveM: Math.sin(phase) * localWave * 0.42 * massDamp,
+    rollRad: Math.cos(phase * 0.87 + 0.5) * localWave * 0.16 * massDamp,
+    pitchRad: Math.sin(phase * 1.15) * localWave * 0.06 * massDamp + (waterSpeedMs / Math.max(1, spec.maxSpeedMs)) * 0.025,
+  };
+}
+
 /**
  * Advance one vessel's longitudinal hydrodynamics, wake energy and buoyancy attitude.
  * - Water-relative speed approaches targetSpeed under finite acceleration and quadratic hull drag.
@@ -80,13 +118,14 @@ export function stepHydrodynamics(input: HydroStepInput): HydroStepOutput {
   const speeding = input.kind !== 'emergency' && groundSpeedMs > edge.speedLimit + 0.35;
 
   // Buoyancy heave, pitch & roll from local Adriatic wave chop + shelter + true vessel mass inertia
-  // Calibrated across the real fleet range (650 kg gondola ~1.85x vs 34,000 kg vaporetto ~0.48x).
-  const localWave = input.waveHeightM * (edge.kind === 'rio' ? 0.22 : edge.kind === 'grand' ? 0.55 : 1.0);
-  const massDamp = clamp(Math.pow(4000 / Math.max(400, spec.massKg), 0.34), 0.42, 1.85);
-  const phase = input.timeS * (1.8 + 0.35 * (input.vesselId % 5)) + input.vesselId * 1.73;
-  const heaveM = Math.sin(phase) * localWave * 0.42 * massDamp;
-  const rollRad = Math.cos(phase * 0.87 + 0.5) * localWave * 0.16 * massDamp;
-  const pitchRad = Math.sin(phase * 1.15) * localWave * 0.06 * massDamp + (waterSpeedMs / Math.max(1, spec.maxSpeedMs)) * 0.025;
+  const { heaveM, pitchRad, rollRad } = waveAttitude(
+    input.kind,
+    edge.kind,
+    input.waveHeightM,
+    input.timeS,
+    input.vesselId,
+    waterSpeedMs,
+  );
 
   return { waterSpeedMs, groundSpeedMs, wakeEnergy, speeding, heaveM, pitchRad, rollRad };
 }

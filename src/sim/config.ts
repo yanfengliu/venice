@@ -1,8 +1,12 @@
 // Single source of tunable simulation parameters for Venice.
 
 export const CONFIG = {
-  /** Fixed simulation step in seconds. */
+  /** Slow strategic/economic/tide simulation step in seconds (1 Hz). */
   dt: 1.0,
+  /** Fast physical movement simulation step in seconds (10 Hz). */
+  dtMove: 0.1,
+  /** Number of 10 Hz movement sub-steps per 1 Hz strategic second. */
+  moveSubsteps: 10,
   /** Length of one simulated day in seconds. */
   daySeconds: 86_400,
 

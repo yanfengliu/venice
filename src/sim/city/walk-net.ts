@@ -37,6 +37,15 @@ export class WalkNet {
   /** Sorted unique street flood thresholds (`edge.elevation + 0.04`) for exact threshold-regime cache keying (F17). */
   private readonly floodThresholds: Float64Array;
   private readonly routeCache = new Map<string, number[] | null>();
+  /** Zero-allocation stamped A* scratch buffers reused across findPath calls (R22). */
+  private readonly aStarDist: Float64Array;
+  private readonly aStarPrevNode: Int32Array;
+  private readonly aStarPrevEdge: Int32Array;
+  private readonly aStarSeenStamp: Int32Array;
+  private readonly aStarClosedStamp: Int32Array;
+  private aStarHeapN: Int32Array;
+  private aStarHeapF: Float64Array;
+  private aStarStamp = 0;
 
   constructor(streets: Streets) {
     this.streets = streets;
@@ -51,6 +60,14 @@ export class WalkNet {
     this.floodThresholds = Float64Array.from([...threshSet].sort((a, b) => a - b));
     this.adj = adj;
     this.edgeOccupancy = new Int32Array(streets.edges.length);
+    this.aStarDist = new Float64Array(this.nodeCount);
+    this.aStarPrevNode = new Int32Array(this.nodeCount);
+    this.aStarPrevEdge = new Int32Array(this.nodeCount);
+    this.aStarSeenStamp = new Int32Array(this.nodeCount);
+    this.aStarClosedStamp = new Int32Array(this.nodeCount);
+    const initHeapCap = Math.max(256, this.nodeCount * 2);
+    this.aStarHeapN = new Int32Array(initHeapCap);
+    this.aStarHeapF = new Float64Array(initHeapCap);
 
     // Spatial-index ALL rendered BridgeData spans (cell = 32 m) so `elevationOnEdge` elevates ANY
     // walking edge (`bridge`, `calle`, or `campo`) passing across a rendered bridge deck (F20, F41)!
@@ -337,83 +354,108 @@ export class WalkNet {
     if (cached !== undefined) return cached;
 
     const n = this.nodeCount;
-    const dist = new Float64Array(n).fill(Infinity);
-    const prevNode = new Int32Array(n).fill(-1);
-    const prevEdge = new Int32Array(n).fill(-1);
-    const visited = new Uint8Array(n);
+    this.aStarStamp += 1;
+    if (this.aStarStamp >= 0x7fffffff) {
+      this.aStarSeenStamp.fill(0);
+      this.aStarClosedStamp.fill(0);
+      this.aStarStamp = 1;
+    }
+    const stamp = this.aStarStamp;
+    const dist = this.aStarDist;
+    const prevNode = this.aStarPrevNode;
+    const prevEdge = this.aStarPrevEdge;
+    const seen = this.aStarSeenStamp;
+    const closed = this.aStarClosedStamp;
+    let heapN = this.aStarHeapN;
+    let heapF = this.aStarHeapF;
 
-    const endX = this.x(endNode);
-    const endY = this.y(endNode);
+    const nodes = this.streets.nodes;
+    const endX = nodes[endNode * 3];
+    const endY = nodes[endNode * 3 + 1];
 
-    const heapN: number[] = [startNode];
-    const heapF: number[] = [0];
+    seen[startNode] = stamp;
     dist[startNode] = 0;
-
-    const push = (node: number, f: number): void => {
-      heapN.push(node);
-      heapF.push(f);
-      let i = heapN.length - 1;
-      while (i > 0) {
-        const p = (i - 1) >> 1;
-        if (heapF[p] <= heapF[i]) break;
-        [heapN[p], heapN[i]] = [heapN[i], heapN[p]];
-        [heapF[p], heapF[i]] = [heapF[i], heapF[p]];
-        i = p;
-      }
-    };
-    const pop = (): number => {
-      const top = heapN[0];
-      const ln = heapN.pop()!;
-      const lf = heapF.pop()!;
-      if (heapN.length > 0) {
-        heapN[0] = ln;
-        heapF[0] = lf;
-        let i = 0;
-        const len = heapN.length;
-        for (;;) {
-          let best = i;
-          const l = i * 2 + 1;
-          const r = l + 1;
-          if (l < len && heapF[l] < heapF[best]) best = l;
-          if (r < len && heapF[r] < heapF[best]) best = r;
-          if (best === i) break;
-          [heapN[i], heapN[best]] = [heapN[best], heapN[i]];
-          [heapF[i], heapF[best]] = [heapF[best], heapF[i]];
-          i = best;
-        }
-      }
-      return top;
-    };
+    prevNode[startNode] = -1;
+    heapN[0] = startNode;
+    heapF[0] = 0;
+    let heapLen = 1;
 
     // Budget exceeds total Venice street node count (8,387) so valid same-island routes ALWAYS resolve!
     let expanded = 0;
     const MAX_EXPAND = n + 64;
-    while (heapN.length > 0 && expanded < MAX_EXPAND) {
-      const u = pop();
-      if (visited[u]) continue;
-      visited[u] = 1;
+    while (heapLen > 0 && expanded < MAX_EXPAND) {
+      const u = heapN[0];
+      heapLen -= 1;
+      if (heapLen > 0) {
+        heapN[0] = heapN[heapLen];
+        heapF[0] = heapF[heapLen];
+        let i = 0;
+        for (;;) {
+          let best = i;
+          const l = (i << 1) + 1;
+          const r = l + 1;
+          if (l < heapLen && heapF[l] < heapF[best]) best = l;
+          if (r < heapLen && heapF[r] < heapF[best]) best = r;
+          if (best === i) break;
+          const tn = heapN[i];
+          heapN[i] = heapN[best];
+          heapN[best] = tn;
+          const tf = heapF[i];
+          heapF[i] = heapF[best];
+          heapF[best] = tf;
+          i = best;
+        }
+      }
+      if (closed[u] === stamp) continue;
+      closed[u] = stamp;
       expanded += 1;
       if (u === endNode) break;
       const du = dist[u];
-      for (const a of this.adj[u]) {
-        if (visited[a.to]) continue;
+      const adjU = this.adj[u];
+      for (let ai = 0; ai < adjU.length; ai += 1) {
+        const a = adjU[ai];
+        const to = a.to;
+        if (closed[to] === stamp) continue;
         let cost = a.edge.length;
         if (tideRegime > 0 && this.isEdgeUnprotectedFlood(a.edgeIdx, lagoonLevelM, passerelleDeployed)) {
           cost *= 2.8;
         }
         const nd = du + cost;
-        if (nd < dist[a.to]) {
-          dist[a.to] = nd;
-          prevNode[a.to] = u;
-          prevEdge[a.to] = a.edgeIdx;
-          const h = Math.hypot(this.x(a.to) - endX, this.y(a.to) - endY);
-          push(a.to, nd + h);
+        if (seen[to] !== stamp || nd < dist[to]) {
+          seen[to] = stamp;
+          dist[to] = nd;
+          prevNode[to] = u;
+          prevEdge[to] = a.edgeIdx;
+          const h = Math.hypot(nodes[to * 3] - endX, nodes[to * 3 + 1] - endY);
+          if (heapLen >= heapN.length) {
+            const nextN = new Int32Array(heapN.length * 2);
+            nextN.set(heapN);
+            const nextF = new Float64Array(heapF.length * 2);
+            nextF.set(heapF);
+            heapN = this.aStarHeapN = nextN;
+            heapF = this.aStarHeapF = nextF;
+          }
+          let i = heapLen;
+          heapLen += 1;
+          heapN[i] = to;
+          heapF[i] = nd + h;
+          while (i > 0) {
+            const p = (i - 1) >> 1;
+            if (heapF[p] <= heapF[i]) break;
+            const tn = heapN[p];
+            heapN[p] = heapN[i];
+            heapN[i] = tn;
+            const tf = heapF[p];
+            heapF[p] = heapF[i];
+            heapF[i] = tf;
+            i = p;
+          }
         }
       }
     }
 
     let path: number[] | null = null;
-    if (prevNode[endNode] !== -1) {
+    if (seen[endNode] === stamp && prevNode[endNode] !== -1) {
       path = [];
       let cur = endNode;
       while (cur !== startNode) {

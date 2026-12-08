@@ -38,7 +38,12 @@ export class Sim {
   eventLogSeq = 0;
 
   time: number;
+  /** Number of completed 1 Hz strategic/economic/tide steps. */
   steps = 0;
+  /** Number of completed 10 Hz physical movement sub-steps (`dtMove = 0.1 s`). */
+  moveSteps = 0;
+  /** Current sub-step index `0 .. CONFIG.moveSubsteps - 1` within the active 1-second strategic window. */
+  substepIndex = 0;
 
   constructor(layout: Layout, options: SimOptions) {
     this.layout = layout;
@@ -118,20 +123,59 @@ export class Sim {
     this.log(`Contributo di Accesso set to €${this.economy.accessFeeEur}`);
   }
 
-  step(): void {
-    const dt = CONFIG.dt;
-    this.time += dt;
-    this.steps += 1;
+  /** Advance one 10 Hz physical movement sub-step (`dtMove = 0.1 s`); runs 1 Hz tide/marine/people/economy strategy on second boundaries. */
+  stepMove(computeAttitude = true): void {
+    const sub = this.substepIndex;
+    if (sub === 0) {
+      const secEndTime = this.startTime + (this.steps + 1) * CONFIG.dt;
+      const secEndSod = ((secEndTime % CONFIG.daySeconds) + CONFIG.daySeconds) % CONFIG.daySeconds;
+      this.tide.step(secEndTime, CONFIG.dt);
+      this.marine.beginSecond(secEndTime, secEndSod, CONFIG.dt, this.tide);
+      this.people.beginSecond(secEndSod, CONFIG.dt, this.tide);
+      this.marine.prepareSubsteps();
+    }
+    this.moveSteps += 1;
+    this.time = this.startTime + this.moveSteps * CONFIG.dtMove;
     const sod = this.secondsOfDay;
-    this.tide.step(this.time, dt);
-    this.marine.step(this.time, sod, dt, this.tide);
-    this.people.step(sod, dt, this.tide);
-    this.economy.step(sod, dt, this.marine, this.tide.moseCostEur);
+    this.marine.stepMove(sub, this.time, CONFIG.dtMove, this.tide, computeAttitude);
+    this.people.stepMove(sod, CONFIG.dtMove, this.tide);
+    if (sub + 1 >= CONFIG.moveSubsteps) {
+      this.substepIndex = 0;
+      this.steps += 1;
+      this.economy.step(sod, CONFIG.dt, this.marine, this.tide.moseCostEur);
+    } else {
+      this.substepIndex = sub + 1;
+    }
+  }
+
+  /** Advance to the next full 1 Hz strategic boundary (bit-identical to 10x stepMove() from a clean second boundary). */
+  step(): void {
+    if (this.substepIndex === 0) {
+      const secEndTime = this.startTime + (this.steps + 1) * CONFIG.dt;
+      const secEndSod = ((secEndTime % CONFIG.daySeconds) + CONFIG.daySeconds) % CONFIG.daySeconds;
+      this.tide.step(secEndTime, CONFIG.dt);
+      this.marine.beginSecond(secEndTime, secEndSod, CONFIG.dt, this.tide);
+      this.people.beginSecond(secEndSod, CONFIG.dt, this.tide);
+      this.moveSteps += CONFIG.moveSubsteps;
+      this.time = this.startTime + this.moveSteps * CONFIG.dtMove;
+      const sod = this.secondsOfDay;
+      this.people.stepFullSecond(sod, CONFIG.dtMove, CONFIG.moveSubsteps, this.tide);
+      this.steps += 1;
+      this.economy.step(sod, CONFIG.dt, this.marine, this.tide.moseCostEur);
+      return;
+    }
+    const remaining = CONFIG.moveSubsteps - this.substepIndex;
+    for (let k = 0; k < remaining; k += 1) this.stepMove(k === remaining - 1);
   }
 
   run(seconds: number): void {
     const count = Math.round(seconds / CONFIG.dt);
     for (let i = 0; i < count; i += 1) this.step();
+  }
+
+  runMove(seconds: number): void {
+    const count = Math.round(seconds / CONFIG.dtMove);
+    for (let i = 0; i < count; i += 1) this.stepMove();
   }
 
   warmUp(seconds: number): void {
@@ -145,7 +189,8 @@ export class Sim {
       Math.imul(this.people.checksum(), 2246822519) ^
       Math.imul(this.economy.checksum(), 3266489917) ^
       Math.imul(this.rng.checksum(), 668265263) ^
-      Math.imul(this.steps, 73856093)
+      Math.imul(this.steps, 73856093) ^
+      Math.imul(this.moveSteps, 19349663)
     ) >>> 0;
   }
 }
