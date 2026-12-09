@@ -3,7 +3,7 @@
 // 8 CC0 skeletal motion clips plus loaded handcarts (carrelli) across alleys and arched bridges.
 
 import * as THREE from 'three';
-import { bridgeArchOffset, pointInFlatRing } from '../../shared/geo.ts';
+import { bridgeArchOffset, pointInFlatRing, project } from '../../shared/geo.ts';
 import type { Layout } from '../../shared/layout.ts';
 import {
   buildPasserellaCorners,
@@ -14,7 +14,7 @@ import {
   type PasserellaCorner,
   type PasserellaRamp,
 } from '../../shared/passerelle.ts';
-import { elevationAt } from '../../shared/sestieri.ts';
+import { elevationAt, PIAZZA_SAN_MARCO_RING } from '../../shared/sestieri.ts';
 import type { Person } from '../../sim/people/people.ts';
 import { CHARACTER_MODEL_IDS, flatModelMaterial, skinnedCrowdMaterial, type Models } from '../models/library.ts';
 import {
@@ -117,6 +117,244 @@ interface CachedPose {
   lastZ: number;
   nearBridgeTick: boolean;
   seenTick: number;
+  /** Person id, or -1 once the entry has been pruned (so a stale per-index reference is never reused). */
+  id: number;
+  /** Set whenever the pose or its previous pose changes; the frame loop then refreshes `canInterp` and `dH`. */
+  dirty: boolean;
+  /** Whether frames between sub-steps interpolate at all (everything in the test except `alpha < 1`). */
+  canInterp: boolean;
+  /** Shortest signed turn from `prevH` to the current heading, as `lerpAngle` derives it. */
+  dH: number;
+  /** Heading whose instance-matrix cosine and sine are cached below. */
+  trigH: number;
+  trigCos: number;
+  trigSin: number;
+  /** Role the preferred crowd bucket was chosen for. */
+  role: string | null;
+  prefBucket: number;
+  /** True while this is the far pose of `solveCheap` (only ever set when `update` is given a view). */
+  cheap: boolean;
+  /** Simulation position at the last `capturePrev`, for the interpolated position the view tests use. */
+  prevPx: number;
+  prevPy: number;
+}
+
+// ---- Ground elevation -------------------------------------------------------------------------------------------
+// `groundZ` returns exactly what `elevationAt` (src/shared/sestieri.ts) returns: the same operations in the same
+// order on the same constants. It differs only in how it finds the distance to the Piazza San Marco ring, which is
+// where `elevationAt` spends its time for anyone within 214 m of the square: a lazily classified 4 m cell says "all
+// basin", "too far to matter" or names the few edges that can be nearest, and the sestiere test is done without
+// strings. `groundFast` is cleared at load if a sample of points disagrees with `elevationAt`, and every call then
+// goes straight to `elevationAt`, so a later change to that function cannot leave the crowd at stale heights.
+const RIALTO_XY = project(45.4380, 12.3359);
+const ACCADEMIA_XY = project(45.4317, 12.3289);
+const SANTA_LUCIA_XY = project(45.4411, 12.3210);
+const TRONCHETTO_X = project(45.440, 12.3128)[0];
+const GIUDECCA_CUT_Y = project(45.4292, 12.330)[1];
+const SAN_GIORGIO_XY = project(45.4292, 12.3435);
+const PIAZZA_MIN_X = 363.1;
+const PIAZZA_MAX_X = 574.2;
+const PIAZZA_MIN_Y = -451.9;
+const PIAZZA_MAX_Y = -268.4;
+const PIAZZA_EDGES = ((): Float64Array => {
+  const r = PIAZZA_SAN_MARCO_RING;
+  const n = r.length / 2;
+  const out = new Float64Array(n * 5);
+  for (let idx = 0; idx < n; idx += 1) {
+    const i = idx * 2;
+    const j = i + 2 < r.length ? i + 2 : 0;
+    const ax = r[i];
+    const ay = r[i + 1];
+    const dx = r[j] - ax;
+    const dy = r[j + 1] - ay;
+    const l2 = dx * dx + dy * dy;
+    out[idx * 5] = ax;
+    out[idx * 5 + 1] = ay;
+    out[idx * 5 + 2] = dx;
+    out[idx * 5 + 3] = dy;
+    out[idx * 5 + 4] = l2 > 0 ? 1 / l2 : 0;
+  }
+  return out;
+})();
+/** 4 m cells over the box in which `elevationAt` consults the Piazza ring: x in (140, 790), y in (-680, -60). */
+const PZ_CELL = 4;
+const PZ_COLS = Math.ceil(650 / PZ_CELL);
+const PZ_ROWS = Math.ceil(620 / PZ_CELL);
+/** 0 = not classified yet, 1 = every point at least 214 m from the ring, 2 = every point within 24 m of it or
+ *  inside it, 3 = decided per point from the possibly-nearest edges packed five bits each in `pzEdges`. */
+const pzClass = new Uint8Array(PZ_COLS * PZ_ROWS);
+const pzEdges = new Uint32Array(PZ_COLS * PZ_ROWS);
+const pzEdgeCount = new Uint8Array(PZ_COLS * PZ_ROWS);
+const pzScratch = new Float64Array(PIAZZA_EDGES.length / 5);
+let groundFast = PIAZZA_EDGES.length / 5 <= 32;
+
+function piazzaEdgeDistSq(x: number, y: number, i: number): number {
+  const e = PIAZZA_EDGES;
+  const ax = e[i];
+  const ay = e[i + 1];
+  const dx = e[i + 2];
+  const dy = e[i + 3];
+  const invL2 = e[i + 4];
+  let t = invL2 > 0 ? ((x - ax) * dx + (y - ay) * dy) * invL2 : 0;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const px = x - (ax + dx * t);
+  const py = y - (ay + dy * t);
+  return px * px + py * py;
+}
+
+function classifyPiazzaCell(ci: number): number {
+  const gx = ci % PZ_COLS;
+  const gy = (ci - gx) / PZ_COLS;
+  const cx = 140 + (gx + 0.5) * PZ_CELL;
+  const cy = -680 + (gy + 0.5) * PZ_CELL;
+  // Any point of the cell is within `h` of its centre; the slack keeps rounding in these bounds from mattering.
+  const h = PZ_CELL * Math.SQRT1_2 + 1e-6;
+  const n = pzScratch.length;
+  let minD = Infinity;
+  for (let k = 0; k < n; k += 1) {
+    const d = Math.sqrt(piazzaEdgeDistSq(cx, cy, k * 5));
+    pzScratch[k] = d;
+    if (d < minD) minD = d;
+  }
+  let cls: number;
+  if (minD + h <= 24 - 1e-6) {
+    cls = 2;
+  } else if (minD - h >= 214 + 1e-6) {
+    cls = 1;
+  } else if (pointInFlatRing(cx, cy, PIAZZA_SAN_MARCO_RING)) {
+    // More than 21 m from every edge with its centre inside: the whole cell is inside the ring.
+    cls = 2;
+  } else {
+    // Centre outside the ring. A point of this cell that lies inside the ring is within h of the edge it crossed,
+    // so the distance test alone gives it the basin height and the inside test is not needed. An edge can be the
+    // nearest one for some point of the cell only if its distance from the centre is within 2h of the smallest.
+    let packed = 0;
+    let count = 0;
+    for (let k = 0; k < n; k += 1) {
+      if (pzScratch[k] - h <= minD + h) {
+        if (count < 6) packed |= k << (count * 5);
+        count += 1;
+      }
+    }
+    if (count > 6) {
+      // Too many to pack: keep them all (count 0 means "every edge").
+      packed = 0;
+      count = 0;
+    }
+    pzEdges[ci] = packed;
+    pzEdgeCount[ci] = count;
+    cls = 3;
+  }
+  pzClass[ci] = cls;
+  return cls;
+}
+
+function groundZ(x: number, y: number): number {
+  if (!groundFast) return elevationAt(x, y);
+  let dPiazza = Infinity;
+  if (x > 140 && x < 790 && y > -680 && y < -60) {
+    const ci = Math.floor((y + 680) / PZ_CELL) * PZ_COLS + Math.floor((x - 140) / PZ_CELL);
+    let cls = pzClass[ci];
+    if (cls === 0) cls = classifyPiazzaCell(ci);
+    if (cls === 2) return 0.82;
+    if (cls === 3) {
+      // distToPiazzaRing without its inside test (see classifyPiazzaCell): the bounding-box cut-off, then the nearest edge.
+      let far = false;
+      if (!(x >= PIAZZA_MIN_X && x <= PIAZZA_MAX_X && y >= PIAZZA_MIN_Y && y <= PIAZZA_MAX_Y)) {
+        const bx = x < PIAZZA_MIN_X ? PIAZZA_MIN_X - x : x > PIAZZA_MAX_X ? x - PIAZZA_MAX_X : 0;
+        const by = y < PIAZZA_MIN_Y ? PIAZZA_MIN_Y - y : y > PIAZZA_MAX_Y ? y - PIAZZA_MAX_Y : 0;
+        if (bx * bx + by * by >= 214 * 214) far = true;
+      }
+      if (far) {
+        dPiazza = 215;
+      } else {
+        let bestSq = Infinity;
+        const count = pzEdgeCount[ci];
+        if (count === 0) {
+          for (let i = 0; i < PIAZZA_EDGES.length; i += 5) {
+            const d2 = piazzaEdgeDistSq(x, y, i);
+            if (d2 < bestSq) bestSq = d2;
+          }
+        } else {
+          let packed = pzEdges[ci];
+          for (let k = 0; k < count; k += 1) {
+            const d2 = piazzaEdgeDistSq(x, y, (packed & 31) * 5);
+            if (d2 < bestSq) bestSq = d2;
+            packed >>>= 5;
+          }
+        }
+        dPiazza = Math.sqrt(bestSq);
+      }
+      if (dPiazza <= 24) return 0.82;
+    }
+  }
+
+  let elev = 1.22;
+  const dxR = x - RIALTO_XY[0];
+  const dyR = y - RIALTO_XY[1];
+  const dR2 = dxR * dxR + dyR * dyR;
+  if (dR2 < 180 * 180) {
+    const t = 1 - Math.sqrt(dR2) / 180;
+    elev -= 0.22 * t * t;
+  }
+  const dxA = x - ACCADEMIA_XY[0];
+  const dyA = y - ACCADEMIA_XY[1];
+  const dA2 = dxA * dxA + dyA * dyA;
+  if (dA2 < 150 * 150) {
+    const t = 1 - Math.sqrt(dA2) / 150;
+    elev -= 0.14 * t * t;
+  }
+  const dxS = x - SANTA_LUCIA_XY[0];
+  const dyS = y - SANTA_LUCIA_XY[1];
+  const dS2 = dxS * dxS + dyS * dyS;
+  if (dS2 < 420 * 420) {
+    const t = 1 - Math.sqrt(dS2) / 420;
+    elev += 0.18 * t;
+  }
+  // sestiereAt, reduced to the raise it stands for: Tronchetto, Giudecca and Castello +0.12 m, San Giorgio +0.16 m.
+  // (A point 361 m or more from San Giorgio on one axis cannot be within 360 m of it, so the hypot is skipped there.)
+  if (x < TRONCHETTO_X && y > GIUDECCA_CUT_Y) {
+    elev += 0.12;
+  } else {
+    const dxG = x - SAN_GIORGIO_XY[0];
+    const dyG = y - SAN_GIORGIO_XY[1];
+    if (dxG > -361 && dxG < 361 && dyG > -361 && dyG < 361 && Math.hypot(dxG, dyG) < 360) {
+      elev += 0.16;
+    } else if (y < GIUDECCA_CUT_Y - 0.14 * (x + 200) || x > 690 || (x > 520 && y < -420)) {
+      elev += 0.12;
+    }
+  }
+  if (dPiazza < 214) {
+    const u = (dPiazza - 24) / 190;
+    const blend = u * u * (3 - 2 * u);
+    elev = 0.82 + (elev - 0.82) * blend;
+  }
+  return Math.round(Math.max(0.80, Math.min(1.55, elev)) * 100) / 100;
+}
+
+// Load-time agreement check against `elevationAt` (about a millisecond): a spread over the whole lagoon frame and a
+// dense set around the Piazza box, from a fixed linear congruential sequence.
+{
+  let seed = 0x9e3779b9;
+  const next = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let k = 0; k < 1600 && groundFast; k += 1) {
+    const wide = k % 2 === 0;
+    const x = wide ? -4200 + next() * 8400 : 100 + next() * 730;
+    const y = wide ? -3200 + next() * 6400 : -720 + next() * 700;
+    if (groundZ(x, y) !== elevationAt(x, y)) groundFast = false;
+  }
+}
+
+/** Test hooks: the crowd's ground elevation and whether it is the indexed evaluation (false = it fell back). */
+export function crowdGroundElevation(x: number, y: number): number {
+  return groundZ(x, y);
+}
+export function crowdGroundElevationIsIndexed(): boolean {
+  return groundFast;
 }
 
 const SHADOW_MULTS = [1.0, 0.72, 0.50, 0.34, 0.22, 0.12] as const;
@@ -124,6 +362,27 @@ const PASS_GAIT_SINS = [-1, 1, -0.5, 0.5, -0.75, 0.75, -0.25, 0.25, -0.875, 0.87
 const BR_GAIT_SINS = [-1, 1, -0.5, 0.5, -0.75, 0.75, -0.25, 0.25] as const;
 const COMPLEX_GAIT_SINS = [-1, 1, -0.5, 0.5] as const;
 const FLAT_GAIT_SINS = [-1, 1] as const;
+/** The stride amplitudes the stride search tries, and for each of them and each phase of a table the cosine and sine
+ *  of the leg swing `gSin * 0.44 * ampFrac`: the very expression the search evaluated on every call. */
+const STRIDE_AMPS = [1.0, 0.72, 0.48, 0.30, 0.18, 0.10] as const;
+function swingTable(sins: readonly number[]): Float64Array {
+  const out = new Float64Array(STRIDE_AMPS.length * sins.length * 2);
+  for (let ai = 0; ai < STRIDE_AMPS.length; ai += 1) {
+    for (let si = 0; si < sins.length; si += 1) {
+      const gSwing = sins[si] * 0.44 * STRIDE_AMPS[ai];
+      out[(ai * sins.length + si) * 2] = Math.cos(gSwing);
+      out[(ai * sins.length + si) * 2 + 1] = Math.sin(gSwing);
+    }
+  }
+  return out;
+}
+const PASS_SWING = swingTable(PASS_GAIT_SINS);
+const BR_SWING = swingTable(BR_GAIT_SINS);
+const COMPLEX_SWING = swingTable(COMPLEX_GAIT_SINS);
+const FLAT_SWING = swingTable(FLAT_GAIT_SINS);
+function strideAmpIndex(ampFrac: number): number {
+  return ampFrac === 1.0 ? 0 : ampFrac === 0.72 ? 1 : ampFrac === 0.48 ? 2 : ampFrac === 0.30 ? 3 : ampFrac === 0.18 ? 4 : ampFrac === 0.10 ? 5 : -1;
+}
 
 /** Exact tight 8-halfplane outer bounding octagon strictly enclosing 100% of `raw` points in <= 8 vertices (R22). */
 function boundingOctagon2D(raw: readonly [number, number][]): [number, number][] {
@@ -172,6 +431,15 @@ function boundingOctagon2D(raw: readonly [number, number][]): [number, number][]
   return out;
 }
 
+/** The 5-knot piecewise-linear height spline of the 'surface', 'ramp' and 'curve' interpolation modes at `alpha`. */
+function zSplineAt(z0: number, k1: number, k2: number, k3: number, z4: number, alpha: number): number {
+  const segF = alpha * 4;
+  if (segF <= 1) return z0 + (k1 - z0) * segF;
+  if (segF <= 2) return k1 + (k2 - k1) * (segF - 1);
+  if (segF <= 3) return k2 + (k3 - k2) * (segF - 2);
+  return k3 + (z4 - k3) * (segF - 3);
+}
+
 function lerpAngle(a: number, b: number, t: number): number {
   let d = b - a;
   while (d > Math.PI) d -= Math.PI * 2;
@@ -179,10 +447,36 @@ function lerpAngle(a: number, b: number, t: number): number {
   return a + d * t;
 }
 
+/** Handcart placement candidates, in search order: distances ahead of the porter, then rings around them. */
+const CART_AHEAD = [1.45, 0.85, 1.85, 0.55, 0.25, 0, -0.55, -1.15] as const;
+const CART_RING_R = [0.35, 0.75, 1.2, 1.75, 2.35, 3.1, 4.0] as const;
+/** Unit circle at sixteenths of a turn, as the nudge and handcart ring searches sample it. */
+const COS16 = Float64Array.from({ length: 16 }, (_, a) => Math.cos((a / 16) * Math.PI * 2));
+const SIN16 = Float64Array.from({ length: 16 }, (_, a) => Math.sin((a / 16) * Math.PI * 2));
+
 const GRID_CELL = 80;
 const STRUCT_CELL = 16;
 const SOLID_CELL = 2;
+/** How far from a person the open-paving solve may make a structure query, and the widest pad any structure query
+ *  adds to a bridge or passerella box before testing it (`isNearBridge` and `isNearPasserella` use up to 2.5 m). */
+const OPEN_REACH = 2;
+const MAX_QUERY_PAD = 2.5;
 const RING_SLAB_H = 8;
+
+/** True iff some box in `list` comes within `r` of `(x, y)` on both axes. */
+function boxWithin(
+  list: readonly { minX: number; maxX: number; minY: number; maxY: number }[] | undefined,
+  x: number,
+  y: number,
+  r: number,
+): boolean {
+  if (!list) return false;
+  for (let i = 0; i < list.length; i += 1) {
+    const b = list[i];
+    if (x >= b.minX - r && x <= b.maxX + r && y >= b.minY - r && y <= b.maxY + r) return true;
+  }
+  return false;
+}
 
 function cellKey(gx: number, gy: number): number {
   return (gx + 4096) * 8192 + (gy + 4096);
@@ -308,6 +602,14 @@ interface CrowdBucket {
   readonly clipAttr: THREE.InstancedBufferAttribute;
   readonly capacity: number;
   readonly painted: boolean;
+  /** The attribute arrays and id list the frame loop writes, and the walk clip this model's people use. */
+  readonly matrices: Float32Array;
+  readonly strides: Float32Array;
+  readonly idles: Float32Array;
+  readonly clips: Float32Array;
+  readonly colors: Float32Array | null;
+  readonly ids: number[];
+  readonly walkClip: number;
   count: number;
 }
 
@@ -337,6 +639,57 @@ const WORKER_MODEL_IDS = [
   'venice-person-worker',
   'venice-gondolier',
 ] as const;
+
+/** What the camera sees this frame. Passing one to `PeopleLayer.update` turns on frustum culling and the far pose. */
+export interface CrowdView {
+  /** Six frustum planes in three.js world space (x east, y up, z = -north), each [nx, ny, nz, d] with the normal pointing INTO the frustum, flattened to 24 numbers. A point p is inside when nx*px + ny*py + nz*pz + d >= 0 for all six. */
+  readonly planes: ArrayLike<number>;
+  /** Camera position in three.js world space. */
+  readonly camX: number;
+  readonly camY: number;
+  readonly camZ: number;
+  /** People farther than this from the camera (metres) get the cheap pose: simulation position, the cheap ground/deck height, plain stride — none of the parapet, gait-scale, shadow-fit or cart-pose solving. */
+  readonly detailDistance: number;
+}
+
+/** People farther than this from the camera are drawn on the far pose (metres). Through the app's 42-degree lens a
+ *  person this far away stands about nine pixels tall on a 1440-pixel-high window: too small to show the length of
+ *  a stride, the clearance from a parapet or the fit of a shadow to the ground. */
+export const CROWD_DETAIL_DISTANCE_M = 350;
+
+/** The `CrowdView` of a three.js camera, refilled every frame without allocating. */
+export class CameraCrowdView implements CrowdView {
+  readonly planes = new Float64Array(24);
+  camX = 0;
+  camY = 0;
+  camZ = 0;
+  detailDistance: number;
+  private readonly frustum = new THREE.Frustum();
+  private readonly viewProjection = new THREE.Matrix4();
+
+  constructor(detailDistance: number = CROWD_DETAIL_DISTANCE_M) {
+    this.detailDistance = detailDistance;
+  }
+
+  /** Reads the camera where it stands now. Call it once the camera has moved for the frame, before `PeopleLayer.update`. */
+  read(camera: THREE.PerspectiveCamera): this {
+    camera.updateMatrixWorld();
+    this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.viewProjection);
+    for (let i = 0; i < 6; i += 1) {
+      const plane = this.frustum.planes[i];
+      this.planes[i * 4] = plane.normal.x;
+      this.planes[i * 4 + 1] = plane.normal.y;
+      this.planes[i * 4 + 2] = plane.normal.z;
+      this.planes[i * 4 + 3] = plane.constant;
+    }
+    const m = camera.matrixWorld.elements;
+    this.camX = m[12];
+    this.camY = m[13];
+    this.camZ = m[14];
+    return this;
+  }
+}
 
 export class PeopleLayer {
   readonly group = new THREE.Group();
@@ -411,8 +764,43 @@ export class PeopleLayer {
   private readonly cartBodyVerts: number[] = [];
   /** Exact pose cache keyed by person id so stationary/same-tick frames skip polygon queries (R22). */
   private readonly poseCache = new Map<number, CachedPose>();
+  /** `poseCache` entries by index into the people array of the last frame (a lookup shortcut, checked by id). */
+  private readonly entryAt: (CachedPose | undefined)[] = [];
   private lastPasserelleDeployed = false;
   private frameTick = 0;
+  /** The view's planes with unit normals, and how the last `update` split the crowd (see `viewCounts`). */
+  private readonly viewPlanes = new Float64Array(24);
+  private lastSolved = 0;
+  private lastCheap = 0;
+  private lastCulled = 0;
+  /** Lowest wheel (or chassis) vertex of the handcart model, for the far pose's cart height; NaN until first used. */
+  private cartMinY = NaN;
+  /** One-entry memos of cosine and sine: of the last heading (`hd*`), of the last heading + 90 degrees (`th*`), and
+   *  of the leg swing (`sw*`) and arm swing (`ar*`) at the two extreme phases for the last stride amplitude. The same
+   *  argument always gives the same result, so reuse is exact; one solve asks for the same few angles dozens of times. */
+  private hdKey = 0;
+  private hdCos = 1;
+  private hdSin = 0;
+  private thKey = 0;
+  private thCos = 1;
+  private thSin = 0;
+  private swKey = 0;
+  private swCosNeg = 1;
+  private swSinNeg = 0;
+  private swCosPos = 1;
+  private swSinPos = 0;
+  private arKey = 0;
+  private arCosNeg = 1;
+  private arSinNeg = 0;
+  private arCosPos = 1;
+  private arSinPos = 0;
+  /** Why the last `isModelSupported` call returned false: 1 = centre rejected (same for every pitch and spread),
+   *  2 = a vertex or the penetration check rejected (same for every spread), 3 = the vertical spread limit rejected. */
+  private supFailKind = 0;
+  private cartTryPitch = 0;
+  private cartTrySpreadDep = false;
+  /** Per handcart search: 1 where the 0.10 m spread pass already proved a candidate fails for any spread. */
+  private readonly cartDead = new Uint8Array(CART_AHEAD.length * 4 + CART_RING_R.length * 16 * 4);
 
   constructor(models: Models, layout?: Layout, motionAtlas: HumanoidMotionAtlas | null = null) {
     this.group.name = 'venice-people-and-carts';
@@ -916,6 +1304,18 @@ export class PeopleLayer {
           clipAttr,
           capacity: cap,
           painted: paintedSlot !== undefined,
+          matrices: mesh.instanceMatrix.array as Float32Array,
+          strides: strideAttr.array as Float32Array,
+          idles: idleAttr.array as Float32Array,
+          clips: clipAttr.array as Float32Array,
+          colors: paintedSlot !== undefined && mesh.instanceColor ? (mesh.instanceColor.array as Float32Array) : null,
+          ids: mesh.userData.personIds as number[],
+          walkClip:
+            id === 'venice-person-business' || id === 'venice-person-evening' || id === 'venice-person-reception' || id === 'venice-person-waiter'
+              ? CLIP_WALK_FORMAL
+              : id === 'venice-person-backpacker' || id === 'venice-person-barista' || id === 'venice-person-worker' || id === 'venice-person-student'
+                ? CLIP_WALK_CARRYING
+                : CLIP_WALK,
           count: 0,
         });
         this.crowdMeshes.push(mesh);
@@ -1018,57 +1418,13 @@ export class PeopleLayer {
     return { people, carts: this.cartMesh?.count ?? 0 };
   }
 
-  private pickBucket(p: Person): CrowdBucket {
-    let bi = 0;
-    if (p.role === 'porter') {
-      bi = this.porterBucketId;
-    } else if (p.role === 'worker') {
-      bi = this.workerBucketIds[p.id % this.workerBucketIds.length];
-    } else if (p.role === 'resident') {
-      bi = this.residentBucketIds[p.id % this.residentBucketIds.length];
-    } else {
-      bi = this.touristBucketIds[p.id % this.touristBucketIds.length];
-    }
-    const chosen = this.buckets[bi];
-    if (chosen.count < chosen.capacity) return chosen;
-    for (let i = 0; i < this.buckets.length; i += 1) {
-      if (this.buckets[i].count < this.buckets[i].capacity) return this.buckets[i];
-    }
-    return this.buckets[0];
-  }
-
-  private pickClip(modelId: string, p: Person, wantsCart: boolean, walking: boolean): number {
-    if (wantsCart) return CLIP_PUSHING;
-    if (walking) {
-      if (p.speedMs > 1.55) return CLIP_JOG;
-      if (
-        modelId === 'venice-person-business' ||
-        modelId === 'venice-person-evening' ||
-        modelId === 'venice-person-reception' ||
-        modelId === 'venice-person-waiter'
-      ) {
-        return CLIP_WALK_FORMAL;
-      }
-      if (
-        modelId === 'venice-person-backpacker' ||
-        modelId === 'venice-person-barista' ||
-        modelId === 'venice-person-worker' ||
-        modelId === 'venice-person-student'
-      ) {
-        return CLIP_WALK_CARRYING;
-      }
-      return CLIP_WALK;
-    }
-    const m = p.id % 3;
-    if (m === 0) return CLIP_TALKING;
-    if (m === 1) return CLIP_PHONE;
-    return CLIP_IDLE;
-  }
-
   /** Snapshot current resolved world poses right before a sim step so 60 FPS sub-tick interpolation glides smoothly. */
   capturePrev(): void {
     for (const entry of this.poseCache.values()) {
       entry.hasPrev = true;
+      entry.dirty = true;
+      entry.prevPx = entry.px;
+      entry.prevPy = entry.py;
       entry.prevPz = entry.pz;
       entry.prevRx = entry.rx;
       entry.prevRy = entry.ry;
@@ -1098,6 +1454,7 @@ export class PeopleLayer {
   resetInterpolation(): void {
     for (const entry of this.poseCache.values()) {
       entry.hasPrev = false;
+      entry.dirty = true;
     }
   }
 
@@ -1105,6 +1462,13 @@ export class PeopleLayer {
   renderedPositionOf(personId: number): { x: number; y: number; h: number } | null {
     const entry = this.poseCache.get(personId);
     return entry ? { x: entry.lastX, y: entry.lastY, h: entry.lastZ + 1.2 } : null;
+  }
+
+  /** How the last `update` treated the people it was given (riders excluded): `solved` were drawn with the full
+   *  pose, `cheap` were drawn with the far pose, `culled` were outside the view and not drawn. With no view everyone
+   *  drawn is `solved`. */
+  viewCounts(): { solved: number; cheap: number; culled: number } {
+    return { solved: this.lastSolved, cheap: this.lastCheap, culled: this.lastCulled };
   }
 
   private bridgesAtCell(x: number, y: number): BridgeRect[] | undefined {
@@ -1179,8 +1543,13 @@ export class PeopleLayer {
       const br = bList[i];
       if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
       if (!hasTrig) {
-        hx = Math.cos(heading);
-        hy = Math.sin(heading);
+        if (!Object.is(heading, this.hdKey)) {
+          this.hdKey = heading;
+          this.hdCos = Math.cos(heading);
+          this.hdSin = Math.sin(heading);
+        }
+        hx = this.hdCos;
+        hy = this.hdSin;
         cs = -hy;
         sn = hx;
         hasTrig = true;
@@ -1238,14 +1607,30 @@ export class PeopleLayer {
         const gVerts = this.gaitVerts;
         // When strictly inside inner parapets, arms (ty >= 0.72) can never hit a parapet or deck slab if rz + 0.72*s > innerMaxDz - 0.018
         const skipArms = strictlyInsideInner && rz + 0.72 * s > innerMaxDz - 0.018;
+        if (!Object.is(gAmp, this.swKey)) {
+          this.swKey = gAmp;
+          const swNeg = -1 * 0.44 * gAmp;
+          const swPos = 1 * 0.44 * gAmp;
+          this.swCosNeg = Math.cos(swNeg);
+          this.swSinNeg = Math.sin(swNeg);
+          this.swCosPos = Math.cos(swPos);
+          this.swSinPos = Math.sin(swPos);
+        }
+        if (!Object.is(gAmp, this.arKey)) {
+          this.arKey = gAmp;
+          const arNeg = -1 * 0.44 * gAmp * 0.72;
+          const arPos = 1 * 0.44 * gAmp * 0.72;
+          this.arCosNeg = Math.cos(arNeg);
+          this.arSinNeg = Math.sin(arNeg);
+          this.arCosPos = Math.cos(arPos);
+          this.arSinPos = Math.sin(arPos);
+        }
         for (let gi = 0; gi < 2; gi += 1) {
           const gSin = gi === 0 ? -1 : 1;
-          const gSwing = gSin * 0.44 * gAmp;
-          const cL = Math.cos(gSwing);
-          const sPos = Math.sin(gSwing);
-          const armA = gSwing * 0.72;
-          const cA = Math.cos(armA);
-          const sAPos = Math.sin(armA);
+          const cL = gi === 0 ? this.swCosNeg : this.swCosPos;
+          const sPos = gi === 0 ? this.swSinNeg : this.swSinPos;
+          const cA = gi === 0 ? this.arCosNeg : this.arCosPos;
+          const sAPos = gi === 0 ? this.arSinNeg : this.arSinPos;
           const bobH = Math.abs(gSin) * 0.032 * gAmp;
           for (let k = 0; k < gVerts.length; k += 3) {
             const origY = gVerts[k + 1];
@@ -1310,8 +1695,13 @@ export class PeopleLayer {
       if (bestZ >= maxDz + 0.004) continue;
       if (!hasTrig) {
         const th = heading + Math.PI * 0.5;
-        cs = Math.cos(th);
-        sn = Math.sin(th);
+        if (!Object.is(th, this.thKey)) {
+          this.thKey = th;
+          this.thCos = Math.cos(th);
+          this.thSin = Math.sin(th);
+        }
+        cs = this.thCos;
+        sn = this.thSin;
         hasTrig = true;
       }
       const vList = bestZ >= maxDz - 0.25 && this.soleVerts.length > 0 ? this.soleVerts : verts;
@@ -1386,8 +1776,13 @@ export class PeopleLayer {
       if (bestZ >= maxDz + 0.005) continue;
       if (!hasTrig) {
         const th = heading + Math.PI * 0.5;
-        cs = Math.cos(th);
-        sn = Math.sin(th);
+        if (!Object.is(th, this.thKey)) {
+          this.thKey = th;
+          this.thCos = Math.cos(th);
+          this.thSin = Math.sin(th);
+        }
+        cs = this.thCos;
+        sn = this.thSin;
         if (hasExactPhase) exactSin = Math.sin(gPhase!);
         hasTrig = true;
       }
@@ -1474,11 +1869,29 @@ export class PeopleLayer {
         const canTouchSeam = projC > -0.65 && projC < len + 0.65;
         const vySole = this.minSoleY;
         const dySole = vySole - 0.80;
+        if (!hasExactPhase && !Object.is(gAmp, this.swKey)) {
+          this.swKey = gAmp;
+          const swNeg = -1 * 0.44 * gAmp;
+          const swPos = 1 * 0.44 * gAmp;
+          this.swCosNeg = Math.cos(swNeg);
+          this.swSinNeg = Math.sin(swNeg);
+          this.swCosPos = Math.cos(swPos);
+          this.swSinPos = Math.sin(swPos);
+        }
         for (let si = 0; si < nPhases; si += 1) {
-          const gSin = hasExactPhase ? exactSin : si === 0 ? -1 : 1;
-          const gSwing = gSin * 0.44 * gAmp;
-          const cL = Math.cos(gSwing);
-          const sPos = Math.sin(gSwing);
+          let cL: number;
+          let sPos: number;
+          if (hasExactPhase) {
+            const gSwing = exactSin * 0.44 * gAmp;
+            cL = Math.cos(gSwing);
+            sPos = Math.sin(gSwing);
+          } else if (si === 0) {
+            cL = this.swCosNeg;
+            sPos = this.swSinNeg;
+          } else {
+            cL = this.swCosPos;
+            sPos = this.swSinPos;
+          }
           for (let k = 0; k < soleVerts.length; k += 3) {
             const vx = soleVerts[k];
             const vy = soleVerts[k + 1];
@@ -1683,7 +2096,7 @@ export class PeopleLayer {
     }
     if (d > -Infinity) return d;
     if (pz > -Infinity) return pz;
-    return elevationAt(x, y);
+    return groundZ(x, y);
   }
 
   /** Verify center AND every single decoded low shoe/wheel vertex sits strictly on solid stone or a rendered bridge deck
@@ -1701,11 +2114,6 @@ export class PeopleLayer {
     maxDeckZ = Infinity,
   ): boolean {
     if (!this.hasSupportIndex) return true;
-    const theta = heading + Math.PI / 2;
-    const cT = Math.cos(theta);
-    const sT = Math.sin(theta);
-    const cP = Math.cos(pitch);
-    const sP = Math.sin(pitch);
     const nearBridge = this.isNearBridge(rx, ry, 1.0);
     const nearPass = passerelleDeployed && this.isNearPasserella(rx, ry, 0.85);
     // Exact O(1) solid-interior fast path when far from bridges and shorelines (R22)
@@ -1716,16 +2124,40 @@ export class PeopleLayer {
     }
     // 1. Verify EVERY low model vertex sits horizontally on solid stone or bridge clear carriageway
     //    AND full 3D body clears every solid stone/timber bridge parapet wall at deck/abutment level (R17).
+    // The centre checks below read neither `pitch` nor `maxSpread`, so a pose they reject is rejected for
+    // every pitch and spread (`supFailKind` 1); the vertex loops and trigonometry only run past them.
     if (nearBridge) {
-      if (!this.isSupportedPoint(rx, ry)) return false;
-      const isPerson = verts === this.shoeVerts;
-      const rawEstZ = this.surfaceAt(rx, ry, passerelleDeployed, maxDeckZ);
-      const onOwnDeck = this.deckZAt(rx, ry, maxDeckZ) > -Infinity;
-      const estZ =
-        isPerson && onOwnDeck ? Math.min(rawEstZ + 0.24, this.minBridgeClearZ(rx, ry, rawEstZ, heading, s)) : rawEstZ;
-      if (this.hitsBridgeParapet(rx, ry, estZ, heading, s, isPerson, 0, 0.015)) {
+      if (!this.isSupportedPoint(rx, ry)) {
+        this.supFailKind = 1;
         return false;
       }
+      const isPerson = verts === this.shoeVerts;
+      const rawEstZ = this.surfaceAt(rx, ry, passerelleDeployed, maxDeckZ);
+      const estZ =
+        isPerson && this.deckZAt(rx, ry, maxDeckZ) > -Infinity
+          ? Math.min(rawEstZ + 0.24, this.minBridgeClearZ(rx, ry, rawEstZ, heading, s))
+          : rawEstZ;
+      if (this.hitsBridgeParapet(rx, ry, estZ, heading, s, isPerson, 0, 0.015)) {
+        this.supFailKind = 1;
+        return false;
+      }
+    } else if (!solidInterior && !this.isOnSolidLand(rx, ry)) {
+      this.supFailKind = 1;
+      return false;
+    }
+    const theta = heading + Math.PI / 2;
+    if (!Object.is(theta, this.thKey)) {
+      this.thKey = theta;
+      this.thCos = Math.cos(theta);
+      this.thSin = Math.sin(theta);
+    }
+    const cT = this.thCos;
+    const sT = this.thSin;
+    // cos(+0) is exactly 1 and sin(+0) exactly +0.
+    const flat = Object.is(pitch, 0);
+    const cP = flat ? 1 : Math.cos(pitch);
+    const sP = flat ? 0 : Math.sin(pitch);
+    if (nearBridge) {
       for (let i = 0; i < verts.length; i += 3) {
         const lx0 = verts[i] * s;
         const ly0 = verts[i + 1] * s;
@@ -1733,10 +2165,12 @@ export class PeopleLayer {
         const lz = ly0 * sP + lz0 * cP;
         const vx = rx + lx0 * cT + lz * sT;
         const vy = ry + lx0 * sT - lz * cT;
-        if (!this.isSupportedPoint(vx, vy)) return false;
+        if (!this.isSupportedPoint(vx, vy)) {
+          this.supFailKind = 2;
+          return false;
+        }
       }
     } else if (!solidInterior) {
-      if (!this.isOnSolidLand(rx, ry)) return false;
       for (let i = 0; i < verts.length; i += 3) {
         const lx0 = verts[i] * s;
         const ly0 = verts[i + 1] * s;
@@ -1744,7 +2178,10 @@ export class PeopleLayer {
         const lz = ly0 * sP + lz0 * cP;
         const vx = rx + lx0 * cT + lz * sT;
         const vy = ry + lx0 * sT - lz * cT;
-        if (!this.isOnSolidLand(vx, vy)) return false;
+        if (!this.isOnSolidLand(vx, vy)) {
+          this.supFailKind = 2;
+          return false;
+        }
       }
     }
     // Fast path for flat paving far from bridges and passerelle (stone gradient < 0.005 m across a 0.35 m shoe, R22!)
@@ -1803,7 +2240,10 @@ export class PeopleLayer {
       if (req < minReq) minReq = req;
       if (req > maxReq) maxReq = req;
     }
-    if (maxReq - minReq > maxSpread) return false;
+    if (maxReq - minReq > maxSpread) {
+      this.supFailKind = 3;
+      return false;
+    }
     // 3. Also ensure NO higher low-body vertex (e.g. shin/ankle/chassis) penetrates a higher bridge/passerella step
     //    above the grounded sole/wheel plane (prevents a shin clipping a bridge abutment and levitating soles, F32!).
     for (let i = 0; i < verts.length; i += 3) {
@@ -1815,9 +2255,38 @@ export class PeopleLayer {
       const vx = rx + lx0 * cT + lz * sT;
       const vy = ry + lx0 * sT - lz * cT;
       const surf = this.surfaceAt(vx, vy, passerelleDeployed, maxDeckZ);
-      if (maxReq + ly < surf - 0.008) return false;
+      if (maxReq + ly < surf - 0.008) {
+        this.supFailKind = 2;
+        return false;
+      }
     }
     return true;
+  }
+
+  /** One handcart pose test: flat first, then pitched along the local slope. Returns whether the pose is supported
+   *  (pitch in `cartTryPitch`); on failure `cartTrySpreadDep` says whether a wider `spread` could change the answer. */
+  private tryCartPose(tx: number, ty: number, th: number, spread: number, passerelleDeployed: boolean): boolean {
+    if (this.isModelSupported(tx, ty, th, 1.2, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, 0)) {
+      this.cartTryPitch = 0;
+      return true;
+    }
+    const flatFail = this.supFailKind;
+    if (flatFail === 1) {
+      // Rejected at the centre: the pitched retry runs the same centre checks and fails the same way.
+      this.cartTrySpreadDep = false;
+      return false;
+    }
+    const pt = this.cartPitchAt(tx, ty, th, passerelleDeployed);
+    if (Math.abs(pt) > 0.01) {
+      if (this.isModelSupported(tx, ty, th, 1.2, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, pt)) {
+        this.cartTryPitch = pt;
+        return true;
+      }
+      this.cartTrySpreadDep = flatFail === 3 || this.supFailKind === 3;
+    } else {
+      this.cartTrySpreadDep = flatFail === 3;
+    }
+    return false;
   }
 
   /** Exact piecewise-linear rendered bridge deck top elevation & Three.js unit upward normal at `(x, y)` (F32).
@@ -1856,7 +2325,7 @@ export class PeopleLayer {
         const z1 = br.segZ[i0 + 1];
         const z = z0 + (z1 - z0) * (segF - i0);
         if (groundOnly) {
-          const gErr = Math.abs(z - elevationAt(x, y));
+          const gErr = Math.abs(z - groundZ(x, y));
           if (gErr <= 0.35 && gErr < bestFallbackScore) {
             bestFallbackScore = gErr;
             bestFallback = makeInfo(br, z, z0, z1);
@@ -1906,7 +2375,7 @@ export class PeopleLayer {
         const z0 = br.segZ[i0];
         const z = z0 + (br.segZ[i0 + 1] - z0) * (segF - i0);
         if (groundOnly) {
-          const gErr = Math.abs(z - elevationAt(x, y));
+          const gErr = Math.abs(z - groundZ(x, y));
           if (gErr <= 0.35 && gErr < bestFallbackScore) {
             bestFallbackScore = gErr;
             bestFallback = z;
@@ -2192,17 +2661,17 @@ export class PeopleLayer {
   private isNearGroundStep(x: number, y: number, z: number): boolean {
     const r = 0.65;
     return (
-      Math.abs(elevationAt(x + r, y + r) - z) > 0.005 ||
-      Math.abs(elevationAt(x - r, y + r) - z) > 0.005 ||
-      Math.abs(elevationAt(x + r, y - r) - z) > 0.005 ||
-      Math.abs(elevationAt(x - r, y - r) - z) > 0.005
+      Math.abs(groundZ(x + r, y + r) - z) > 0.005 ||
+      Math.abs(groundZ(x - r, y + r) - z) > 0.005 ||
+      Math.abs(groundZ(x + r, y - r) - z) > 0.005 ||
+      Math.abs(groundZ(x - r, y - r) - z) > 0.005
     );
   }
 
   /** Map a person's simulation height `simZ` to a `deckInfoAt` target: ground walkers get `-1e9` (ground-only,
    *  never grabbing overhead bridges), while bridge walkers pass `simZ` to lock onto their exact bridge deck. */
   private bridgeTargetFor(x: number, y: number, simZ: number, passerelleDeployed: boolean): number {
-    const g = elevationAt(x, y);
+    const g = groundZ(x, y);
     if (simZ <= g + 0.08) return -1e9;
     if (passerelleDeployed && Math.abs(simZ - 1.48) < 0.04 && this.isOnPasserella(x, y) && !this.isNearBridge(x, y, 0.5)) {
       return -1e9;
@@ -2287,8 +2756,13 @@ export class PeopleLayer {
     if (!nearBridge && !nearPass && this.isSolidDisk(rx, ry, 0.72 * Math.max(1, s)) && !this.isNearGroundStep(rx, ry, baseZ)) {
       return Math.min(1.0, capScale);
     }
-    const hx = Math.cos(heading);
-    const hy = Math.sin(heading);
+    if (!Object.is(heading, this.hdKey)) {
+      this.hdKey = heading;
+      this.hdCos = Math.cos(heading);
+      this.hdSin = Math.sin(heading);
+    }
+    const hx = this.hdCos;
+    const hy = this.hdSin;
     const cs = -hy;
     const sn = hx;
     const rawDeck = nearBridge ? this.deckInfoAt(rx, ry, maxDeckZ) : null;
@@ -2340,10 +2814,18 @@ export class PeopleLayer {
           // instead of freezing legs rigid on steep arches (R19)!
           const fitsSingleBr = (ampFrac: number): boolean => {
             let maxLift = 0;
+            const ai = strideAmpIndex(ampFrac);
             for (let si = 0; si < BR_GAIT_SINS.length; si += 1) {
-              const gSwing = BR_GAIT_SINS[si] * 0.44 * ampFrac;
-              const cL = Math.cos(gSwing);
-              const sPos = Math.sin(gSwing);
+              let cL: number;
+              let sPos: number;
+              if (ai >= 0) {
+                cL = BR_SWING[(ai * BR_GAIT_SINS.length + si) * 2];
+                sPos = BR_SWING[(ai * BR_GAIT_SINS.length + si) * 2 + 1];
+              } else {
+                const gSwing = BR_GAIT_SINS[si] * 0.44 * ampFrac;
+                cL = Math.cos(gSwing);
+                sPos = Math.sin(gSwing);
+              }
               for (let vi = 0; vi < verts.length; vi += 3) {
                 const vx = verts[vi];
                 const vy = verts[vi + 1];
@@ -2420,7 +2902,7 @@ export class PeopleLayer {
     const nearComplex = baseDeck !== null || elevatedOnTimber || nearBridge || nearPass;
     // On timber passerelle, check a dense 17-step phase sweep + 30 mm cross margin so V-wedge polyline joints
     // and open plank ends NEVER allow any intermediate gait phase to overhang by even 1 mm (Round 12)!
-    const allowBridgeLift = !nearPass && (baseDeck !== null || (nearBridge && baseZ >= elevationAt(rx, ry) + 0.18));
+    const allowBridgeLift = !nearPass && (baseDeck !== null || (nearBridge && baseZ >= groundZ(rx, ry) + 0.18));
     const restBridgeZ = allowBridgeLift ? this.bridgeDeckFloorZ(rx, ry, baseZ, heading, s, 0) : baseZ;
     if (nearBridge && this.hitsBridgeParapet(rx, ry, restBridgeZ, heading, s, true, 0, 0.015)) {
       return 0.0;
@@ -2432,16 +2914,25 @@ export class PeopleLayer {
         : nearComplex
           ? COMPLEX_GAIT_SINS
           : FLAT_GAIT_SINS;
+    const swing = elevatedOnTimber ? PASS_SWING : nearBridge ? BR_SWING : nearComplex ? COMPLEX_SWING : FLAT_SWING;
     const fits = (ampFrac: number): boolean => {
       const checkZ = allowBridgeLift ? this.bridgeDeckFloorZ(rx, ry, baseZ, heading, s, ampFrac) : baseZ;
       if (allowBridgeLift && checkZ - restBridgeZ > 0.055) return false;
       if (nearBridge && this.hitsBridgeParapet(rx, ry, checkZ, heading, s, true, ampFrac, 0.018, true)) {
         return false;
       }
-      for (const gSin of gSins) {
-        const gSwing = gSin * 0.44 * ampFrac;
-        const cL = Math.cos(gSwing);
-        const sPos = Math.sin(gSwing);
+      const ai = strideAmpIndex(ampFrac);
+      for (let gi = 0; gi < gSins.length; gi += 1) {
+        let cL: number;
+        let sPos: number;
+        if (ai >= 0) {
+          cL = swing[(ai * gSins.length + gi) * 2];
+          sPos = swing[(ai * gSins.length + gi) * 2 + 1];
+        } else {
+          const gSwing = gSins[gi] * 0.44 * ampFrac;
+          cL = Math.cos(gSwing);
+          sPos = Math.sin(gSwing);
+        }
         for (let i = 0; i < verts.length; i += 3) {
           const vx = verts[i];
           const vy = verts[i + 1];
@@ -2457,7 +2948,7 @@ export class PeopleLayer {
           const wy = ry + (sn * vx - cs * tz) * s;
           if (!nearComplex) {
             if (!this.isOnSolidLand(wx, wy)) return false;
-            if (Math.abs(elevationAt(wx, wy) - baseZ) > 0.16) return false;
+            if (Math.abs(groundZ(wx, wy) - baseZ) > 0.16) return false;
             continue;
           }
           const rawBrZ = nearBridge ? this.deckZAt(wx, wy, Infinity) : -Infinity;
@@ -2478,18 +2969,18 @@ export class PeopleLayer {
           if (nearBridge) {
             if (maxDeckZ < -1e6) {
               const pz = nearPass ? this.passerellaZAt(wx, wy) : -Infinity;
-              fz = pz > -Infinity ? pz : elevationAt(wx, wy);
+              fz = pz > -Infinity ? pz : groundZ(wx, wy);
             } else if (!Number.isFinite(maxDeckZ)) {
               const pz = nearPass ? this.passerellaZAt(wx, wy) : -Infinity;
-              fz = rawBrZ > pz ? rawBrZ : pz > -Infinity ? pz : elevationAt(wx, wy);
+              fz = rawBrZ > pz ? rawBrZ : pz > -Infinity ? pz : groundZ(wx, wy);
             } else {
               fz = this.surfaceAt(wx, wy, nearPass, maxDeckZ);
             }
           } else if (nearPass) {
             const pz = this.passerellaZAt(wx, wy);
-            fz = pz > -Infinity ? pz : elevationAt(wx, wy);
+            fz = pz > -Infinity ? pz : groundZ(wx, wy);
           } else {
-            fz = elevationAt(wx, wy);
+            fz = groundZ(wx, wy);
           }
           if (nearBridge && checkZ + ty * s < fz - (allowBridgeLift ? 0.016 : 0.002)) return false;
           if (nearPass && baseZ + ty * s - fz > 0.135) return false;
@@ -2533,15 +3024,21 @@ export class PeopleLayer {
     if (!this.hasSupportIndex) return fallbackZ;
     const flatStone = !this.isNearBridge(wx, wy, 0.9) && !(passerelleDeployed && this.isNearPasserella(wx, wy, 0.9));
     if (flatStone && pitch === 0 && verts === this.soleVerts) {
-      const z0 = elevationAt(wx, wy);
+      const z0 = groundZ(wx, wy);
       if (!this.isNearGroundStep(wx, wy, z0)) return z0 - this.minSoleY * s;
     }
     let bestBase = -Infinity;
     const theta = heading + Math.PI / 2;
-    const cT = Math.cos(theta);
-    const sT = Math.sin(theta);
-    const cP = Math.cos(pitch);
-    const sP = Math.sin(pitch);
+    if (!Object.is(theta, this.thKey)) {
+      this.thKey = theta;
+      this.thCos = Math.cos(theta);
+      this.thSin = Math.sin(theta);
+    }
+    const cT = this.thCos;
+    const sT = this.thSin;
+    const flat = Object.is(pitch, 0);
+    const cP = flat ? 1 : Math.cos(pitch);
+    const sP = flat ? 0 : Math.sin(pitch);
     for (let i = 0; i < verts.length; i += 3) {
       const lx0 = verts[i] * s;
       const ly0 = verts[i + 1] * s;
@@ -2550,16 +3047,21 @@ export class PeopleLayer {
       const lz = ly0 * sP + lz0 * cP;
       const vx = wx + lx0 * cT + lz * sT;
       const vy = wy + lx0 * sT - lz * cT;
-      const reqBase = (flatStone ? elevationAt(vx, vy) : this.surfaceAt(vx, vy, passerelleDeployed, maxDeckZ)) - ly;
+      const reqBase = (flatStone ? groundZ(vx, vy) : this.surfaceAt(vx, vy, passerelleDeployed, maxDeckZ)) - ly;
       if (reqBase > bestBase) bestBase = reqBase;
     }
-    return bestBase > -Infinity ? bestBase : flatStone ? elevationAt(wx, wy) : this.surfaceAt(wx, wy, passerelleDeployed, maxDeckZ);
+    return bestBase > -Infinity ? bestBase : flatStone ? groundZ(wx, wy) : this.surfaceAt(wx, wy, passerelleDeployed, maxDeckZ);
   }
 
   /** Estimate longitudinal slope pitch (rad) so a pushed handcart hugs sloped Venetian bridge decks cleanly (F32). */
   private cartPitchAt(cx: number, cy: number, heading: number, passerelleDeployed: boolean): number {
-    const fdx = Math.cos(heading) * 0.55;
-    const fdy = Math.sin(heading) * 0.55;
+    if (!Object.is(heading, this.hdKey)) {
+      this.hdKey = heading;
+      this.hdCos = Math.cos(heading);
+      this.hdSin = Math.sin(heading);
+    }
+    const fdx = this.hdCos * 0.55;
+    const fdy = this.hdSin * 0.55;
     const zF = this.surfaceAt(cx + fdx, cy + fdy, passerelleDeployed);
     const zB = this.surfaceAt(cx - fdx, cy - fdy, passerelleDeployed);
     const dz = zF - zB;
@@ -2568,19 +3070,503 @@ export class PeopleLayer {
     return Math.max(-0.58, Math.min(0.58, -Math.atan2(dz, 1.1)));
   }
 
-  update(people: readonly Person[], animSeconds: number, passerelleDeployed = false, alpha = 1, stepDt = 1.0): void {
+  /** True iff no bridge box and (when deployed) no passerella plank, corner or ramp box lies within
+   *  `OPEN_REACH + MAX_QUERY_PAD` of `(x, y)` on either axis. Every structure query reads the list of its own 16 m cell
+   *  and rejects a box the query point is outside of (padded by at most `MAX_QUERY_PAD`) before anything else, so each
+   *  query made within `OPEN_REACH` of `(x, y)` then answers "nothing here": no deck, no plank, not near either. */
+  private isOpenPaving(x: number, y: number, passerelleDeployed: boolean): boolean {
+    if (this.structCols === 0) return false;
+    const r = OPEN_REACH + MAX_QUERY_PAD;
+    const gx0 = Math.floor((x - r - this.structOriginX) / STRUCT_CELL);
+    const gx1 = Math.floor((x + r - this.structOriginX) / STRUCT_CELL);
+    const gy0 = Math.floor((y - r - this.structOriginY) / STRUCT_CELL);
+    const gy1 = Math.floor((y + r - this.structOriginY) / STRUCT_CELL);
+    if (gx0 < 0 || gx1 >= this.structCols || gy0 < 0 || gy1 >= this.structRows) return false;
+    const want = passerelleDeployed ? 3 : 1;
+    for (let gy = gy0; gy <= gy1; gy += 1) {
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        const idx = gy * this.structCols + gx;
+        const mask = this.structMask[idx] & want;
+        if (mask === 0) continue;
+        if ((mask & 1) !== 0 && boxWithin(this.bridgeCells[idx], x, y, r)) return false;
+        if ((mask & 2) !== 0) {
+          if (boxWithin(this.passCells[idx], x, y, r) || boxWithin(this.cornerCells[idx], x, y, r) || boxWithin(this.rampCells[idx], x, y, r)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  /** The solve for someone on open paving, where every bridge and passerella query within reach is known to find
+   *  nothing (see `isOpenPaving`): the general solve's arithmetic with those queries folded away. It covers the common
+   *  outcome only (position accepted, level ground, straight chord over land); for anything else it returns null,
+   *  having changed nothing, and the general solve decides. Otherwise it returns the updated or new cache entry. */
+  private solveOnOpenPaving(
+    p: Person,
+    entry: CachedPose | undefined,
+    s: number,
+    moving: boolean,
+    passerelleDeployed: boolean,
+    tick: number,
+    animSeconds: number,
+    clampedAlpha: number,
+    stepDt: number,
+  ): CachedPose | null {
+    const px = p.x;
+    const py = p.y;
+    if (this.soleVerts.length === 0 || !this.isOpenPaving(px, py, passerelleDeployed)) return null;
+    const heading = p.heading;
+    // bridgeTargetFor, deckInfoAt and surfaceAt at the simulation position: no deck, no plank, bare paving.
+    const g = groundZ(px, py);
+    const maxDeckZ = p.z <= g + 0.08 ? -1e9 : p.z;
+    let rx = px;
+    let ry = py;
+    let z0 = g;
+    let supported = false;
+    if (moving) {
+      const laneOff = ((p.id % 5) - 2) * 0.34;
+      const candX = px + Math.sin(heading) * laneOff;
+      const candY = py - Math.cos(heading) * laneOff;
+      const candZ = groundZ(candX, candY);
+      if (
+        Math.abs(candZ - g) <= 0.25 &&
+        this.isModelSupported(candX, candY, heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)
+      ) {
+        rx = candX;
+        ry = candY;
+        z0 = candZ;
+        supported = true;
+      }
+    }
+    if (!supported && !this.isModelSupported(px, py, heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) {
+      return null;
+    }
+    let hasPrev = false;
+    if (entry !== undefined) {
+      // The previous pose may lie anywhere (clock jumps), so its own bridge tests are made, not assumed.
+      if (this.isNearBridge(entry.rx, entry.ry, 1.4)) return null;
+      if (entry.hasPrev) {
+        hasPrev = true;
+        if (entry.prevOnElevated) return null;
+        const midX = (entry.prevRx + rx) * 0.5;
+        const midY = (entry.prevRy + ry) * 0.5;
+        if (!(Math.abs(midX - px) <= OPEN_REACH && Math.abs(midY - py) <= OPEN_REACH)) return null;
+        if (this.isNearBridge(entry.prevRx, entry.prevRy, 2.2)) return null;
+        if (!this.isOnSolidLand(midX, midY)) return null;
+      }
+    }
+    // isNearGroundStep: level paving within 0.65 m, so soles, shadow and stride need no fitting.
+    const e1 = groundZ(rx + 0.65, ry + 0.65);
+    if (Math.abs(e1 - z0) > 0.005) return null;
+    const e2 = groundZ(rx - 0.65, ry + 0.65);
+    if (Math.abs(e2 - z0) > 0.005) return null;
+    const e3 = groundZ(rx + 0.65, ry - 0.65);
+    if (Math.abs(e3 - z0) > 0.005) return null;
+    const e4 = groundZ(rx - 0.65, ry - 0.65);
+    if (Math.abs(e4 - z0) > 0.005) return null;
+    const rz = z0 - this.minSoleY * s;
+    let gaitScale = 1.0;
+    if (
+      moving &&
+      !(
+        this.isSolidDisk(rx, ry, 0.72 * Math.max(1, s)) &&
+        !(Math.abs(e1 - rz) > 0.005 || Math.abs(e2 - rz) > 0.005 || Math.abs(e3 - rz) > 0.005 || Math.abs(e4 - rz) > 0.005)
+      )
+    ) {
+      gaitScale = this.maxGaitScaleAt(rx, ry, heading, s, rz, passerelleDeployed, maxDeckZ);
+    }
+    const stepDistNew = entry !== undefined && hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
+    const canWalkNow = moving && (!hasPrev || stepDistNew > 0.02 * stepDt);
+    const speedAmp = canWalkNow ? Math.min(1, p.speedMs / 1.25) : 0;
+    const curGaitAmp = speedAmp * gaitScale;
+    const prevGaitAmp = entry !== undefined && hasPrev ? entry.prevGaitAmp : curGaitAmp;
+    const tauInit = Math.PI * 2;
+    const gaitFreq = 3.8 + p.speedMs * 2.4;
+    const rawInitPhase = (animSeconds - clampedAlpha * stepDt) * gaitFreq + p.id * 1.37;
+    const basePhase = entry !== undefined && hasPrev ? entry.prevPhase : ((rawInitPhase % tauInit) + tauInit) % tauInit;
+    const endPhase = canWalkNow ? basePhase + gaitFreq * stepDt : basePhase;
+    if (entry !== undefined) {
+      entry.px = px;
+      entry.py = py;
+      entry.pz = p.z;
+      entry.ph = heading;
+      entry.s = s;
+      entry.moving = moving;
+      entry.hasCart = false;
+      entry.rx = rx;
+      entry.ry = ry;
+      entry.rz = rz;
+      entry.shZ = z0;
+      entry.shNx = 0;
+      entry.shNy = 1;
+      entry.shNz = 0;
+      entry.shScale = s;
+      entry.cx = 0;
+      entry.cy = 0;
+      entry.cz = rz;
+      entry.ch = heading;
+      entry.cPitch = 0;
+      entry.onElevated = false;
+      entry.targetZ = maxDeckZ;
+      entry.interpMode = 'linear';
+      entry.curveMidX = rx;
+      entry.curveMidY = ry;
+      entry.zK1 = rz;
+      entry.zK2 = rz;
+      entry.zK3 = rz;
+      entry.bridgeStep = 0;
+      entry.stepT = 0;
+      entry.stepZ = rz;
+      entry.bsUEdge = 0;
+      entry.bsZLo = rz;
+      entry.bsZHi = rz;
+      entry.bsTimes = null;
+      entry.gaitScale = gaitScale;
+      entry.curGaitAmp = curGaitAmp;
+      entry.gK1 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.25;
+      entry.gK2 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.50;
+      entry.gK3 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.75;
+      entry.endPhase = endPhase;
+      entry.nearBridgeTick = false;
+      entry.seenTick = tick;
+      entry.dirty = true;
+      entry.cheap = false;
+      return entry;
+    }
+    const created: CachedPose = {
+      px,
+      py,
+      pz: p.z,
+      ph: heading,
+      s,
+      moving,
+      hasCart: false,
+      rx,
+      ry,
+      rz,
+      shZ: z0,
+      shNx: 0,
+      shNy: 1,
+      shNz: 0,
+      shScale: s,
+      cx: 0,
+      cy: 0,
+      cz: rz,
+      ch: heading,
+      cPitch: 0,
+      hasPrev: false,
+      prevPz: p.z,
+      prevRx: rx,
+      prevRy: ry,
+      prevRz: rz,
+      prevShZ: z0,
+      prevShNx: 0,
+      prevShNy: 1,
+      prevShNz: 0,
+      prevShScale: s,
+      prevH: heading,
+      prevHasCart: false,
+      prevCx: 0,
+      prevCy: 0,
+      prevCz: rz,
+      prevCh: heading,
+      prevCPitch: 0,
+      onElevated: false,
+      prevOnElevated: false,
+      targetZ: maxDeckZ,
+      prevTargetZ: maxDeckZ,
+      interpMode: 'linear',
+      curveMidX: rx,
+      curveMidY: ry,
+      zK1: rz,
+      zK2: rz,
+      zK3: rz,
+      bridgeStep: 0,
+      stepT: 0,
+      stepZ: rz,
+      bsUEdge: 0,
+      bsZLo: rz,
+      bsZHi: rz,
+      bsTimes: null,
+      gaitScale,
+      prevGaitScale: gaitScale,
+      curGaitAmp,
+      prevGaitAmp: curGaitAmp,
+      gK1: curGaitAmp,
+      gK2: curGaitAmp,
+      gK3: curGaitAmp,
+      prevPhase: basePhase,
+      endPhase,
+      lastPhase: endPhase,
+      lastGaitAmp: curGaitAmp,
+      lastX: rx,
+      lastY: ry,
+      lastZ: rz,
+      nearBridgeTick: false,
+      seenTick: tick,
+      id: p.id,
+      dirty: true,
+      canInterp: false,
+      dH: 0,
+      trigH: NaN,
+      trigCos: 0,
+      trigSin: 0,
+      role: null,
+      prefBucket: 0,
+      cheap: false,
+      prevPx: px,
+      prevPy: py,
+    };
+    this.poseCache.set(p.id, created);
+    return created;
+  }
+
+  /** The far pose, for people beyond the view's `detailDistance` or outside its frustum: the simulation's own
+   *  position, heading and height, a level full-size shadow, the stride the walking speed gives, and a handcart
+   *  1.15 m straight ahead at the same height. It makes no geometry query at all: no lane offset or support search,
+   *  no parapet or deck-slab clearance, no shadow fit, no stride limit and no handcart placement search. Frames
+   *  between sub-steps interpolate it in a straight line like any other 'linear' pose. */
+  private solveCheap(
+    p: Person,
+    entry: CachedPose | undefined,
+    s: number,
+    moving: boolean,
+    wantsCart: boolean,
+    tick: number,
+    animSeconds: number,
+    clampedAlpha: number,
+    stepDt: number,
+  ): CachedPose {
+    const rx = p.x;
+    const ry = p.y;
+    const heading = p.heading;
+    const rz = p.z - this.minSoleY * s;
+    let cx = 0;
+    let cy = 0;
+    let cz = rz;
+    if (wantsCart) {
+      if (this.cartMinY !== this.cartMinY) {
+        const cv = this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts;
+        let minY = cv.length > 0 ? Infinity : 0;
+        for (let i = 1; i < cv.length; i += 3) if (cv[i] < minY) minY = cv[i];
+        this.cartMinY = minY;
+      }
+      cx = rx + Math.cos(heading) * 1.15;
+      cy = ry + Math.sin(heading) * 1.15;
+      cz = p.z - this.cartMinY * 1.2;
+    }
+    const hasPrev = entry !== undefined && entry.hasPrev;
+    const stepDistNew = entry !== undefined && hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
+    const canWalkNow = moving && (!hasPrev || stepDistNew > 0.02 * stepDt);
+    const curGaitAmp = canWalkNow ? Math.min(1, p.speedMs / 1.25) : 0;
+    const prevGaitAmp = entry !== undefined && hasPrev ? entry.prevGaitAmp : curGaitAmp;
+    const tauInit = Math.PI * 2;
+    const gaitFreq = 3.8 + p.speedMs * 2.4;
+    const rawInitPhase = (animSeconds - clampedAlpha * stepDt) * gaitFreq + p.id * 1.37;
+    const basePhase = entry !== undefined && hasPrev ? entry.prevPhase : ((rawInitPhase % tauInit) + tauInit) % tauInit;
+    const endPhase = canWalkNow ? basePhase + gaitFreq * stepDt : basePhase;
+    if (entry !== undefined) {
+      entry.px = rx;
+      entry.py = ry;
+      entry.pz = p.z;
+      entry.ph = heading;
+      entry.s = s;
+      entry.moving = moving;
+      entry.hasCart = wantsCart;
+      entry.rx = rx;
+      entry.ry = ry;
+      entry.rz = rz;
+      entry.shZ = p.z;
+      entry.shNx = 0;
+      entry.shNy = 1;
+      entry.shNz = 0;
+      entry.shScale = s;
+      entry.cx = cx;
+      entry.cy = cy;
+      entry.cz = cz;
+      entry.ch = heading;
+      entry.cPitch = 0;
+      entry.onElevated = false;
+      entry.targetZ = -1e9;
+      entry.interpMode = 'linear';
+      entry.curveMidX = rx;
+      entry.curveMidY = ry;
+      entry.zK1 = rz;
+      entry.zK2 = rz;
+      entry.zK3 = rz;
+      entry.bridgeStep = 0;
+      entry.stepT = 0;
+      entry.stepZ = rz;
+      entry.bsUEdge = 0;
+      entry.bsZLo = rz;
+      entry.bsZHi = rz;
+      entry.bsTimes = null;
+      entry.gaitScale = 1;
+      entry.curGaitAmp = curGaitAmp;
+      entry.gK1 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.25;
+      entry.gK2 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.50;
+      entry.gK3 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.75;
+      if (!hasPrev) entry.prevPhase = basePhase;
+      entry.endPhase = endPhase;
+      entry.nearBridgeTick = false;
+      entry.seenTick = tick;
+      entry.dirty = true;
+      entry.cheap = true;
+      return entry;
+    }
+    const created: CachedPose = {
+      px: rx,
+      py: ry,
+      pz: p.z,
+      ph: heading,
+      s,
+      moving,
+      hasCart: wantsCart,
+      rx,
+      ry,
+      rz,
+      shZ: p.z,
+      shNx: 0,
+      shNy: 1,
+      shNz: 0,
+      shScale: s,
+      cx,
+      cy,
+      cz,
+      ch: heading,
+      cPitch: 0,
+      hasPrev: false,
+      prevPz: p.z,
+      prevRx: rx,
+      prevRy: ry,
+      prevRz: rz,
+      prevShZ: p.z,
+      prevShNx: 0,
+      prevShNy: 1,
+      prevShNz: 0,
+      prevShScale: s,
+      prevH: heading,
+      prevHasCart: wantsCart,
+      prevCx: cx,
+      prevCy: cy,
+      prevCz: cz,
+      prevCh: heading,
+      prevCPitch: 0,
+      onElevated: false,
+      prevOnElevated: false,
+      targetZ: -1e9,
+      prevTargetZ: -1e9,
+      interpMode: 'linear',
+      curveMidX: rx,
+      curveMidY: ry,
+      zK1: rz,
+      zK2: rz,
+      zK3: rz,
+      bridgeStep: 0,
+      stepT: 0,
+      stepZ: rz,
+      bsUEdge: 0,
+      bsZLo: rz,
+      bsZHi: rz,
+      bsTimes: null,
+      gaitScale: 1,
+      prevGaitScale: 1,
+      curGaitAmp,
+      prevGaitAmp: curGaitAmp,
+      gK1: curGaitAmp,
+      gK2: curGaitAmp,
+      gK3: curGaitAmp,
+      prevPhase: basePhase,
+      endPhase,
+      lastPhase: endPhase,
+      lastGaitAmp: curGaitAmp,
+      lastX: rx,
+      lastY: ry,
+      lastZ: rz,
+      nearBridgeTick: false,
+      seenTick: tick,
+      id: p.id,
+      dirty: true,
+      canInterp: false,
+      dH: 0,
+      trigH: NaN,
+      trigCos: 0,
+      trigSin: 0,
+      role: null,
+      prefBucket: 0,
+      cheap: true,
+      prevPx: rx,
+      prevPy: ry,
+    };
+    this.poseCache.set(p.id, created);
+    return created;
+  }
+
+  /** Write this frame's crowd. With `view` omitted every walker is solved and drawn. With a view, a person whose
+   *  bounding sphere (radius 1.6 m, 2.2 m with a handcart, centred 0.9 m above their interpolated simulation position,
+   *  which is within the lane offset of the drawn one) lies outside a frustum plane is neither solved nor drawn, and a
+   *  person farther than `detailDistance` from the camera gets the far pose of `solveCheap`. */
+  update(
+    people: readonly Person[],
+    animSeconds: number,
+    passerelleDeployed = false,
+    alpha = 1,
+    stepDt = 1.0,
+    view?: CrowdView,
+  ): void {
     if (this.buckets.length === 0) return;
     if (passerelleDeployed !== this.lastPasserelleDeployed) {
       this.poseCache.clear();
+      this.entryAt.length = 0;
       this.lastPasserelleDeployed = passerelleDeployed;
     }
+    const entryAt = this.entryAt;
+    const buckets = this.buckets;
+    const atlas = this.motionAtlas;
     const clampedAlpha = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     this.frameTick += 1;
     const tick = this.frameTick;
-    for (let i = 0; i < this.buckets.length; i += 1) this.buckets[i].count = 0;
+    for (let i = 0; i < buckets.length; i += 1) buckets[i].count = 0;
     let pCount = 0;
     let shCount = 0;
     let cCount = 0;
+    const shArr = this.shadowMesh ? (this.shadowMesh.instanceMatrix.array as Float32Array) : null;
+    // Entries kept alive this frame (drawn or culled) and how the drawn ones split between the two poses.
+    let seen = 0;
+    let nCheap = 0;
+    let nCulled = 0;
+    let planes: Float64Array | null = null;
+    let camX = 0;
+    let camY = 0;
+    let camZ = 0;
+    let detailSq = Infinity;
+    if (view !== undefined) {
+      planes = this.viewPlanes;
+      for (let k = 0; k < 24; k += 4) {
+        const nx = Number(view.planes[k]);
+        const ny = Number(view.planes[k + 1]);
+        const nz = Number(view.planes[k + 2]);
+        const len = Math.hypot(nx, ny, nz);
+        if (len > 0 && len < Infinity) {
+          planes[k] = nx / len;
+          planes[k + 1] = ny / len;
+          planes[k + 2] = nz / len;
+          planes[k + 3] = Number(view.planes[k + 3]) / len;
+        } else {
+          // A missing or degenerate plane culls nothing.
+          planes[k] = 0;
+          planes[k + 1] = 0;
+          planes[k + 2] = 0;
+          planes[k + 3] = Infinity;
+        }
+      }
+      camX = view.camX;
+      camY = view.camY;
+      camZ = view.camZ;
+      detailSq = view.detailDistance >= 0 ? view.detailDistance * view.detailDistance : 0;
+    }
 
     for (let i = 0; i < people.length; i += 1) {
       const p = people[i];
@@ -2610,17 +3596,81 @@ export class PeopleLayer {
       let ch = p.heading;
       let cPitch = 0;
 
-      let entry = this.poseCache.get(p.id);
-      if (
-        entry &&
+      // Last frame's entry for this array index is nearly always this person's; the map decides when it is not.
+      let entry = entryAt[i];
+      if (entry === undefined || entry.id !== p.id) entry = this.poseCache.get(p.id);
+      let solved =
+        entry !== undefined &&
         entry.px === p.x &&
         entry.py === p.y &&
         entry.pz === p.z &&
         entry.ph === p.heading &&
         entry.s === s &&
         entry.moving === moving &&
-        entry.hasCart === wantsCart
-      ) {
+        entry.hasCart === wantsCart;
+      // View tests on the interpolated simulation position (three.js axes: x, height, -y).
+      let wantCheap = false;
+      let culled = false;
+      let simX = p.x;
+      let simY = p.y;
+      let simZ = p.z;
+      if (planes !== null) {
+        if (entry !== undefined && entry.hasPrev && clampedAlpha < 1) {
+          simX = entry.prevPx + (simX - entry.prevPx) * clampedAlpha;
+          simY = entry.prevPy + (simY - entry.prevPy) * clampedAlpha;
+          simZ = entry.prevPz + (simZ - entry.prevPz) * clampedAlpha;
+        }
+        const midH = simZ + 0.9;
+        const outside = wantsCart ? -2.2 : -1.6;
+        for (let k = 0; k < 24; k += 4) {
+          if (planes[k] * simX + planes[k + 1] * midH - planes[k + 2] * simY + planes[k + 3] < outside) {
+            culled = true;
+            break;
+          }
+        }
+        if (culled) {
+          wantCheap = true;
+        } else {
+          const ddx = simX - camX;
+          const ddy = midH - camY;
+          const ddz = -simY - camZ;
+          wantCheap = ddx * ddx + ddy * ddy + ddz * ddz > detailSq;
+        }
+      }
+      if (entry !== undefined && entry.cheap !== wantCheap) {
+        // Changing between the full and the far pose: solve again and start from the new pose with no blend
+        // between the two kinds, the stride starting where a pose without history starts.
+        solved = false;
+        entry.hasPrev = false;
+        const gf = 3.8 + p.speedMs * 2.4;
+        const raw = (animSeconds - clampedAlpha * stepDt) * gf + p.id * 1.37;
+        entry.prevPhase = ((raw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      }
+      if (!solved) {
+        if (wantCheap) {
+          entry = this.solveCheap(p, entry, s, moving, wantsCart, tick, animSeconds, clampedAlpha, stepDt);
+          solved = true;
+        } else if (!wantsCart) {
+          const open = this.solveOnOpenPaving(p, entry, s, moving, passerelleDeployed, tick, animSeconds, clampedAlpha, stepDt);
+          if (open !== null) {
+            entry = open;
+            solved = true;
+          }
+        }
+      }
+      if (culled && entry !== undefined) {
+        // Outside the view: nothing is drawn. The entry stays alive, at the far pose, so the person can be
+        // followed and comes back into view already interpolating.
+        entry.seenTick = tick;
+        entry.lastX = simX;
+        entry.lastY = simY;
+        entry.lastZ = simZ;
+        entryAt[i] = entry;
+        seen += 1;
+        nCulled += 1;
+        continue;
+      }
+      if (entry !== undefined && solved) {
         rx = entry.rx;
         ry = entry.ry;
         rz = entry.rz;
@@ -2913,59 +3963,54 @@ export class PeopleLayer {
           cy = ry + Math.sin(p.heading) * 1.15;
           ch = p.heading;
           cPitch = 0;
-          const tryCartPose = (tx: number, ty: number, th: number, spread: number): { ok: boolean; pitch: number } => {
-            if (this.isModelSupported(tx, ty, th, cs, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, 0)) {
-              return { ok: true, pitch: 0 };
-            }
-            const pt = this.cartPitchAt(tx, ty, th, passerelleDeployed);
-            if (Math.abs(pt) > 0.01 && this.isModelSupported(tx, ty, th, cs, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, pt)) {
-              return { ok: true, pitch: pt };
-            }
-            return { ok: false, pitch: 0 };
-          };
-          const initTry = this.hasSupportIndex ? tryCartPose(cx, cy, ch, 0.10) : { ok: true, pitch: 0 };
-          if (initTry.ok) {
-            cPitch = initTry.pitch;
+          if (!this.hasSupportIndex || this.tryCartPose(cx, cy, ch, 0.10, passerelleDeployed)) {
+            cPitch = this.hasSupportIndex ? this.cartTryPitch : 0;
           } else {
-            let placed = false;
-            const headCands = [p.heading, p.heading + Math.PI * 0.5, p.heading + Math.PI * 0.25, p.heading - Math.PI * 0.25];
-            for (const spread of [0.10, 0.16]) {
-              for (const ahead of [1.45, 0.85, 1.85, 0.55, 0.25, 0, -0.55, -1.15]) {
-                const tx = rx + Math.cos(p.heading) * ahead;
-                const ty = ry + Math.sin(p.heading) * ahead;
-                for (const hCand of headCands) {
-                  const res = tryCartPose(tx, ty, hCand, spread);
-                  if (res.ok) {
+            // Same candidates in the same order for both spreads. A candidate the 0.10 m pass rejected for a reason
+            // that does not involve the spread limit is skipped in the 0.16 m pass: it would be rejected again.
+            const cosH = Math.cos(p.heading);
+            const sinH = Math.sin(p.heading);
+            const dead = this.cartDead;
+            cartSearch: for (let si = 0; si < 2; si += 1) {
+              const spread = si === 0 ? 0.10 : 0.16;
+              let ci = 0;
+              for (let ai = 0; ai < CART_AHEAD.length; ai += 1) {
+                const tx = rx + cosH * CART_AHEAD[ai];
+                const ty = ry + sinH * CART_AHEAD[ai];
+                for (let hi = 0; hi < 4; hi += 1, ci += 1) {
+                  if (si === 1 && dead[ci] === 1) continue;
+                  const hCand =
+                    hi === 0 ? p.heading : hi === 1 ? p.heading + Math.PI * 0.5 : hi === 2 ? p.heading + Math.PI * 0.25 : p.heading - Math.PI * 0.25;
+                  if (this.tryCartPose(tx, ty, hCand, spread, passerelleDeployed)) {
                     cx = tx;
                     cy = ty;
                     ch = hCand;
-                    cPitch = res.pitch;
-                    placed = true;
-                    break;
+                    cPitch = this.cartTryPitch;
+                    break cartSearch;
                   }
+                  if (si === 0) dead[ci] = this.cartTrySpreadDep ? 0 : 1;
                 }
-                if (placed) break;
               }
-              if (placed) break;
-              cartSearch: for (const r of [0.35, 0.75, 1.2, 1.75, 2.35, 3.1, 4.0]) {
+              for (let ri = 0; ri < CART_RING_R.length; ri += 1) {
+                const r = CART_RING_R[ri];
                 for (let a = 0; a < 16; a += 1) {
-                  const ang = (a / 16) * Math.PI * 2;
-                  const tx = rx + Math.cos(ang) * r;
-                  const ty = ry + Math.sin(ang) * r;
-                  for (const hCand of headCands) {
-                    const res = tryCartPose(tx, ty, hCand, spread);
-                    if (res.ok) {
+                  const tx = rx + COS16[a] * r;
+                  const ty = ry + SIN16[a] * r;
+                  for (let hi = 0; hi < 4; hi += 1, ci += 1) {
+                    if (si === 1 && dead[ci] === 1) continue;
+                    const hCand =
+                      hi === 0 ? p.heading : hi === 1 ? p.heading + Math.PI * 0.5 : hi === 2 ? p.heading + Math.PI * 0.25 : p.heading - Math.PI * 0.25;
+                    if (this.tryCartPose(tx, ty, hCand, spread, passerelleDeployed)) {
                       cx = tx;
                       cy = ty;
                       ch = hCand;
-                      cPitch = res.pitch;
-                      placed = true;
+                      cPitch = this.cartTryPitch;
                       break cartSearch;
                     }
+                    if (si === 0) dead[ci] = this.cartTrySpreadDep ? 0 : 1;
                   }
                 }
               }
-              if (placed) break;
             }
           }
           cz = this.surfaceZForModel(cx, cy, ch, cs, this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts, rz, passerelleDeployed, cPitch);
@@ -3343,15 +4388,15 @@ export class PeopleLayer {
                   const fNoRamp = (u: number): number => {
                     const [qx, qy, qh] = sampleXYH(u);
                     const linRef = prevE.prevRz + (rz - prevE.prevRz) * u;
-                    return this.bridgeDeckFloorZ(qx, qy, elevationAt(qx, qy), qh, s, 0, undefined, false, linRef);
+                    return this.bridgeDeckFloorZ(qx, qy, groundZ(qx, qy), qh, s, 0, undefined, false, linRef);
                   };
                   const onAnyU = (u: number): boolean => {
                     const [qx, qy] = sampleXYH(u);
-                    return fNoRamp(u) > elevationAt(qx, qy) + 0.01;
+                    return fNoRamp(u) > groundZ(qx, qy) + 0.01;
                   };
                   const onShoeU = (u: number): boolean => {
                     const [qx, qy] = sampleXYH(u);
-                    return fNoRamp(u) > elevationAt(qx, qy) + 0.20;
+                    return fNoRamp(u) > groundZ(qx, qy) + 0.20;
                   };
                   const f0 = fNoRamp(0);
                   const f1 = fNoRamp(1);
@@ -3676,7 +4721,7 @@ export class PeopleLayer {
             if (bridgeStep === 2 || bridgeStep === -2) {
               const linRef = prevE.prevRz + (rz - prevE.prevRz) * uX;
               const onBridgeSide = bridgeStep === 2 ? (bsTimes !== null && t >= bsTimes[1]) : (bsTimes !== null && t <= bsTimes[15]);
-              let fNow = bsStepZ !== null ? bsStepZ : this.bridgeDeckFloorZ(qx, qy, elevationAt(qx, qy), qh, s, 0, undefined, false, linRef);
+              let fNow = bsStepZ !== null ? bsStepZ : this.bridgeDeckFloorZ(qx, qy, groundZ(qx, qy), qh, s, 0, undefined, false, linRef);
               if (onBridgeSide && fNow < bsZHi) fNow = bsZHi;
               qz = fNow + zK1 * (1 - t) + zK2 * t;
             }
@@ -3790,6 +4835,8 @@ export class PeopleLayer {
           entry.endPhase = endPhase;
           entry.nearBridgeTick = nearBridgeTick;
           entry.seenTick = tick;
+          entry.dirty = true;
+          entry.cheap = false;
         } else {
           entry = {
             px: p.x,
@@ -3862,8 +4909,40 @@ export class PeopleLayer {
             lastZ: rz,
             nearBridgeTick,
             seenTick: tick,
+            id: p.id,
+            dirty: true,
+            canInterp: false,
+            dH: 0,
+            trigH: NaN,
+            trigCos: 0,
+            trigSin: 0,
+            role: null,
+            prefBucket: 0,
+            cheap: false,
+            prevPx: p.x,
+            prevPy: p.y,
           };
           this.poseCache.set(p.id, entry);
+        }
+      }
+
+      entryAt[i] = entry;
+      if (entry.dirty) {
+        // Interpolation facts that hold until the next solve or capturePrev: the turn to make and whether
+        // there is anything to interpolate (the per-frame test minus `alpha < 1`).
+        entry.dirty = false;
+        if (entry.hasPrev) {
+          let dH = p.heading - entry.prevH;
+          while (dH > Math.PI) dH -= Math.PI * 2;
+          while (dH < -Math.PI) dH += Math.PI * 2;
+          entry.dH = dH;
+          const stepDist = Math.hypot(rx - entry.prevRx, ry - entry.prevRy);
+          const zDist = Math.abs(rz - entry.prevRz);
+          const hDist = Math.abs(entry.prevH + dH * 1 - entry.prevH);
+          entry.canInterp = (stepDist > 0.0002 && stepDist <= 4.5) || (stepDist <= 0.0002 && (zDist > 0.0005 || hDist > 0.001));
+        } else {
+          entry.dH = 0;
+          entry.canInterp = false;
         }
       }
 
@@ -3884,30 +4963,14 @@ export class PeopleLayer {
       let drawCh = ch;
       let drawCPitch = cPitch;
 
-      const stepDist = entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
-      const zDist = entry.hasPrev ? Math.abs(rz - entry.prevRz) : 0;
-      const hDist = entry.hasPrev ? Math.abs(lerpAngle(entry.prevH, p.heading, 1) - entry.prevH) : 0;
-      const canInterp =
-        entry.hasPrev &&
-        clampedAlpha < 1 &&
-        ((stepDist > 0.0002 && stepDist <= 4.5) || (stepDist <= 0.0002 && (zDist > 0.0005 || hDist > 0.001)));
-      if (canInterp) {
-        const ix = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
-        const iy = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
-        const ih = lerpAngle(entry.prevH, p.heading, clampedAlpha);
-        const evalZSpline = (): number => {
-          const segF = clampedAlpha * 4;
-          if (segF <= 1) return entry.prevRz + (entry.zK1 - entry.prevRz) * segF;
-          if (segF <= 2) return entry.zK1 + (entry.zK2 - entry.zK1) * (segF - 1);
-          if (segF <= 3) return entry.zK2 + (entry.zK3 - entry.zK2) * (segF - 2);
-          return entry.zK3 + (rz - entry.zK3) * (segF - 3);
-        };
-        if (entry.interpMode === 'linear') {
+      if (entry.canInterp && clampedAlpha < 1) {
+        const mode = entry.interpMode;
+        if (mode === 'linear') {
           // Fast path for ~95% of pedestrians walking on flat stone paving (zero per-frame polygon/bridge queries, R22!)
           // Always linearly interpolate drawZ/drawShZ (matching the linear island triangle slope and avoiding elevationAt cm rounding steps!).
-          drawX = ix;
-          drawY = iy;
-          drawH = ih;
+          drawX = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
+          drawY = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
+          drawH = entry.prevH + entry.dH * clampedAlpha;
           drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
           drawShZ = entry.prevShZ + (shZ - entry.prevShZ) * clampedAlpha;
           drawShScale = Math.min(entry.shScale, entry.prevShScale);
@@ -3921,13 +4984,13 @@ export class PeopleLayer {
               drawCz = entry.prevCz + (cz - entry.prevCz) * clampedAlpha;
             }
           }
-        } else if (entry.interpMode === 'surface') {
-          drawX = ix;
-          drawY = iy;
-          drawH = ih;
-          drawZ = evalZSpline();
+        } else if (mode === 'surface') {
+          drawX = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
+          drawY = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
+          drawH = entry.prevH + entry.dH * clampedAlpha;
+          drawZ = zSplineAt(entry.prevRz, entry.zK1, entry.zK2, entry.zK3, rz, clampedAlpha);
           const iSimZ = entry.prevPz + (p.z - entry.prevPz) * clampedAlpha;
-          const iMaxDeckZ = this.bridgeTargetFor(ix, iy, iSimZ, passerelleDeployed);
+          const iMaxDeckZ = this.bridgeTargetFor(drawX, drawY, iSimZ, passerelleDeployed);
           drawShZ = this.surfaceAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
           const iNorm = this.surfaceNormalAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
           const iFit = this.fitShadowPose(drawX, drawY, drawShZ, iNorm[0], iNorm[1], iNorm[2], s, passerelleDeployed, iMaxDeckZ);
@@ -3935,7 +4998,7 @@ export class PeopleLayer {
           drawShNx = iFit.shNx;
           drawShNy = iFit.shNy;
           drawShNz = iFit.shNz;
-        } else if (entry.interpMode === 'ramp' || entry.interpMode === 'curve') {
+        } else if (mode === 'ramp' || mode === 'curve') {
           let uX = clampedAlpha;
           let bsStepZNow: number | null = null;
           if (entry.bridgeStep === 1) {
@@ -4007,9 +5070,9 @@ export class PeopleLayer {
               uX = entry.bsUEdge + (1 - entry.bsUEdge) * ((clampedAlpha - bt[16]) / Math.max(1e-6, 1 - bt[16]));
             }
           } else {
-            drawZ = evalZSpline();
+            drawZ = zSplineAt(entry.prevRz, entry.zK1, entry.zK2, entry.zK3, rz, clampedAlpha);
           }
-          if (entry.interpMode === 'curve') {
+          if (mode === 'curve') {
             const u1 = 1 - uX;
             drawX = u1 * u1 * entry.prevRx + 2 * u1 * uX * entry.curveMidX + uX * uX * rx;
             drawY = u1 * u1 * entry.prevRy + 2 * u1 * uX * entry.curveMidY + uX * uX * ry;
@@ -4017,14 +5080,14 @@ export class PeopleLayer {
             drawX = entry.prevRx + (rx - entry.prevRx) * uX;
             drawY = entry.prevRy + (ry - entry.prevRy) * uX;
           }
-          drawH = lerpAngle(entry.prevH, p.heading, uX);
+          drawH = entry.prevH + entry.dH * uX;
           if (entry.bridgeStep === 2 || entry.bridgeStep === -2) {
             const linRefZ = entry.prevRz + (rz - entry.prevRz) * uX;
             const onBridgeSide =
               entry.bridgeStep === 2
                 ? entry.bsTimes !== null && clampedAlpha >= entry.bsTimes[1]
                 : entry.bsTimes !== null && clampedAlpha <= entry.bsTimes[15];
-            let fNow = bsStepZNow !== null ? bsStepZNow : this.bridgeDeckFloorZ(drawX, drawY, elevationAt(drawX, drawY), drawH, s, 0, undefined, false, linRefZ);
+            let fNow = bsStepZNow !== null ? bsStepZNow : this.bridgeDeckFloorZ(drawX, drawY, groundZ(drawX, drawY), drawH, s, 0, undefined, false, linRefZ);
             if (onBridgeSide && fNow < entry.bsZHi) fNow = entry.bsZHi;
             // Decay any sub-millimeter endpoint offset (zK1/zK2) to 0 well before the abutment step boundary so a
             // negative zK1/zK2 never pulls drawZ 1 mm below bsZHi right as shoes cross proj = 0 / len (R21).
@@ -4077,7 +5140,7 @@ export class PeopleLayer {
             drawShScale = entry.prevShScale;
           }
         }
-        if (entry.interpMode !== 'linear' && wantsCart && entry.prevHasCart) {
+        if (mode !== 'linear' && wantsCart && entry.prevHasCart) {
           const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
           if (cartDist <= 4.5) {
             const icx = entry.prevCx + (cx - entry.prevCx) * clampedAlpha;
@@ -4135,10 +5198,37 @@ export class PeopleLayer {
         }
       }
       entry.lastPhase = finalGaitPhase;
-      const bucket = this.pickBucket(p);
+      // Crowd bucket by role (first one with room when the preferred one is full) and the clip for this pose.
+      if (entry.role !== p.role) {
+        entry.role = p.role;
+        entry.prefBucket =
+          p.role === 'porter'
+            ? this.porterBucketId
+            : p.role === 'worker'
+              ? this.workerBucketIds[p.id % this.workerBucketIds.length]
+              : p.role === 'resident'
+                ? this.residentBucketIds[p.id % this.residentBucketIds.length]
+                : this.touristBucketIds[p.id % this.touristBucketIds.length];
+      }
+      let bucket = buckets[entry.prefBucket];
+      if (bucket.count >= bucket.capacity) {
+        bucket = buckets[0];
+        for (let k = 0; k < buckets.length; k += 1) {
+          if (buckets[k].count < buckets[k].capacity) {
+            bucket = buckets[k];
+            break;
+          }
+        }
+      }
       const bi = bucket.count;
       const isWalkingPose = finalGaitAmp > 0.0001;
-      const clip = this.pickClip(bucket.modelId, p, wantsCart, isWalkingPose);
+      let clip: number;
+      if (wantsCart) clip = CLIP_PUSHING;
+      else if (isWalkingPose) clip = p.speedMs > 1.55 ? CLIP_JOG : bucket.walkClip;
+      else {
+        const m = p.id % 3;
+        clip = m === 0 ? CLIP_TALKING : m === 1 ? CLIP_PHONE : CLIP_IDLE;
+      }
       const skinAmp = !isWalkingPose
         ? 0
         : clip === CLIP_PUSHING
@@ -4157,26 +5247,37 @@ export class PeopleLayer {
       entry.lastY = drawY;
       entry.lastZ = drawZ;
 
-      bucket.clipAttr.setX(bi, clip);
+      bucket.clips[bi] = clip;
+      const o2 = bi * 2;
       if (!isWalkingPose) {
-        bucket.strideAttr.setXY(bi, 0, 0);
-        if (!entry.nearBridgeTick && this.motionAtlas && animSeconds > 0) {
-          const dur = this.motionAtlas.clipDurations[clip] ?? 2.5;
-          const idlePhase = (animSeconds / dur) * Math.PI * 2 + p.id * 1.37;
-          bucket.idleAttr.setXY(bi, idlePhase, 0.55);
+        bucket.strides[o2] = 0;
+        bucket.strides[o2 + 1] = 0;
+        if (!entry.nearBridgeTick && atlas && animSeconds > 0) {
+          const dur = atlas.clipDurations[clip] ?? 2.5;
+          bucket.idles[o2] = (animSeconds / dur) * Math.PI * 2 + p.id * 1.37;
+          bucket.idles[o2 + 1] = 0.55;
         } else {
-          bucket.idleAttr.setXY(bi, 0, 0);
+          bucket.idles[o2] = 0;
+          bucket.idles[o2 + 1] = 0;
         }
       } else {
-        bucket.strideAttr.setXY(bi, finalGaitPhase, skinAmp);
-        bucket.idleAttr.setXY(bi, 0, 0);
+        bucket.strides[o2] = finalGaitPhase;
+        bucket.strides[o2 + 1] = skinAmp;
+        bucket.idles[o2] = 0;
+        bucket.idles[o2 + 1] = 0;
       }
 
-      // Direct column-major Y-rotation + uniform scale matrix write (zero Quaternion/Matrix4 overhead at 60 FPS, R22)
-      const th = drawH + Math.PI * 0.5;
-      const csY = Math.cos(th) * s;
-      const snY = Math.sin(th) * s;
-      const pArr = bucket.mesh.instanceMatrix.array as Float32Array;
+      // Direct column-major Y-rotation + uniform scale matrix write (zero Quaternion/Matrix4 overhead at 60 FPS, R22).
+      // The cosine and sine are kept per person for as long as the drawn heading stays the same.
+      if (drawH !== entry.trigH) {
+        const th = drawH + Math.PI * 0.5;
+        entry.trigCos = Math.cos(th);
+        entry.trigSin = Math.sin(th);
+        entry.trigH = drawH;
+      }
+      const csY = entry.trigCos * s;
+      const snY = entry.trigSin * s;
+      const pArr = bucket.matrices;
       const pOff = bi * 16;
       pArr[pOff] = csY;
       pArr[pOff + 1] = 0;
@@ -4194,40 +5295,47 @@ export class PeopleLayer {
       pArr[pOff + 13] = drawZ;
       pArr[pOff + 14] = -drawY;
       pArr[pOff + 15] = 1;
-      if (bucket.painted) bucket.mesh.setColorAt(bi, OUTFIT_COLORS[p.outfit % OUTFIT_COLORS.length]);
-      (bucket.mesh.userData.personIds as number[])[bi] = p.id;
+      if (bucket.colors !== null) {
+        const colour = OUTFIT_COLORS[p.outfit % OUTFIT_COLORS.length];
+        const o3 = bi * 3;
+        bucket.colors[o3] = colour.r;
+        bucket.colors[o3 + 1] = colour.g;
+        bucket.colors[o3 + 2] = colour.b;
+      }
+      bucket.ids[bi] = p.id;
       bucket.count = bi + 1;
-      if (this.shadowMesh && drawShScale > 0.01) {
+      if (shArr !== null && drawShScale > 0.01) {
         if (drawShNy > 0.999999) {
-          const sArr = this.shadowMesh.instanceMatrix.array as Float32Array;
           const sOff = shCount * 16;
-          sArr[sOff] = drawShScale;
-          sArr[sOff + 1] = 0;
-          sArr[sOff + 2] = 0;
-          sArr[sOff + 3] = 0;
-          sArr[sOff + 4] = 0;
-          sArr[sOff + 5] = 1;
-          sArr[sOff + 6] = 0;
-          sArr[sOff + 7] = 0;
-          sArr[sOff + 8] = 0;
-          sArr[sOff + 9] = 0;
-          sArr[sOff + 10] = drawShScale;
-          sArr[sOff + 11] = 0;
-          sArr[sOff + 12] = drawX;
-          sArr[sOff + 13] = drawShZ + 0.028;
-          sArr[sOff + 14] = -drawY;
-          sArr[sOff + 15] = 1;
+          shArr[sOff] = drawShScale;
+          shArr[sOff + 1] = 0;
+          shArr[sOff + 2] = 0;
+          shArr[sOff + 3] = 0;
+          shArr[sOff + 4] = 0;
+          shArr[sOff + 5] = 1;
+          shArr[sOff + 6] = 0;
+          shArr[sOff + 7] = 0;
+          shArr[sOff + 8] = 0;
+          shArr[sOff + 9] = 0;
+          shArr[sOff + 10] = drawShScale;
+          shArr[sOff + 11] = 0;
+          shArr[sOff + 12] = drawX;
+          shArr[sOff + 13] = drawShZ + 0.028;
+          shArr[sOff + 14] = -drawY;
+          shArr[sOff + 15] = 1;
         } else {
           scale.set(drawShScale, 1, drawShScale);
           shNormal.set(drawShNx, drawShNy, drawShNz);
           quat.setFromUnitVectors(yAxis, shNormal);
           pos.set(drawX, drawShZ + 0.028, -drawY);
           mat4.compose(pos, quat, scale);
-          this.shadowMesh.setMatrixAt(shCount, mat4);
+          mat4.toArray(shArr, shCount * 16);
         }
         shCount += 1;
       }
       pCount += 1;
+      seen += 1;
+      if (wantCheap) nCheap += 1;
 
       // Draw a loaded Venetian handcart (carrello) rolled ahead of active porters with EVERY decoded wheel/chassis
       // vertex verified both horizontally and vertically on solid stone or rendered bridge decks (F32)!
@@ -4246,11 +5354,18 @@ export class PeopleLayer {
         cCount += 1;
       }
     }
+    entryAt.length = people.length;
 
     // Prune departed / boarded person IDs so poseCache never retains stale entries over long runs (F32)
-    if (this.poseCache.size > pCount) {
+    this.lastSolved = pCount - nCheap;
+    this.lastCheap = nCheap;
+    this.lastCulled = nCulled;
+    if (this.poseCache.size > seen) {
       for (const [id, entry] of this.poseCache) {
-        if (entry.seenTick !== tick) this.poseCache.delete(id);
+        if (entry.seenTick !== tick) {
+          entry.id = -1;
+          this.poseCache.delete(id);
+        }
       }
     }
 
