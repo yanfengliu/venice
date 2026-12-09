@@ -7,6 +7,14 @@ import { weatherById, type WeatherPresetId, type WeatherState } from './weather.
 
 export type MoseMode = 'auto' | 'raised' | 'lowered';
 
+// Each constituent as amplitude, angular speed (rad per simulated second) and phase at the simulation's midnight
+// (rad), so a height is one cosine per constituent. The phase is reduced in degrees first, where the speeds are exact.
+const CONSTITUENT_AMP_M = CONFIG.tide.constituents.map((c) => c.ampM);
+const CONSTITUENT_RAD_PER_S = CONFIG.tide.constituents.map((c) => (c.speedDegPerH * Math.PI) / (180 * 3600));
+const CONSTITUENT_PHASE0_RAD = CONFIG.tide.constituents.map(
+  (c) => ((((c.speedDegPerH * CONFIG.tide.epochHours - c.phaseDeg) % 360) + 360) % 360) * (Math.PI / 180),
+);
+
 export class TideSim {
   weather: WeatherState;
   moseMode: MoseMode = 'auto';
@@ -54,14 +62,16 @@ export class TideSim {
     }
   }
 
-  /** Astronomical harmonic tide height (metres above ZMPS) at simulation time `timeS`. */
+  /**
+   * Astronomical tide (metres above ZMPS) at Punta della Salute at simulation time `timeS` (seconds from the
+   * simulation's midnight): the mean level plus Venice's eight harmonic constituents (CONFIG.tide).
+   */
   astronomicalHeight(timeS: number): number {
-    const t = timeS + CONFIG.tide.phaseOffsetS;
-    const twoPi = 2 * Math.PI;
-    const m2 = CONFIG.tide.m2AmpM * Math.cos((twoPi * t) / CONFIG.tide.m2PeriodS);
-    const s2 = CONFIG.tide.s2AmpM * Math.cos((twoPi * t) / CONFIG.tide.s2PeriodS - 0.25);
-    const k1 = CONFIG.tide.k1AmpM * Math.cos((twoPi * t) / CONFIG.tide.k1PeriodS - 0.45);
-    return CONFIG.tide.meanLevelM + m2 + s2 + k1;
+    let h = CONFIG.tide.meanLevelM;
+    for (let i = 0; i < CONSTITUENT_AMP_M.length; i += 1) {
+      h += CONSTITUENT_AMP_M[i] * Math.cos(CONSTITUENT_RAD_PER_S[i] * timeS + CONSTITUENT_PHASE0_RAD[i]);
+    }
+    return h;
   }
 
   step(timeS: number, dt: number): void {

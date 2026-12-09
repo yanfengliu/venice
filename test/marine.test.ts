@@ -8,7 +8,7 @@ import { resolvePontoons, vaporettoHullPontoonDistance } from '../src/shared/pon
 import { CONFIG } from '../src/sim/config.ts';
 import { angleDiff, lerpAngle } from '../src/sim/behaviour/geometry.ts';
 import { hullsOverlap } from '../src/sim/marine/marine.ts';
-import { specFor, stepHydrodynamics } from '../src/sim/marine/physics.ts';
+import { specFor, stepHydrodynamics, wakeEnergyFor, wakeIntensityFor } from '../src/sim/marine/physics.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout, repoRoot } from './helpers/layout.ts';
 
@@ -1132,7 +1132,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     dockV.dockingElapsedS = 0;
     const energyBeforeDock = wakeSim.marine.totalWakeEnergy;
     wakeSim.step();
-    if (dockV.groundSpeedMs > 1.0) {
+    if (wakeIntensityFor(dockV.kind, dockV.waterSpeedMs) > 0) {
       expect(wakeSim.marine.totalWakeEnergy - energyBeforeDock, 'fast docking approach books > 0 wake energy (Round 13)').toBeGreaterThan(0);
     }
     // Round 14: Under raised MOSE (zero current), reported waterSpeedMs equals actual 1-tick displacement across 100% of vessel-ticks!
@@ -1169,6 +1169,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     let tidalStillCount = 0;
     let tidalStillMismatches = 0;
     let tidalSpeedMismatches = 0;
+    let tidalWakeMismatches = 0;
     let tidalEnergyExp = 0;
     let tidalErosionExp = 0;
     for (let s = 0; s < 300; s += 1) {
@@ -1198,8 +1199,8 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         const expW = Math.min(spec.maxSpeedMs, Math.max(0, d - curTrack));
         if (preDockOrMerge[i] && Math.abs(curTrack) > 0.01) tidalDockMergeCount += 1;
         if (Math.abs(v.waterSpeedMs - expW) > 1e-6) tidalSpeedMismatches += 1;
-        const ex = Math.max(0, expW - 0.6);
-        const we = spec.wakeFactor * ex * ex * (1 / Math.sqrt(Math.max(6, tickWidth[i])));
+        if (Math.abs(v.wakeIntensity - wakeIntensityFor(v.kind, expW)) > 1e-6) tidalWakeMismatches += 1;
+        const we = wakeEnergyFor(v.kind, expW, tickWidth[i], 1);
         tidalEnergyExp += we;
         if (we > 0.25) tidalErosionExp += we * CONFIG.marine.wakeErosionCostEur * 0.01;
       }
@@ -1208,6 +1209,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(tidalStillMismatches, 'stationary (< 0.05 m/s) ticks report 0 waterSpeedMs and 0 wakeIntensity (Round 15)').toBe(0);
     expect(tidalDockMergeCount, 'sampled moving docking/merging ticks under active tidal current (Round 15)').toBeGreaterThan(20);
     expect(tidalSpeedMismatches, 'tidal-current reported waterSpeedMs matches actual displacement minus travel-direction current across all modes (Round 15)').toBe(0);
+    expect(tidalWakeMismatches, 'reported wakeIntensity is the wake of the measured water speed (physics.ts wakeIntensityFor)').toBe(0);
     expect(Math.abs(curSpdSim.marine.totalWakeEnergy - tidalEnergyExp), 'tidal-current wake energy matches measured track speeds (Round 15)').toBeLessThan(1e-6);
     expect(Math.abs(tidalErosionBooked - tidalErosionExp), 'tidal-current erosion callbacks match measured track speeds (Round 15)').toBeLessThan(1e-6);
 

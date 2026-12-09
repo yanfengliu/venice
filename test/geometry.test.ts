@@ -11,7 +11,7 @@ import { PRESETS, presetById } from '../src/app/presets.ts';
 import { MeshBuilder, fillFlatPolygon, rgb } from '../src/render/builder.ts';
 import { BirdsLayer } from '../src/render/dynamic/birds-layer.ts';
 import { PeopleLayer } from '../src/render/dynamic/people-layer.ts';
-import { VesselLayer } from '../src/render/dynamic/vessel-layer.ts';
+import { VesselLayer, WAKE_MIN_INTENSITY } from '../src/render/dynamic/vessel-layer.ts';
 import {
   assertRequiredModels,
   CHARACTER_MODEL_IDS,
@@ -783,7 +783,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       new THREE.Matrix4().multiplyMatrices(smCam.projectionMatrix, smCam.matrixWorldInverse),
     );
     const inFrustumMoving = sim.marine.vessels.filter((v) => {
-      if (v.wakeIntensity <= 0.02 && v.waterSpeedMs <= 0.8 && v.groundSpeedMs <= 0.8) return false;
+      if (v.wakeIntensity <= WAKE_MIN_INTENSITY) return false;
       const dx = Math.cos(v.heading);
       const dy = Math.sin(v.heading);
       const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
@@ -795,14 +795,15 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(inFrustumMoving.length).toBeGreaterThan(0);
     expect(inFrustumWakes.length).toBe(Math.min(MAX_WAKES, inFrustumMoving.length));
     // F45: Even at 5,200 m full-lagoon Overview zoom, 100% of ALL wake-producing in-frustum vessels (including head-current
-    // craft with low groundSpeedMs but high waterSpeedMs/wakeIntensity!) receive wakes (Round 9 Finding 9)
+    // craft with low groundSpeedMs but high waterSpeedMs/wakeIntensity!) receive wakes (Round 9 Finding 9). A vessel makes
+    // a wake when the simulation says so (wakeIntensity, physics.ts wakeIntensityFor), whatever its speed over ground.
     const wideCam = new THREE.PerspectiveCamera(42, 1920 / 1080, 3, 20_000);
     wideCam.position.set(0, 3500, 3800);
     wideCam.lookAt(0, 0, 0);
     wideCam.updateMatrixWorld(true);
     const wideWakes = vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 10, 0, 0, wideCam);
     const allWakeProducers = sim.marine.vessels.filter(
-      (v) => v.wakeIntensity > 0.02 || v.waterSpeedMs > 0.8 || v.groundSpeedMs > 0.8,
+      (v) => v.wakeIntensity > WAKE_MIN_INTENSITY,
     );
     expect(MAX_WAKES).toBeGreaterThanOrEqual(sim.marine.vessels.length);
     expect(wideWakes.length).toBe(allWakeProducers.length);
@@ -1479,7 +1480,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     auditPeopleSnapshot(sim.people.people, 780);
     expect(pLayer.renderedCount().people).toBeGreaterThan(200);
     // Also check seed 53 spawn (05:00:00, resident 271 & bridge-over-water nodes) and 06:39:25 / 06:46:40,
-    // seed 7 @ 07:03:38 & 07:04:16 (porter 8 cart on bridge 680 & stone approach), and seed 13 Acqua Alta passerella (resident 412)!
+    // seed 7 @ 07:03:38 & 07:04:16 (porter 8 cart on bridge 680 & stone approach), and seed 13 Acqua Alta passerelle at 10:00,
+    // when the surge on the rising spring tide (high water 11:36) stands over the Piazza!
     const sim53 = new Sim(layout, { seed: 53, startTime: 5 * 3600 });
     auditPeopleSnapshot(sim53.people.people, 0);
     sim53.run(5965);
@@ -1491,7 +1493,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     auditPeopleSnapshot(sim7m.people.people, 0);
     sim7m.run(38);
     auditPeopleSnapshot(sim7m.people.people, 0);
-    const sim13p = new Sim(layout, { seed: 13, startTime: 8 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
+    const sim13p = new Sim(layout, { seed: 13, startTime: 10 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
     expect(sim13p.tide.passerelleDeployed).toBe(true);
     auditPeopleSnapshot(sim13p.people.people, 0, true);
     expect(overWaterPeople).toBe(0);

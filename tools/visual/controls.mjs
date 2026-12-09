@@ -248,12 +248,13 @@ try {
   const dryBuf = await page.screenshot({ scale: 'css' });
   const dryRgb = smDryScreen?.onScreen ? await samplePatchRgb(dryBuf, smDryScreen.sx, smDryScreen.sy) : null;
 
-  // Jump to rising morning spring tide (06:45), set Acqua Alta + MOSE lowered, advance to 09:15 peak surge (> +120 cm)
-  await page.click('[data-jump="dawn"]');
+  // Jump to the late-morning spring high water (11:30; it peaks at +0.77 m at 11:36), set Acqua Alta + MOSE lowered,
+  // and advance an hour while the surge builds (> +120 cm)
+  await page.click('[data-jump="day"]');
   await page.click('[data-preset="san-marco"]');
   await page.click('[data-weather="acqua-alta"]');
   await page.click('[data-mose="lowered"]');
-  await page.evaluate(() => window.advanceTime(2.5 * 3600 * 1000));
+  await page.evaluate(() => window.advanceTime(1 * 3600 * 1000));
   await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
   await page.waitForTimeout(400);
   const floodState = await page.evaluate(() => JSON.parse(window.render_game_to_text()));
