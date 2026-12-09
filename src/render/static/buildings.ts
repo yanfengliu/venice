@@ -578,6 +578,81 @@ function chimneyFitsFootprint(
   return true;
 }
 
+/** The brick of Venetian church walls, a shade browner than a campanile's. */
+const CHURCH_BRICK = rgb(0xa85f47);
+/** Dark glass in the windows of a church. Exported for the test that finds them by this colour. */
+export const CHURCH_GLASS = rgb(0x232b34);
+/** A church window stands this far proud of the wall plane (m), enough never to fight it for depth. */
+export const CHURCH_WINDOW_OUT_M = 0.04;
+const CHURCH_WINDOW_WIDTH_M = 1.15;
+
+/**
+ * Tall round-headed windows high on the long outer walls of a church, its only openings: one every four and a
+ * half metres or so, from above head height of the nave's side chapels to just under the eaves.
+ */
+function addChurchWindows(stone: MeshBuilder, ring: readonly number[], z0: number, z1: number): void {
+  const h = z1 - z0;
+  const sill = z0 + Math.max(3.2, h * 0.42);
+  const head = z1 - Math.max(1.2, h * 0.09);
+  const half = CHURCH_WINDOW_WIDTH_M / 2;
+  const spring = head - half;
+  // A wall too low for a window taller than it is wide has none
+  if (spring - sill < 1.6) return;
+  // One point of the masonry texture, inside a block: glass has no courses
+  const u = 0.03;
+  const v = 0.012;
+  const n = ring.length;
+  for (let i = 0; i < n; i += 2) {
+    const j = (i + 2) % n;
+    const ax = ring[i];
+    const ay = ring[i + 1];
+    const len = Math.hypot(ring[j] - ax, ring[j + 1] - ay);
+    if (len < 7) continue;
+    const ux = (ring[j] - ax) / len;
+    const uy = (ring[j + 1] - ay) / len;
+    // Outward of a counter-clockwise ring
+    const ox = uy * CHURCH_WINDOW_OUT_M;
+    const oy = -ux * CHURCH_WINDOW_OUT_M;
+    const count = Math.max(1, Math.floor((len - 2.5) / 4.5));
+    for (let k = 0; k < count; k += 1) {
+      const t = ((k + 0.5) / count) * len;
+      const mx = ax + ux * t + ox;
+      const my = ay + uy * t + oy;
+      const lx = mx - ux * half;
+      const ly = my - uy * half;
+      const rx = mx + ux * half;
+      const ry = my + uy * half;
+      stone.quad(lx, ly, sill, rx, ry, sill, rx, ry, spring, lx, ly, spring, CHURCH_GLASS, u, v, u, v);
+      // The round head, as a fan from the middle of the springing line
+      const SEGS = 6;
+      for (let q = 0; q < SEGS; q += 1) {
+        const a0 = (Math.PI * q) / SEGS;
+        const a1 = (Math.PI * (q + 1)) / SEGS;
+        const c0 = Math.cos(a0) * half;
+        const c1 = Math.cos(a1) * half;
+        stone.tri(
+          mx,
+          my,
+          spring,
+          mx + ux * c0,
+          my + uy * c0,
+          spring + Math.sin(a0) * half,
+          mx + ux * c1,
+          my + uy * c1,
+          spring + Math.sin(a1) * half,
+          CHURCH_GLASS,
+          u,
+          v,
+          u,
+          v,
+          u,
+          v,
+        );
+      }
+    }
+  }
+}
+
 /** Extrude a flat polygon building footprint (outer ring + CW inner courtyard walls) with damp Istrian plinth & sculpted 3D roof eave cornice. */
 function extrudeFootprint(
   b: BuildingData,
@@ -768,8 +843,13 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     const jitter = 0.93 + ((idx * 2654435761) >>> 24) / 255 * 0.14;
     const color = tint(baseTone, jitter);
     const topZ = baseZ + b.h;
-    const useWindowFacade = b.kind !== 'campanile' && b.kind !== 'warehouse';
-    extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, color, useWindowFacade, idx, useWindowFacade ? cornices : undefined);
+    // A church is a hall of bare brick with a few tall windows, not four storeys of shuttered casements: the
+    // house facade on its walls made every church an apartment block with a dome
+    const isChurch = b.kind === 'church';
+    const useWindowFacade = b.kind !== 'campanile' && b.kind !== 'warehouse' && !isChurch;
+    const wallColor = isChurch ? tint(CHURCH_BRICK, jitter) : color;
+    extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, wallColor, useWindowFacade, idx, useWindowFacade ? cornices : undefined);
+    if (isChurch) addChurchWindows(stone, b.poly, baseZ, topZ);
 
     // Roof silhouette with building-aligned UVs (ZERO diagonal world-axis graph paper!)
     const hasHoles = Boolean(b.holes && b.holes.length > 0);
