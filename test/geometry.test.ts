@@ -777,12 +777,10 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     );
     smCam.lookAt(smView.x, smH, -smView.y);
     smCam.updateMatrixWorld(true);
-    const vLayer = new VesselLayer(models);
-    const wakes = vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 10, smView.x, smView.y, smCam);
     const frustum = new THREE.Frustum().setFromProjectionMatrix(
       new THREE.Matrix4().multiplyMatrices(smCam.projectionMatrix, smCam.matrixWorldInverse),
     );
-    const inFrustumMoving = sim.marine.vessels.filter((v) => {
+    const wakeInView = (v: (typeof sim.marine.vessels)[number]): boolean => {
       if (v.wakeIntensity <= WAKE_MIN_INTENSITY) return false;
       const dx = Math.cos(v.heading);
       const dy = Math.sin(v.heading);
@@ -790,7 +788,13 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const wx = v.x - dx * back;
       const wy = v.y - dy * back;
       return frustum.containsPoint(new THREE.Vector3(wx, sim.tide.lagoonLevelM, -wy));
-    });
+    };
+    // Only a boat near its hull speed leaves a wake to draw (physics.ts wakeIntensityFor), none at canal speeds, so
+    // run on, for half an hour at most, until one crosses the view: the check below then has wakes to allocate.
+    for (let s = 0; s < 1800 && !sim.marine.vessels.some(wakeInView); s += 1) sim.step();
+    const vLayer = new VesselLayer(models);
+    const wakes = vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 10, smView.x, smView.y, smCam);
+    const inFrustumMoving = sim.marine.vessels.filter(wakeInView);
     const inFrustumWakes = wakes.filter((w) => frustum.containsPoint(new THREE.Vector3(w.x, sim.tide.lagoonLevelM, -w.y)));
     expect(inFrustumMoving.length).toBeGreaterThan(0);
     expect(inFrustumWakes.length).toBe(Math.min(MAX_WAKES, inFrustumMoving.length));
