@@ -25,6 +25,21 @@ export function dist(a: Vec2, b: Vec2): number {
   return Math.hypot(b[0] - a[0], b[1] - a[1]);
 }
 
+/** Two-argument `Math.hypot` with the same bits, about three times cheaper in hot loops.
+ *  V8 computes hypot as sqrt((a/max)² + (b/max)²) * max; this repeats that arithmetic step for step, and hands
+ *  anything non-finite back to the builtin. `test/startup-equivalence.test.ts` checks the two agree bit for bit,
+ *  so an engine whose `Math.hypot` differs fails the gate instead of drifting the simulation. */
+export function hypot2(a: number, b: number): number {
+  if (a < 0) a = -a;
+  if (b < 0) b = -b;
+  if (!(a + b < Infinity)) return Math.hypot(a, b);
+  const max = a > b ? a : b;
+  if (max === 0) return 0;
+  const na = a / max;
+  const nb = b / max;
+  return Math.sqrt(na * na + nb * nb) * max;
+}
+
 export function polylineLength(points: readonly Vec2[]): number {
   let total = 0;
   for (let i = 1; i < points.length; i += 1) total += dist(points[i - 1], points[i]);

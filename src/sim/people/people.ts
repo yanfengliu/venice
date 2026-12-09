@@ -11,7 +11,7 @@
 import type { Layout, Pier, Stazio } from '../../shared/layout.ts';
 import { chooseNextActivity, chooseTravelMode, chooseVenueIndex, type ActivityGoal } from '../behaviour/choice.ts';
 import { clamp } from '../behaviour/geometry.ts';
-import { WalkNet } from '../city/walk-net.ts';
+import { DEFERRED_PATH, WalkNet } from '../city/walk-net.ts';
 import { CONFIG } from '../config.ts';
 import type { BusinessState, EconomySim, WharfCrateTask } from '../economy/economy.ts';
 import type { MarineSim, Vessel } from '../marine/marine.ts';
@@ -841,7 +841,13 @@ export class PeopleSim {
       return this.handleWalkArrival(p, index, hour, tide);
     }
 
-    const walkPath = this.walkNet.findPath(p.nodeId, destNode, tide.lagoonLevelM > 0.78, tide.lagoonLevelM, tide.passerelleDeployed);
+    // The direct walking route is only needed when the person ends up walking the whole way, or when the tide is
+    // high enough for some street to flood. Below both levels (no flood avoidance, no street under water) the
+    // search is put off until it is known to be needed; boat trips then never pay for it. Same routes, same cache.
+    const deferWalkSearch = !(tide.lagoonLevelM > 0.78) && tide.lagoonLevelM <= this.walkNet.minFloodThresholdM;
+    let walkPath = deferWalkSearch
+      ? this.walkNet.findPathDeferred(p.nodeId, destNode)
+      : this.walkNet.findPath(p.nodeId, destNode, tide.lagoonLevelM > 0.78, tide.lagoonLevelM, tide.passerelleDeployed);
     const straightDist = Math.hypot(this.walkNet.x(destNode) - p.x, this.walkNet.y(destNode) - p.y);
     const origPier = this.nearestMainPier(p.x, p.y);
     const destPier = this.nearestMainPier(this.walkNet.x(destNode), this.walkNet.y(destNode));
@@ -855,7 +861,11 @@ export class PeopleSim {
         ? this.nearestGondolaStazio(p.x, p.y)
         : null;
     const gondolaFare = hour >= 19 || hour < 8 ? CONFIG.marine.classes.gondola.nightFareEur : CONFIG.marine.classes.gondola.dayFareEur;
-    const hasUnprotectedFlood = walkPath ? this.walkNet.pathHasUnprotectedFlood(walkPath, tide.lagoonLevelM, tide.passerelleDeployed) : false;
+    // A deferred route cannot be flooded: the tide is at or below every street's flood threshold.
+    const hasUnprotectedFlood =
+      walkPath && walkPath !== DEFERRED_PATH
+        ? this.walkNet.pathHasUnprotectedFlood(walkPath, tide.lagoonLevelM, tide.passerelleDeployed)
+        : false;
 
     const mode = chooseTravelMode(
       {
@@ -917,6 +927,7 @@ export class PeopleSim {
       }
     }
 
+    if (walkPath === DEFERRED_PATH) walkPath = this.walkNet.resolveDeferredPath(p.nodeId, destNode);
     if (walkPath && walkPath.length > 0) {
       p.path = walkPath;
       p.pathIdx = 0;
