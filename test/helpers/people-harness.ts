@@ -80,6 +80,17 @@ export function streetView(detailDistance = 350): CrowdView {
   return crowdViewFrom(orbitCamera(468, -367, 4, 150, 36, 22), detailDistance);
 }
 
+/** `createSimAt` of src/app/main.ts up to the point where it seeds the layers: warmed up 12 minutes and advanced to
+ *  one 10 Hz sub-step before the clock time. */
+export function simAtSeedPoint(layout: Layout, clockS: number, weather: WeatherPresetId, mose: MoseMode): Sim {
+  const WARM_UP_S = 12 * 60;
+  const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
+  const sim = new Sim(layout, { seed: 7, startTime: startAt, weather, moseMode: mose });
+  sim.warmUp(WARM_UP_S - 1);
+  for (let k = 0; k < CONFIG.moveSubsteps - 1; k += 1) sim.stepMove(false);
+  return sim;
+}
+
 /** Exact copy of `createSimAt` in src/app/main.ts: warm up 12 minutes, seed the layer one sub-step before the clock.
  *  Several layers (each with its own optional view) can be seeded on the same simulation. */
 export function appWarmedSim(
@@ -90,11 +101,7 @@ export function appWarmedSim(
   mose: MoseMode,
   views: readonly (CrowdView | undefined)[] = [],
 ): Sim {
-  const WARM_UP_S = 12 * 60;
-  const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
-  const sim = new Sim(layout, { seed: 7, startTime: startAt, weather, moseMode: mose });
-  sim.warmUp(WARM_UP_S - 1);
-  for (let k = 0; k < CONFIG.moveSubsteps - 1; k += 1) sim.stepMove(false);
+  const sim = simAtSeedPoint(layout, clockS, weather, mose);
   const layers = layer instanceof PeopleLayer ? [layer] : layer;
   for (let i = 0; i < layers.length; i += 1) {
     layers[i].resetInterpolation();
