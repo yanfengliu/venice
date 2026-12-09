@@ -179,6 +179,13 @@ function lerpAngle(a: number, b: number, t: number): number {
   return a + d * t;
 }
 
+/** Handcart placement candidates, in search order: distances ahead of the porter, then rings around them. */
+const CART_AHEAD = [1.45, 0.85, 1.85, 0.55, 0.25, 0, -0.55, -1.15] as const;
+const CART_RING_R = [0.35, 0.75, 1.2, 1.75, 2.35, 3.1, 4.0] as const;
+/** Unit circle at sixteenths of a turn, as the nudge and handcart ring searches sample it. */
+const COS16 = Float64Array.from({ length: 16 }, (_, a) => Math.cos((a / 16) * Math.PI * 2));
+const SIN16 = Float64Array.from({ length: 16 }, (_, a) => Math.sin((a / 16) * Math.PI * 2));
+
 const GRID_CELL = 80;
 const STRUCT_CELL = 16;
 const SOLID_CELL = 2;
@@ -413,6 +420,13 @@ export class PeopleLayer {
   private readonly poseCache = new Map<number, CachedPose>();
   private lastPasserelleDeployed = false;
   private frameTick = 0;
+  /** Why the last `isModelSupported` call returned false: 1 = centre rejected (same for every pitch and spread),
+   *  2 = a vertex or the penetration check rejected (same for every spread), 3 = the vertical spread limit rejected. */
+  private supFailKind = 0;
+  private cartTryPitch = 0;
+  private cartTrySpreadDep = false;
+  /** Per handcart search: 1 where the 0.10 m spread pass already proved a candidate fails for any spread. */
+  private readonly cartDead = new Uint8Array(CART_AHEAD.length * 4 + CART_RING_R.length * 16 * 4);
 
   constructor(models: Models, layout?: Layout, motionAtlas: HumanoidMotionAtlas | null = null) {
     this.group.name = 'venice-people-and-carts';
@@ -1701,11 +1715,6 @@ export class PeopleLayer {
     maxDeckZ = Infinity,
   ): boolean {
     if (!this.hasSupportIndex) return true;
-    const theta = heading + Math.PI / 2;
-    const cT = Math.cos(theta);
-    const sT = Math.sin(theta);
-    const cP = Math.cos(pitch);
-    const sP = Math.sin(pitch);
     const nearBridge = this.isNearBridge(rx, ry, 1.0);
     const nearPass = passerelleDeployed && this.isNearPasserella(rx, ry, 0.85);
     // Exact O(1) solid-interior fast path when far from bridges and shorelines (R22)
@@ -1716,16 +1725,33 @@ export class PeopleLayer {
     }
     // 1. Verify EVERY low model vertex sits horizontally on solid stone or bridge clear carriageway
     //    AND full 3D body clears every solid stone/timber bridge parapet wall at deck/abutment level (R17).
+    // The centre checks below read neither `pitch` nor `maxSpread`, so a pose they reject is rejected for
+    // every pitch and spread (`supFailKind` 1); the vertex loops and trigonometry only run past them.
     if (nearBridge) {
-      if (!this.isSupportedPoint(rx, ry)) return false;
-      const isPerson = verts === this.shoeVerts;
-      const rawEstZ = this.surfaceAt(rx, ry, passerelleDeployed, maxDeckZ);
-      const onOwnDeck = this.deckZAt(rx, ry, maxDeckZ) > -Infinity;
-      const estZ =
-        isPerson && onOwnDeck ? Math.min(rawEstZ + 0.24, this.minBridgeClearZ(rx, ry, rawEstZ, heading, s)) : rawEstZ;
-      if (this.hitsBridgeParapet(rx, ry, estZ, heading, s, isPerson, 0, 0.015)) {
+      if (!this.isSupportedPoint(rx, ry)) {
+        this.supFailKind = 1;
         return false;
       }
+      const isPerson = verts === this.shoeVerts;
+      const rawEstZ = this.surfaceAt(rx, ry, passerelleDeployed, maxDeckZ);
+      const estZ =
+        isPerson && this.deckZAt(rx, ry, maxDeckZ) > -Infinity
+          ? Math.min(rawEstZ + 0.24, this.minBridgeClearZ(rx, ry, rawEstZ, heading, s))
+          : rawEstZ;
+      if (this.hitsBridgeParapet(rx, ry, estZ, heading, s, isPerson, 0, 0.015)) {
+        this.supFailKind = 1;
+        return false;
+      }
+    } else if (!solidInterior && !this.isOnSolidLand(rx, ry)) {
+      this.supFailKind = 1;
+      return false;
+    }
+    const theta = heading + Math.PI / 2;
+    const cT = Math.cos(theta);
+    const sT = Math.sin(theta);
+    const cP = Math.cos(pitch);
+    const sP = Math.sin(pitch);
+    if (nearBridge) {
       for (let i = 0; i < verts.length; i += 3) {
         const lx0 = verts[i] * s;
         const ly0 = verts[i + 1] * s;
@@ -1733,10 +1759,12 @@ export class PeopleLayer {
         const lz = ly0 * sP + lz0 * cP;
         const vx = rx + lx0 * cT + lz * sT;
         const vy = ry + lx0 * sT - lz * cT;
-        if (!this.isSupportedPoint(vx, vy)) return false;
+        if (!this.isSupportedPoint(vx, vy)) {
+          this.supFailKind = 2;
+          return false;
+        }
       }
     } else if (!solidInterior) {
-      if (!this.isOnSolidLand(rx, ry)) return false;
       for (let i = 0; i < verts.length; i += 3) {
         const lx0 = verts[i] * s;
         const ly0 = verts[i + 1] * s;
@@ -1744,7 +1772,10 @@ export class PeopleLayer {
         const lz = ly0 * sP + lz0 * cP;
         const vx = rx + lx0 * cT + lz * sT;
         const vy = ry + lx0 * sT - lz * cT;
-        if (!this.isOnSolidLand(vx, vy)) return false;
+        if (!this.isOnSolidLand(vx, vy)) {
+          this.supFailKind = 2;
+          return false;
+        }
       }
     }
     // Fast path for flat paving far from bridges and passerelle (stone gradient < 0.005 m across a 0.35 m shoe, R22!)
@@ -1803,7 +1834,10 @@ export class PeopleLayer {
       if (req < minReq) minReq = req;
       if (req > maxReq) maxReq = req;
     }
-    if (maxReq - minReq > maxSpread) return false;
+    if (maxReq - minReq > maxSpread) {
+      this.supFailKind = 3;
+      return false;
+    }
     // 3. Also ensure NO higher low-body vertex (e.g. shin/ankle/chassis) penetrates a higher bridge/passerella step
     //    above the grounded sole/wheel plane (prevents a shin clipping a bridge abutment and levitating soles, F32!).
     for (let i = 0; i < verts.length; i += 3) {
@@ -1815,9 +1849,38 @@ export class PeopleLayer {
       const vx = rx + lx0 * cT + lz * sT;
       const vy = ry + lx0 * sT - lz * cT;
       const surf = this.surfaceAt(vx, vy, passerelleDeployed, maxDeckZ);
-      if (maxReq + ly < surf - 0.008) return false;
+      if (maxReq + ly < surf - 0.008) {
+        this.supFailKind = 2;
+        return false;
+      }
     }
     return true;
+  }
+
+  /** One handcart pose test: flat first, then pitched along the local slope. Returns whether the pose is supported
+   *  (pitch in `cartTryPitch`); on failure `cartTrySpreadDep` says whether a wider `spread` could change the answer. */
+  private tryCartPose(tx: number, ty: number, th: number, spread: number, passerelleDeployed: boolean): boolean {
+    if (this.isModelSupported(tx, ty, th, 1.2, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, 0)) {
+      this.cartTryPitch = 0;
+      return true;
+    }
+    const flatFail = this.supFailKind;
+    if (flatFail === 1) {
+      // Rejected at the centre: the pitched retry runs the same centre checks and fails the same way.
+      this.cartTrySpreadDep = false;
+      return false;
+    }
+    const pt = this.cartPitchAt(tx, ty, th, passerelleDeployed);
+    if (Math.abs(pt) > 0.01) {
+      if (this.isModelSupported(tx, ty, th, 1.2, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, pt)) {
+        this.cartTryPitch = pt;
+        return true;
+      }
+      this.cartTrySpreadDep = flatFail === 3 || this.supFailKind === 3;
+    } else {
+      this.cartTrySpreadDep = flatFail === 3;
+    }
+    return false;
   }
 
   /** Exact piecewise-linear rendered bridge deck top elevation & Three.js unit upward normal at `(x, y)` (F32).
@@ -2913,59 +2976,54 @@ export class PeopleLayer {
           cy = ry + Math.sin(p.heading) * 1.15;
           ch = p.heading;
           cPitch = 0;
-          const tryCartPose = (tx: number, ty: number, th: number, spread: number): { ok: boolean; pitch: number } => {
-            if (this.isModelSupported(tx, ty, th, cs, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, 0)) {
-              return { ok: true, pitch: 0 };
-            }
-            const pt = this.cartPitchAt(tx, ty, th, passerelleDeployed);
-            if (Math.abs(pt) > 0.01 && this.isModelSupported(tx, ty, th, cs, this.cartVerts, this.wheelVerts, passerelleDeployed, spread, pt)) {
-              return { ok: true, pitch: pt };
-            }
-            return { ok: false, pitch: 0 };
-          };
-          const initTry = this.hasSupportIndex ? tryCartPose(cx, cy, ch, 0.10) : { ok: true, pitch: 0 };
-          if (initTry.ok) {
-            cPitch = initTry.pitch;
+          if (!this.hasSupportIndex || this.tryCartPose(cx, cy, ch, 0.10, passerelleDeployed)) {
+            cPitch = this.hasSupportIndex ? this.cartTryPitch : 0;
           } else {
-            let placed = false;
-            const headCands = [p.heading, p.heading + Math.PI * 0.5, p.heading + Math.PI * 0.25, p.heading - Math.PI * 0.25];
-            for (const spread of [0.10, 0.16]) {
-              for (const ahead of [1.45, 0.85, 1.85, 0.55, 0.25, 0, -0.55, -1.15]) {
-                const tx = rx + Math.cos(p.heading) * ahead;
-                const ty = ry + Math.sin(p.heading) * ahead;
-                for (const hCand of headCands) {
-                  const res = tryCartPose(tx, ty, hCand, spread);
-                  if (res.ok) {
+            // Same candidates in the same order for both spreads. A candidate the 0.10 m pass rejected for a reason
+            // that does not involve the spread limit is skipped in the 0.16 m pass: it would be rejected again.
+            const cosH = Math.cos(p.heading);
+            const sinH = Math.sin(p.heading);
+            const dead = this.cartDead;
+            cartSearch: for (let si = 0; si < 2; si += 1) {
+              const spread = si === 0 ? 0.10 : 0.16;
+              let ci = 0;
+              for (let ai = 0; ai < CART_AHEAD.length; ai += 1) {
+                const tx = rx + cosH * CART_AHEAD[ai];
+                const ty = ry + sinH * CART_AHEAD[ai];
+                for (let hi = 0; hi < 4; hi += 1, ci += 1) {
+                  if (si === 1 && dead[ci] === 1) continue;
+                  const hCand =
+                    hi === 0 ? p.heading : hi === 1 ? p.heading + Math.PI * 0.5 : hi === 2 ? p.heading + Math.PI * 0.25 : p.heading - Math.PI * 0.25;
+                  if (this.tryCartPose(tx, ty, hCand, spread, passerelleDeployed)) {
                     cx = tx;
                     cy = ty;
                     ch = hCand;
-                    cPitch = res.pitch;
-                    placed = true;
-                    break;
+                    cPitch = this.cartTryPitch;
+                    break cartSearch;
                   }
+                  if (si === 0) dead[ci] = this.cartTrySpreadDep ? 0 : 1;
                 }
-                if (placed) break;
               }
-              if (placed) break;
-              cartSearch: for (const r of [0.35, 0.75, 1.2, 1.75, 2.35, 3.1, 4.0]) {
+              for (let ri = 0; ri < CART_RING_R.length; ri += 1) {
+                const r = CART_RING_R[ri];
                 for (let a = 0; a < 16; a += 1) {
-                  const ang = (a / 16) * Math.PI * 2;
-                  const tx = rx + Math.cos(ang) * r;
-                  const ty = ry + Math.sin(ang) * r;
-                  for (const hCand of headCands) {
-                    const res = tryCartPose(tx, ty, hCand, spread);
-                    if (res.ok) {
+                  const tx = rx + COS16[a] * r;
+                  const ty = ry + SIN16[a] * r;
+                  for (let hi = 0; hi < 4; hi += 1, ci += 1) {
+                    if (si === 1 && dead[ci] === 1) continue;
+                    const hCand =
+                      hi === 0 ? p.heading : hi === 1 ? p.heading + Math.PI * 0.5 : hi === 2 ? p.heading + Math.PI * 0.25 : p.heading - Math.PI * 0.25;
+                    if (this.tryCartPose(tx, ty, hCand, spread, passerelleDeployed)) {
                       cx = tx;
                       cy = ty;
                       ch = hCand;
-                      cPitch = res.pitch;
-                      placed = true;
+                      cPitch = this.cartTryPitch;
                       break cartSearch;
                     }
+                    if (si === 0) dead[ci] = this.cartTrySpreadDep ? 0 : 1;
                   }
                 }
               }
-              if (placed) break;
             }
           }
           cz = this.surfaceZForModel(cx, cy, ch, cs, this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts, rz, passerelleDeployed, cPitch);
