@@ -9,8 +9,12 @@ interface BuildingProgram {
 
 /**
  * Runs `compile` (one or more of three's synchronous `renderer.compile` calls) and resolves when every shader
- * program those calls created is ready on the GPU. Draws nothing and blocks nothing. A program the calls reused
- * was created by an earlier call: wait for that one too.
+ * program those calls created is ready on the GPU, as far as the browser can tell without blocking. Draws nothing
+ * and blocks nothing. A program the calls reused was created by an earlier call: wait for that one too.
+ *
+ * A browser without KHR_parallel_shader_compile cannot say when a program is ready: three then reports each one
+ * ready at once, this resolves at once, and a program finishes linking, blocking, on its first draw. In the app
+ * that draw is one of the two warm-up frames drawn behind the loading card (main.ts), never a frame on screen.
  *
  * three's own `compileAsync` waits on the program each material had last. A material drawn by two passes that
  * need different programs, as the view and the water's mirror with its clipping plane are, is compiled twice, and

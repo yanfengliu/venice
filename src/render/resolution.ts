@@ -45,6 +45,21 @@ const RETRY_BELOW = 0.9;
 /** Share of a frame's cost taken to follow the pixel count before any measurement, and the least it can be. */
 const PRIOR_SHARE = 0.7;
 const MIN_SHARE = 0.1;
+/**
+ * How far outside 0..1 a measured share may fall and still be taken for noise, and clamped. Beyond that the windows
+ * either side of a change did not see the same scene (a spike, a view that changed) and the measurement is dropped.
+ * Clamped instead, a spike just before a step down read as a share of 1: every step up was then predicted to cost
+ * the full pixel ratio more, and the view stayed a step softer for as long as it was open (San Marco at 60x,
+ * 2026-12-09: 18.2 ms at 1.25 then 7.8 at 1 gave 2.4).
+ */
+const SHARE_SLACK = 0.25;
+/**
+ * A frame whose CPU work took longer than this (ms) kept the GPU waiting long enough to clock down, so its GPU time
+ * says nothing about the ratio, and it is not judged. On the owner's GPU (2026-12-09), 100 ms of main-thread work
+ * before each frame took San Marco from 8.5 to 17.5-18.6 ms of GPU time at an unchanged ratio, back to 8.5 on
+ * the first frame after; 50 ms inflated the first such frame only, 30 ms none.
+ */
+export const CPU_STALL_MS = 40;
 /** Without GPU timing: calm windows before trying a step up, to begin with and at most. */
 const PROBE_WINDOWS = 25;
 const PROBE_WINDOWS_MAX = 1600;
@@ -121,12 +136,13 @@ export class ResolutionGovernor {
   }
 
   /**
-   * Feed the GPU time of one frame and the ratio it was drawn at; returns the ratio to draw at from now on.
-   * Results arrive a few frames late, so a frame drawn before the last change is ignored, and so are the
-   * first few frames drawn after it, which pay for the resize.
+   * Feed the GPU time of one frame, the ratio it was drawn at and the time its CPU work took; returns the ratio to
+   * draw at from now on. Results arrive a few frames late, so a frame drawn before the last change is ignored, and
+   * so are the first few frames drawn after it, which pay for the resize, and any frame the CPU stalled
+   * (`CPU_STALL_MS`).
    */
-  frame(gpuMs: number, atRatio: number): number {
-    if (atRatio !== this.ratio || !(gpuMs >= 0)) return this.ratio;
+  frame(gpuMs: number, atRatio: number, cpuMs = 0): number {
+    if (atRatio !== this.ratio || !(gpuMs >= 0) || cpuMs > CPU_STALL_MS) return this.ratio;
     if (this.settling > 0) {
       this.settling -= 1;
       return this.ratio;
@@ -148,7 +164,7 @@ export class ResolutionGovernor {
       this.moved = null;
       const perRatio2 = (before.cost - cost) / (before.ratio * before.ratio - ratio * ratio);
       const share = (perRatio2 * ratio * ratio) / cost;
-      if (Number.isFinite(share)) {
+      if (Number.isFinite(share) && share > -SHARE_SLACK && share < 1 + SHARE_SLACK) {
         this.share = Math.min(1, Math.max(MIN_SHARE, share));
         this.learned = true;
       }
@@ -245,13 +261,14 @@ export class ResolutionGovernor {
 
 /**
  * Times whole frames on the GPU with timer queries. Results come back a few frames later, each with the
- * tag it was started with. `supported` is false where the browser does not offer the queries.
+ * tag it was started with and the CPU time it was ended with. `supported` is false where the browser does not
+ * offer the queries.
  */
 export class GpuFrameTimer {
   readonly supported: boolean;
   private readonly gl: WebGL2RenderingContext;
   private readonly ext: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null;
-  private readonly pending: { query: WebGLQuery; tag: number }[] = [];
+  private readonly pending: { query: WebGLQuery; tag: number; cpuMs: number }[] = [];
   private open: WebGLQuery | null = null;
   private openTag = 0;
 
@@ -271,15 +288,16 @@ export class GpuFrameTimer {
     this.openTag = tag;
   }
 
-  end(): void {
+  /** Stop timing the frame, noting how long its CPU work took (ms). */
+  end(cpuMs = 0): void {
     if (!this.ext || !this.open) return;
     this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
-    this.pending.push({ query: this.open, tag: this.openTag });
+    this.pending.push({ query: this.open, tag: this.openTag, cpuMs });
     this.open = null;
   }
 
-  /** Hands every finished measurement to `sink` as (milliseconds, tag). */
-  poll(sink: (gpuMs: number, tag: number) => void): void {
+  /** Hands every finished measurement to `sink` as (GPU milliseconds, tag, CPU milliseconds). */
+  poll(sink: (gpuMs: number, tag: number, cpuMs: number) => void): void {
     if (!this.ext || this.pending.length === 0) return;
     const gl = this.gl;
     // After a disjoint event (the GPU was reset or throttled) the outstanding times mean nothing
@@ -294,7 +312,7 @@ export class GpuFrameTimer {
       const ns = gl.getQueryParameter(first.query, gl.QUERY_RESULT) as number;
       gl.deleteQuery(first.query);
       this.pending.shift();
-      sink(ns / 1e6, first.tag);
+      sink(ns / 1e6, first.tag, first.cpuMs);
     }
   }
 

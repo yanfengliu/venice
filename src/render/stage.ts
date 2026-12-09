@@ -449,12 +449,12 @@ export class Stage {
    * this one (ms). Feeds the governor with what the frame cost.
    */
   frameEnd(intervalMs: number, cpuMs: number): void {
-    this.gpuTimer.end();
+    this.gpuTimer.end(cpuMs);
     const judging = this.pinnedRatio === null;
     if (this.gpuTimer.supported) {
-      this.gpuTimer.poll((gpuMs, ratio) => {
+      this.gpuTimer.poll((gpuMs, ratio, frameCpuMs) => {
         this.gpuFrameMs = gpuMs;
-        if (judging) this.governor.frame(gpuMs, ratio);
+        if (judging) this.governor.frame(gpuMs, ratio, frameCpuMs);
       });
     } else if (judging) {
       this.governor.interval(intervalMs, cpuMs);

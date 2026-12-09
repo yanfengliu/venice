@@ -440,6 +440,18 @@ function zSplineAt(z0: number, k1: number, k2: number, k3: number, z4: number, a
   return k3 + (z4 - k3) * (segF - 3);
 }
 
+/**
+ * Whether the point (x, h, y), in simulation axes with h the height, lies beyond any of six view planes by more than
+ * `-outside` metres. A function of its own so that the people loop in `PeopleLayer.update` holds no inner loop for V8
+ * to re-enter it through (see `PeopleLayer.solveFull`).
+ */
+function beyondViewPlanes(planes: Float64Array, x: number, h: number, y: number, outside: number): boolean {
+  for (let k = 0; k < 24; k += 4) {
+    if (planes[k] * x + planes[k + 1] * h - planes[k + 2] * y + planes[k + 3] < outside) return true;
+  }
+  return false;
+}
+
 function lerpAngle(a: number, b: number, t: number): number {
   let d = b - a;
   while (d > Math.PI) d -= Math.PI * 2;
@@ -3504,6 +3516,1282 @@ export class PeopleLayer {
     return created;
   }
 
+  /** The full pose, for a person drawn in detail whose cached pose no longer matches the simulation: lane offset
+   *  and support search, parapet and deck-slab clearance, shadow fit, stride limit and handcart placement. Updates
+   *  `entry` or caches a new one, and returns it.
+   *
+   *  It is a method of its own so that `update` defines no closure, and its people loop stays one plain loop. A
+   *  closure in that loop gives every iteration a context of its own, and V8 then builds the loop as two nested
+   *  ones. Once a pose path the optimised code had not seen made `update` fall back to the interpreter, the code
+   *  V8 compiled to re-enter the inner loop deoptimised again at the end of every person: 1,600 deoptimisations a
+   *  frame, frames of 100 to 145 ms for a second over San Marco at 60x (measured 2026-12-09,
+   *  test/people-layer-jit.test.ts). */
+  private solveFull(
+    p: Person,
+    entry: CachedPose | undefined,
+    s: number,
+    moving: boolean,
+    wantsCart: boolean,
+    passerelleDeployed: boolean,
+    tick: number,
+    animSeconds: number,
+    clampedAlpha: number,
+    stepDt: number,
+  ): CachedPose {
+    let rx = p.x;
+    let ry = p.y;
+    let rz = p.z;
+    let shZ = p.z;
+    let shNx = 0;
+    let shNy = 1;
+    let shNz = 0;
+    let shScale = s;
+    let cx = 0;
+    let cy = 0;
+    let cz = p.z;
+    let ch = p.heading;
+    let cPitch = 0;
+    // Continuity anchor from previous resolved pose so nudging near bridge rims never snaps side-to-side
+    const anchorX = entry ? entry.rx : p.x;
+    const anchorY = entry ? entry.ry : p.y;
+    const hasAnchor = entry !== undefined;
+    // Subtle lateral lane offset so walking crowds spread across calle width without hanging over water (F32)
+    // NEVER lane-offset off a bridge parapet or from ground paving up onto an overhead bridge deck!
+    let maxDeckZ = this.bridgeTargetFor(p.x, p.y, p.z, passerelleDeployed);
+    const simDeck = this.hasSupportIndex ? this.deckInfoAt(p.x, p.y, maxDeckZ) : null;
+    const simSurfZ = this.hasSupportIndex ? this.surfaceAt(p.x, p.y, passerelleDeployed, maxDeckZ) : p.z;
+    const onPassRamp = passerelleDeployed && simDeck === null && this.isOnPasserellaRamp(p.x, p.y);
+    const isGroundOnlyPasserella = passerelleDeployed && p.z < 1.35 && simDeck === null && !onPassRamp;
+    let supported = !this.hasSupportIndex;
+    // Never hoist a non-passerella ground walker (p.z < 1.35) sideways onto a 1.48 m elevated passerella!
+    if (this.hasSupportIndex && isGroundOnlyPasserella && this.isOnPasserella(rx, ry, -0.26)) {
+      let bestNx = rx;
+      let bestNy = ry;
+      let bestScore = Infinity;
+      const anchorGround = hasAnchor && entry !== undefined && entry.prevRz < 1.35;
+      for (const r of [0.25, 0.50, 0.80, 1.15, 1.50, 1.90, 2.40, 3.00]) {
+        if (bestScore < 50 && r * 0.35 > bestScore) break;
+        for (let a = 0; a < 16; a += 1) {
+          const ang = (a / 16) * Math.PI * 2;
+          const nx = p.x + Math.cos(ang) * r;
+          const ny = p.y + Math.sin(ang) * r;
+          if (this.isOnPasserella(nx, ny, -0.28)) continue;
+          if (this.deckInfoAt(nx, ny, maxDeckZ) !== null) continue;
+          const crossPen =
+            anchorGround &&
+            (this.isOnPasserella((anchorX + nx) * 0.5, (anchorY + ny) * 0.5, -0.24) ||
+              this.isOnPasserella(anchorX + (nx - anchorX) * 0.25, anchorY + (ny - anchorY) * 0.25, -0.24) ||
+              this.isOnPasserella(anchorX + (nx - anchorX) * 0.75, anchorY + (ny - anchorY) * 0.75, -0.24))
+              ? 100
+              : 0;
+          const sc = (hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : r) + r * 0.35 + crossPen;
+          if (sc >= bestScore) continue;
+          if (!this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) continue;
+          bestScore = sc;
+          bestNx = nx;
+          bestNy = ny;
+        }
+      }
+      if (bestScore < Infinity) {
+        rx = bestNx;
+        ry = bestNy;
+        supported = true;
+      } else {
+        supported = false;
+      }
+    }
+    if (!supported && moving && simDeck === null) {
+      const laneOff = ((p.id % 5) - 2) * 0.34;
+      const candX = p.x + Math.sin(p.heading) * laneOff;
+      const candY = p.y - Math.cos(p.heading) * laneOff;
+      const groundWalkerPushedOntoPasserella = isGroundOnlyPasserella && this.isOnPasserella(candX, candY, -0.28);
+      const laneNearBridge = this.isNearBridge(p.x, p.y, 1.5) || this.isNearBridge(candX, candY, 1.5);
+      const laneNearPass =
+        passerelleDeployed && (this.isNearPasserella(p.x, p.y, 1.5) || this.isNearPasserella(candX, candY, 1.5));
+      if (
+        !laneNearBridge &&
+        !laneNearPass &&
+        !groundWalkerPushedOntoPasserella &&
+        this.deckInfoAt(candX, candY, maxDeckZ) === null &&
+        Math.abs(this.surfaceAt(candX, candY, passerelleDeployed, maxDeckZ) - simSurfZ) <= 0.25 &&
+        this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)
+      ) {
+        rx = candX;
+        ry = candY;
+        supported = true;
+      }
+    }
+    const chordHitsParapet = (ax: number, ay: number, bx: number, by: number): boolean => {
+      if (!this.isNearBridge(ax, ay, 1.4) && !this.isNearBridge(bx, by, 1.4)) return false;
+      const az = entry ? entry.prevRz : simSurfZ;
+      const ah = entry ? entry.prevH : p.heading;
+      for (const t of [0.25, 0.5, 0.75]) {
+        const qx = ax + (bx - ax) * t;
+        const qy = ay + (by - ay) * t;
+        const qz = az + (simSurfZ - az) * t;
+        const qh = lerpAngle(ah, p.heading, t);
+        if (this.hitsBridgeParapet(qx, qy, qz, qh, s, true, 0, 0.012)) return true;
+      }
+      return false;
+    };
+    if (!supported && !this.isModelSupported(rx, ry, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) {
+      // Nudge bridge-end/rim-edge/parapet-adjacent walkers onto the closest coherent clear deck/stone point
+      // staying in the same elevation regime (NEVER entering solid parapets or jumping across abutments, R17!).
+      const simCloseToAnchor = hasAnchor && Math.hypot(p.x - anchorX, p.y - anchorY) <= 2.0;
+      const simOnDryLand = this.isOnSolidLand(p.x, p.y);
+      const snapDeckZ = !simOnDryLand && simDeck !== null ? Infinity : maxDeckZ;
+      const snapSurfTol = !simOnDryLand ? 1.40 : 0.65;
+      let resolved = false;
+      if (this.isNearBridge(rx, ry, 1.0)) {
+        const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
+        if (bList) {
+          const hx = Math.cos(p.heading);
+          const hy = Math.sin(p.heading);
+          let bestNx = rx;
+          let bestNy = ry;
+          let bestScore = Infinity;
+          const tryCand = (cx0: number, cy0: number): void => {
+            if (Math.hypot(cx0 - p.x, cy0 - p.y) > 1.65) return;
+            if (simCloseToAnchor && Math.hypot(cx0 - anchorX, cy0 - anchorY) > 2.2) return;
+            if (simDeck === null && simOnDryLand && this.deckInfoAt(cx0, cy0, snapDeckZ) !== null) return;
+            if (Math.abs(this.surfaceAt(cx0, cy0, passerelleDeployed, snapDeckZ) - simSurfZ) > snapSurfTol) return;
+            if (!this.isModelSupported(cx0, cy0, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, snapDeckZ)) return;
+            const crossPen = hasAnchor && chordHitsParapet(anchorX, anchorY, cx0, cy0) ? 100 : 0;
+            const sc = (hasAnchor ? Math.hypot(cx0 - anchorX, cy0 - anchorY) : Math.hypot(cx0 - p.x, cy0 - p.y)) + crossPen;
+            if (sc < bestScore) {
+              bestScore = sc;
+              bestNx = cx0;
+              bestNy = cy0;
+            }
+          };
+          for (let i = 0; i < bList.length; i += 1) {
+            const br = bList[i];
+            if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
+            const invL = 1 / br.len;
+            const ux = br.dx * invL;
+            const uy = br.dy * invL;
+            const nx = -uy;
+            const ny = ux;
+            const cosA = Math.abs(hx * ux + hy * uy);
+            const sinA = Math.abs(-hx * uy + hy * ux);
+            const perpR = (this.maxBodyX * cosA + this.maxBodyZ * sinA) * s + 0.03;
+            const alongR = (this.maxBodyZ * cosA + this.maxBodyX * sinA) * s + 0.03;
+            const proj = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
+            const sPerp = (-(rx - br.x0) * br.dy + (ry - br.y0) * br.dx) * invL;
+            const sgn = sPerp >= 0 ? 1 : -1;
+            const targetIn = Math.max(0, br.innerHW - perpR);
+            const deltaIn = sgn * targetIn - sPerp;
+            const inX = rx + nx * deltaIn;
+            const inY = ry + ny * deltaIn;
+            tryCand(inX, inY);
+            if (!simOnDryLand) {
+              if (proj < alongR + 0.05) {
+                const shift = alongR + 0.05 - proj;
+                tryCand(inX + ux * shift, inY + uy * shift);
+              }
+              if (proj > br.len - alongR - 0.05) {
+                const shift = br.len - alongR - 0.05 - proj;
+                tryCand(inX + ux * shift, inY + uy * shift);
+              }
+            }
+            if (simDeck === null) {
+              const targetOut = br.outerHW + perpR;
+              const deltaOut = sgn * targetOut - sPerp;
+              tryCand(rx + nx * deltaOut, ry + ny * deltaOut);
+              // Prefer lateral deflection out of parapet line over backing straight in front of the parapet end post
+              if (bestScore === Infinity) {
+                if (proj < 1.8) {
+                  const shift = -alongR - proj;
+                  tryCand(rx + ux * shift, ry + uy * shift);
+                }
+                if (proj > br.len - 1.8) {
+                  const shift = br.len + alongR - proj;
+                  tryCand(rx + ux * shift, ry + uy * shift);
+                }
+              }
+            }
+          }
+          if (bestScore < Infinity) {
+            rx = bestNx;
+            ry = bestNy;
+            resolved = true;
+          }
+        }
+      }
+      if (!resolved) {
+        let bestLooseNx = rx;
+        let bestLooseNy = ry;
+        let bestLooseScore = Infinity;
+        for (const r of [0.16, 0.32, 0.50, 0.72, 1.0, 1.35]) {
+          let bestNx = rx;
+          let bestNy = ry;
+          let bestScore = Infinity;
+          for (let a = 0; a < 16; a += 1) {
+            const ang = (a / 16) * Math.PI * 2;
+            const nx = p.x + Math.cos(ang) * r;
+            const ny = p.y + Math.sin(ang) * r;
+            const dAnchor = hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : a;
+            if (simCloseToAnchor && dAnchor > 2.2) continue;
+            if (bestScore < 50 && dAnchor >= bestScore) continue;
+            if (!this.isSupportedPoint(nx, ny)) continue;
+            if (simDeck === null && simOnDryLand && this.deckInfoAt(nx, ny, snapDeckZ) !== null) continue;
+            if (Math.abs(this.surfaceAt(nx, ny, passerelleDeployed, snapDeckZ) - simSurfZ) > snapSurfTol) continue;
+            // Single-pass loose->tight check: never re-test failed points for a second spread value (R22)
+            if (!this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.18, 0, snapDeckZ)) {
+              continue;
+            }
+            const crossPen = hasAnchor && chordHitsParapet(anchorX, anchorY, nx, ny) ? 100 : 0;
+            const sc = dAnchor + crossPen;
+            if (sc < bestLooseScore) {
+              bestLooseScore = sc;
+              bestLooseNx = nx;
+              bestLooseNy = ny;
+            }
+            if (sc < bestScore && this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, snapDeckZ)) {
+              bestScore = sc;
+              bestNx = nx;
+              bestNy = ny;
+            }
+          }
+          if (bestScore < Infinity) {
+            rx = bestNx;
+            ry = bestNy;
+            resolved = true;
+            break;
+          }
+        }
+        if (!resolved && bestLooseScore < Infinity) {
+          rx = bestLooseNx;
+          ry = bestLooseNy;
+        }
+      }
+    }
+    // If a ground/fondamenta pedestrian's step chord from `anchor` cuts diagonally across a bridge parapet end post
+    // (e.g. a fondamenta walker grazing `proj in [0, 0.5]`), step cleanly past the bridge end if dry stone is within <= 1.25 m.
+    // Never apply this ground-deflection kick to a pedestrian already walking on the bridge deck (`simDeck !== null`).
+    if (hasAnchor && simDeck === null && chordHitsParapet(anchorX, anchorY, rx, ry) && Math.hypot(rx - anchorX, ry - anchorY) <= 2.2) {
+      const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
+      if (bList) {
+        const hx = Math.cos(p.heading);
+        const hy = Math.sin(p.heading);
+        let bestNx = rx;
+        let bestNy = ry;
+        let bestScore = Infinity;
+        for (let i = 0; i < bList.length; i += 1) {
+          const br = bList[i];
+          if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
+          const invL = 1 / br.len;
+          const ux = br.dx * invL;
+          const uy = br.dy * invL;
+          const cosA = Math.abs(hx * ux + hy * uy);
+          const sinA = Math.abs(-hx * uy + hy * ux);
+          const alongR = (this.maxBodyZ * cosA + this.maxBodyX * sinA) * s + 0.04;
+          const proj = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
+          const shifts: number[] = [];
+          if (proj < 0.85) shifts.push(-alongR - proj, -alongR - 0.18 - proj, -alongR - 0.36 - proj);
+          if (proj > br.len - 0.85) shifts.push(br.len + alongR - proj, br.len + alongR + 0.18 - proj, br.len + alongR + 0.36 - proj);
+          for (const sh of shifts) {
+            if (Math.abs(sh) > 1.25) continue;
+            const cx0 = rx + ux * sh;
+            const cy0 = ry + uy * sh;
+            if (Math.hypot(cx0 - anchorX, cy0 - anchorY) > 2.2) continue;
+            if (Math.abs(this.surfaceAt(cx0, cy0, passerelleDeployed, -1e9) - entry!.prevRz) > 0.65) continue;
+            if (!this.isModelSupported(cx0, cy0, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, -1e9)) continue;
+            const sc = Math.hypot(cx0 - p.x, cy0 - p.y) + (chordHitsParapet(anchorX, anchorY, cx0, cy0) ? 0.4 : 0);
+            if (sc < bestScore) {
+              bestScore = sc;
+              bestNx = cx0;
+              bestNy = cy0;
+            }
+          }
+        }
+        if (bestScore < Infinity) {
+          rx = bestNx;
+          ry = bestNy;
+          maxDeckZ = -1e9;
+        }
+      }
+    }
+    // Ground height STRICTLY from bottom-most sole vertices (never shin vertices!) so soles sit 0.000 m on rendered surface (F32)
+    rz = this.surfaceZForModel(rx, ry, p.heading, s, this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts, p.z, passerelleDeployed, 0, maxDeckZ);
+    shZ = this.surfaceAt(rx, ry, passerelleDeployed, maxDeckZ);
+    const norm = this.surfaceNormalAt(rx, ry, passerelleDeployed, maxDeckZ);
+    const fitted = this.fitShadowPose(rx, ry, shZ, norm[0], norm[1], norm[2], s, passerelleDeployed, maxDeckZ);
+    shScale = fitted.shScale;
+    shNx = fitted.shNx;
+    shNy = fitted.shNy;
+    shNz = fitted.shNz;
+    cz = rz;
+    if (wantsCart) {
+      const cs = 1.2;
+      cx = rx + Math.cos(p.heading) * 1.15;
+      cy = ry + Math.sin(p.heading) * 1.15;
+      ch = p.heading;
+      cPitch = 0;
+      if (!this.hasSupportIndex || this.tryCartPose(cx, cy, ch, 0.10, passerelleDeployed)) {
+        cPitch = this.hasSupportIndex ? this.cartTryPitch : 0;
+      } else {
+        // Same candidates in the same order for both spreads. A candidate the 0.10 m pass rejected for a reason
+        // that does not involve the spread limit is skipped in the 0.16 m pass: it would be rejected again.
+        const cosH = Math.cos(p.heading);
+        const sinH = Math.sin(p.heading);
+        const dead = this.cartDead;
+        cartSearch: for (let si = 0; si < 2; si += 1) {
+          const spread = si === 0 ? 0.10 : 0.16;
+          let ci = 0;
+          for (let ai = 0; ai < CART_AHEAD.length; ai += 1) {
+            const tx = rx + cosH * CART_AHEAD[ai];
+            const ty = ry + sinH * CART_AHEAD[ai];
+            for (let hi = 0; hi < 4; hi += 1, ci += 1) {
+              if (si === 1 && dead[ci] === 1) continue;
+              const hCand =
+                hi === 0 ? p.heading : hi === 1 ? p.heading + Math.PI * 0.5 : hi === 2 ? p.heading + Math.PI * 0.25 : p.heading - Math.PI * 0.25;
+              if (this.tryCartPose(tx, ty, hCand, spread, passerelleDeployed)) {
+                cx = tx;
+                cy = ty;
+                ch = hCand;
+                cPitch = this.cartTryPitch;
+                break cartSearch;
+              }
+              if (si === 0) dead[ci] = this.cartTrySpreadDep ? 0 : 1;
+            }
+          }
+          for (let ri = 0; ri < CART_RING_R.length; ri += 1) {
+            const r = CART_RING_R[ri];
+            for (let a = 0; a < 16; a += 1) {
+              const tx = rx + COS16[a] * r;
+              const ty = ry + SIN16[a] * r;
+              for (let hi = 0; hi < 4; hi += 1, ci += 1) {
+                if (si === 1 && dead[ci] === 1) continue;
+                const hCand =
+                  hi === 0 ? p.heading : hi === 1 ? p.heading + Math.PI * 0.5 : hi === 2 ? p.heading + Math.PI * 0.25 : p.heading - Math.PI * 0.25;
+                if (this.tryCartPose(tx, ty, hCand, spread, passerelleDeployed)) {
+                  cx = tx;
+                  cy = ty;
+                  ch = hCand;
+                  cPitch = this.cartTryPitch;
+                  break cartSearch;
+                }
+                if (si === 0) dead[ci] = this.cartTrySpreadDep ? 0 : 1;
+              }
+            }
+          }
+        }
+      }
+      cz = this.surfaceZForModel(cx, cy, ch, cs, this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts, rz, passerelleDeployed, cPitch);
+    }
+    const onElevated =
+      this.hasSupportIndex &&
+      (this.deckInfoAt(rx, ry, maxDeckZ) !== null ||
+        fitted.shScale < s * 0.99 ||
+        this.isNearBridge(rx, ry, 1.6) ||
+        this.isNearGroundStep(rx, ry, shZ) ||
+        (passerelleDeployed && this.isNearPasserella(rx, ry, 1.6)));
+    // Verify EVERY actual GPU-swung sole vertex stays flush on the same timber passerella, sloped bridge,
+    // or canal-edge paving using actual grounded height `rz` (never center `shZ`!) so soles NEVER overhang (F32)!
+    const gaitScale = moving ? this.maxGaitScaleAt(rx, ry, p.heading, s, rz, passerelleDeployed, maxDeckZ) : 1.0;
+    let interpMode: 'linear' | 'surface' | 'ramp' | 'curve' | 'hold' = 'linear';
+    let curveMidX = rx;
+    let curveMidY = ry;
+    let zK1 = rz;
+    let zK2 = rz;
+    let zK3 = rz;
+    let bridgeStep: -2 | -1 | 0 | 1 | 2 = 0;
+    let stepT = 0;
+    let stepZ = rz;
+    let bsUEdge = 0;
+    let bsZLo = rz;
+    let bsZHi = rz;
+    let bsTimes: number[] | null = null;
+    const tryCornerCurve = (
+      ax: number,
+      ay: number,
+      bx: number,
+      by: number,
+      avoidPass = false,
+      zA = rz,
+      zB = rz,
+      hA = p.heading,
+      hB = p.heading,
+    ): boolean => {
+      const dx = bx - ax;
+      const dy = by - ay;
+      const len = Math.hypot(dx, dy);
+      if (len < 0.05 || len > 3.0) return false;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const mx0 = (ax + bx) * 0.5;
+      const my0 = (ay + by) * 0.5;
+      const okPt = (qx: number, qy: number, t: number): boolean => {
+        if (!this.isSupportedPoint(qx, qy)) return false;
+        if (avoidPass && this.isOnPasserella(qx, qy, -0.22)) return false;
+        if (this.isNearBridge(qx, qy, 1.0)) {
+          const chordZ = zA + (zB - zA) * t;
+          const qh = lerpAngle(hA, hB, t);
+          const qz = this.bridgeDeckFloorZ(qx, qy, chordZ, qh, s, 0);
+          if (qz > chordZ + 0.18) return false;
+          if (this.hitsBridgeParapet(qx, qy, qz, qh, s, true, 0, 0.014)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      let bestCmx = 0;
+      let bestCmy = 0;
+      let bestMax4 = Infinity;
+      const testControl = (cxM: number, cyM: number, checkQuad = true): boolean => {
+        // Ensure no 0.1 s sub-step exceeds smooth walking pace (<= 0.46 m), and pick the smallest quarter-step!
+        let px = ax;
+        let py = ay;
+        const maxStep10 = 0.46;
+        for (let q = 1; q <= 10; q += 1) {
+          const t = q * 0.1;
+          const u1 = 1 - t;
+          const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
+          const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
+          if (Math.hypot(qx - px, qy - py) > maxStep10) return false;
+          px = qx;
+          py = qy;
+        }
+        px = ax;
+        py = ay;
+        let max4 = 0;
+        const maxStep4 = len * 0.45 + 0.095;
+        for (let q = 1; q <= 4; q += 1) {
+          const t = q * 0.25;
+          const u1 = 1 - t;
+          const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
+          const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
+          const d4 = Math.hypot(qx - px, qy - py);
+          if (d4 > max4) max4 = d4;
+          px = qx;
+          py = qy;
+        }
+        if (checkQuad && max4 > maxStep4) return false;
+        if (max4 >= bestMax4) return false;
+        // Validate coarse points (0.5, 0.25, 0.75, eighths) FIRST so invalid control points reject in 1 call (R22),
+        // then verify all remaining dense 1/32 points strictly along q(t) (catches alpha = 0.033!).
+        for (const k of [16, 8, 24, 4, 12, 20, 28]) {
+          const t = k / 32;
+          const u1 = 1 - t;
+          const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
+          const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
+          if (!okPt(qx, qy, t)) return false;
+        }
+        for (let k = 1; k <= 31; k += 1) {
+          if ((k & 3) === 0) continue;
+          const t = k / 32;
+          const u1 = 1 - t;
+          const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
+          const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
+          if (!okPt(qx, qy, t)) return false;
+        }
+        bestMax4 = max4;
+        bestCmx = cxM;
+        bestCmy = cyM;
+        return true;
+      };
+      for (const checkQuad of [true, false]) {
+        for (const off of [0.22, -0.22, 0.45, -0.45, 0.72, -0.72, 1.05, -1.05, 1.45, -1.45, 1.85, -1.85]) {
+          if (testControl(mx0 + nx * off, my0 + ny * off, checkQuad) && checkQuad) {
+            curveMidX = bestCmx;
+            curveMidY = bestCmy;
+            return true;
+          }
+        }
+        // Explicitly try asymmetric L-corner control points around a nearby bridge abutment end post
+        // (handles walkers entering/exiting beside `proj = 0` or `len` where the post sits near A or B, R17!)
+        if (this.isNearBridge(mx0, my0, 1.8)) {
+          const bList = this.bridgeGrid.get(cellKey(Math.floor(mx0 / STRUCT_CELL), Math.floor(my0 / STRUCT_CELL)));
+          if (bList) {
+            for (let i = 0; i < bList.length; i += 1) {
+              const br = bList[i];
+              if (mx0 < br.minX || mx0 > br.maxX || my0 < br.minY || my0 > br.maxY) continue;
+              const invL = 1 / br.len;
+              const ux = br.dx * invL;
+              const uy = br.dy * invL;
+              const bnx = -uy;
+              const bny = ux;
+              const prA = ((ax - br.x0) * br.dx + (ay - br.y0) * br.dy) * invL;
+              const prB = ((bx - br.x0) * br.dx + (by - br.y0) * br.dy) * invL;
+              const prM = (prA + prB) * 0.5;
+              const peM = (-(mx0 - br.x0) * br.dy + (my0 - br.y0) * br.dx) * invL;
+              const sgn = peM >= 0 ? 1 : -1;
+              const nearZero = prM < br.len * 0.5;
+              const prOut = nearZero ? Math.min(prA, prB, -0.20) : Math.max(prA, prB, br.len + 0.20);
+              const pTargets = [
+                prM,
+                prA * 0.75 + prB * 0.25,
+                prA * 0.25 + prB * 0.75,
+                prA * 0.88 + prB * 0.12,
+                prA * 0.12 + prB * 0.88,
+                prA,
+                prB,
+                prOut,
+                nearZero ? prOut - 0.35 : prOut + 0.35,
+              ];
+              const peTargets = [
+                sgn * Math.max(0, br.innerHW - 0.55),
+                sgn * Math.max(0, br.innerHW - 0.95),
+                sgn * Math.max(0, br.innerHW - 1.15),
+                sgn * Math.max(0, br.innerHW - 1.32),
+                sgn * (br.outerHW + 0.45),
+                sgn * (br.outerHW + 0.95),
+                sgn * (br.outerHW + 1.15),
+                sgn * (br.outerHW + 1.40),
+                0,
+              ];
+              for (const pTarget of pTargets) {
+                for (const peTarget of peTargets) {
+                  const wx = br.x0 + ux * pTarget + bnx * peTarget;
+                  const wy = br.y0 + uy * pTarget + bny * peTarget;
+                  if (testControl(wx, wy, checkQuad) && checkQuad) {
+                    curveMidX = bestCmx;
+                    curveMidY = bestCmy;
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (bestMax4 < Infinity) {
+          curveMidX = bestCmx;
+          curveMidY = bestCmy;
+          return true;
+        }
+      }
+      return false;
+    };
+    if (entry && entry.hasPrev) {
+      const sd = Math.hypot(rx - entry.prevRx, ry - entry.prevRy);
+      if (!onElevated && !entry.prevOnElevated) {
+        const midX = (entry.prevRx + rx) * 0.5;
+        const midY = (entry.prevRy + ry) * 0.5;
+        const midClear =
+          !this.hasSupportIndex ||
+          (this.isSupportedPoint(midX, midY) &&
+            !this.hitsBridgeParapet(midX, midY, (entry.prevRz + rz) * 0.5, lerpAngle(entry.prevH, p.heading, 0.5), s, true, 0, 0.012));
+        if (midClear) {
+          interpMode = 'linear';
+        } else if (tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, false, entry.prevRz, rz, entry.prevH, p.heading)) {
+          interpMode = 'curve';
+        } else {
+          interpMode = 'hold';
+        }
+      } else if (sd > 0.0002 && sd <= 4.5) {
+        // Precompute exact 5-knot piecewise-linear height spline (t = 0, 0.25, 0.50, 0.75, 1.0) once per 1 Hz tick!
+        // Guarantees Lipschitz continuity down to microsecond sub-frame spacing with zero threshold jumps (Round 13)!
+        const sameRegime = (entry.prevTargetZ < -1e6) === (maxDeckZ < -1e6);
+        const soleList = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
+        let allSup = true;
+        let smoothSurf = sameRegime;
+        let prevSampleZ = entry.prevRz;
+        const nearBrChord =
+          this.hasSupportIndex &&
+          (this.isNearBridge(entry.prevRx, entry.prevRy, 2.5) || this.isNearBridge(rx, ry, 2.5));
+        const knotZ = [entry.prevRz, entry.prevRz, entry.prevRz, entry.prevRz];
+        for (let k = 1; k <= 15; k += 1) {
+          const t = k / 16;
+          const sx = entry.prevRx + (rx - entry.prevRx) * t;
+          const sy = entry.prevRy + (ry - entry.prevRy) * t;
+          const sh = lerpAngle(entry.prevH, p.heading, t);
+          const chordZ = entry.prevRz + (rz - entry.prevRz) * t;
+          if (this.hasSupportIndex && !this.isSupportedPoint(sx, sy)) {
+            allSup = false;
+            smoothSurf = false;
+            break;
+          }
+          const nearBrK = nearBrChord && this.isNearBridge(sx, sy, 1.0);
+          let checkedParapetK = false;
+          if (smoothSurf && (k & 1) === 0) {
+            const iSimZ = entry.prevPz + (p.z - entry.prevPz) * t;
+            const iMaxDeckZ = nearBrK ? this.bridgeTargetFor(sx, sy, iSimZ, passerelleDeployed) : maxDeckZ;
+            if ((iMaxDeckZ < -1e6) !== (maxDeckZ < -1e6)) {
+              smoothSurf = false;
+            } else {
+              const passOk =
+                !(passerelleDeployed && this.isNearPasserella(sx, sy, 1.5) && (!nearBrK || this.deckInfoAt(sx, sy, iMaxDeckZ) === null)) ||
+                this.isModelSupported(sx, sy, sh, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, iMaxDeckZ);
+              if (!passOk) {
+                smoothSurf = false;
+              } else {
+                const sz = this.surfaceZForModel(sx, sy, sh, s, soleList, chordZ, passerelleDeployed, 0, iMaxDeckZ);
+                if (nearBrK) {
+                  checkedParapetK = true;
+                  if (this.hitsBridgeParapet(sx, sy, this.minBridgeClearZ(sx, sy, sz, sh, s), sh, s, true, 0, 0.015)) {
+                    allSup = false;
+                    smoothSurf = false;
+                    break;
+                  }
+                }
+                const onRamp = passerelleDeployed && this.isOnPasserellaRamp(sx, sy);
+                if (Math.abs(sz - prevSampleZ) > (onRamp ? 0.18 : 0.14) || (!onRamp && Math.abs(sz - chordZ) > 0.12)) {
+                  smoothSurf = false;
+                }
+                prevSampleZ = sz;
+                if (k === 4) knotZ[1] = sz;
+                else if (k === 8) knotZ[2] = sz;
+                else if (k === 12) knotZ[3] = sz;
+              }
+            }
+          }
+          if (
+            nearBrK &&
+            !checkedParapetK &&
+            this.hitsBridgeParapet(sx, sy, this.minBridgeClearZ(sx, sy, chordZ, sh, s), sh, s, true, 0, 0.015)
+          ) {
+            allSup = false;
+            smoothSurf = false;
+            break;
+          }
+        }
+        if (smoothSurf && Math.abs(rz - prevSampleZ) > 0.14) smoothSurf = false;
+        if (smoothSurf) {
+          zK1 = knotZ[1];
+          zK2 = knotZ[2];
+          zK3 = knotZ[3];
+          interpMode = 'surface';
+          if (this.isNearBridge(entry.prevRx, entry.prevRy, 2.2) || this.isNearBridge(rx, ry, 2.2)) {
+            const knots = [entry.prevRz, zK1, zK2, zK3, rz];
+            for (let ki = 1; ki <= 3; ki += 1) {
+              const t = ki * 0.25;
+              const qx = entry.prevRx + (rx - entry.prevRx) * t;
+              const qy = entry.prevRy + (ry - entry.prevRy) * t;
+              const qh = lerpAngle(entry.prevH, p.heading, t);
+              const cZ = this.minBridgeClearZ(qx, qy, knots[ki], qh, s);
+              if (cZ > knots[ki]) knots[ki] = cZ;
+            }
+            const surfK1 = this.surfaceAt(entry.prevRx + (rx - entry.prevRx) * 0.25, entry.prevRy + (ry - entry.prevRy) * 0.25, passerelleDeployed, Infinity);
+            for (const u of [0.03, 0.06, 0.12, 0.18]) {
+              const qx = entry.prevRx + (rx - entry.prevRx) * u;
+              const qy = entry.prevRy + (ry - entry.prevRy) * u;
+              const qh = lerpAngle(entry.prevH, p.heading, u);
+              const baseL = entry.prevRz + (knots[1] - entry.prevRz) * (u * 4);
+              const cZ = this.bridgeDeckFloorZ(qx, qy, baseL, qh, s, 0.30, undefined, true);
+              if (cZ > baseL) {
+                const need = entry.prevRz + (cZ - entry.prevRz) / (u * 4);
+                if (need > knots[1] && need <= Math.min(cZ + 0.18, surfK1 + 0.22)) knots[1] = need;
+              }
+            }
+            const surfK3 = this.surfaceAt(entry.prevRx + (rx - entry.prevRx) * 0.75, entry.prevRy + (ry - entry.prevRy) * 0.75, passerelleDeployed, Infinity);
+            for (const u of [0.82, 0.88, 0.94, 0.97]) {
+              const qx = entry.prevRx + (rx - entry.prevRx) * u;
+              const qy = entry.prevRy + (ry - entry.prevRy) * u;
+              const qh = lerpAngle(entry.prevH, p.heading, u);
+              const w3 = (1 - u) * 4;
+              const baseR = rz + (knots[3] - rz) * w3;
+              const cZ = this.bridgeDeckFloorZ(qx, qy, baseR, qh, s, 0.30, undefined, true);
+              if (cZ > baseR) {
+                const need = rz + (cZ - rz) / w3;
+                if (need > knots[3] && need <= Math.min(cZ + 0.18, surfK3 + 0.22)) knots[3] = need;
+              }
+            }
+            const maxSegDz = 2.12 * 0.25 * stepDt;
+            knots[0] = entry.prevRz;
+            knots[4] = rz;
+            for (let ki = 1; ki <= 3; ki += 1) {
+              if (knots[ki] > knots[ki - 1] + maxSegDz) knots[ki] = knots[ki - 1] + maxSegDz;
+            }
+            for (let ki = 3; ki >= 1; ki -= 1) {
+              if (knots[ki] > knots[ki + 1] + maxSegDz) knots[ki] = knots[ki + 1] + maxSegDz;
+            }
+            zK1 = knots[1];
+            zK2 = knots[2];
+            zK3 = knots[3];
+          }
+        } else {
+          zK1 = entry.prevRz + (rz - entry.prevRz) * 0.25;
+          zK2 = entry.prevRz + (rz - entry.prevRz) * 0.50;
+          zK3 = entry.prevRz + (rz - entry.prevRz) * 0.75;
+          const bothGroundNearPass = passerelleDeployed && entry.prevRz < 1.35 && rz < 1.35;
+          const chordCrossesPass =
+            bothGroundNearPass &&
+            (this.isOnPasserella((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5, -0.24) ||
+              this.passerellaZAt(entry.prevRx + (rx - entry.prevRx) * 0.25, entry.prevRy + (ry - entry.prevRy) * 0.25, -0.24) >= 1.44 ||
+              this.passerellaZAt(entry.prevRx + (rx - entry.prevRx) * 0.75, entry.prevRy + (ry - entry.prevRy) * 0.75, -0.24) >= 1.44);
+          if (bothGroundNearPass && (isGroundOnlyPasserella || chordCrossesPass) && tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, true, entry.prevRz, rz, entry.prevH, p.heading)) {
+            interpMode = 'curve';
+          } else if (chordCrossesPass) {
+            interpMode = 'hold';
+          } else {
+            interpMode = allSup
+              ? 'ramp'
+              : tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, false, entry.prevRz, rz, entry.prevH, p.heading)
+                ? 'curve'
+                : 'hold';
+          }
+          // Lift the 5-knot ramp/curve height spline cleanly above any bridge deck slab crossed mid-tick
+          // so 60 Hz feet never sink into stone abutments/steps (R18).
+          const nearBridgeStep = this.isNearBridge(entry.prevRx, entry.prevRy, 2.2) || this.isNearBridge(rx, ry, 2.2);
+          if ((interpMode === 'ramp' || interpMode === 'curve') && nearBridgeStep) {
+            const prevE = entry;
+            const sampleXYH = (u: number): [number, number, number] => {
+              if (interpMode === 'curve') {
+                const u1 = 1 - u;
+                return [
+                  u1 * u1 * prevE.prevRx + 2 * u1 * u * curveMidX + u * u * rx,
+                  u1 * u1 * prevE.prevRy + 2 * u1 * u * curveMidY + u * u * ry,
+                  lerpAngle(prevE.prevH, p.heading, u),
+                ];
+              }
+              return [
+                prevE.prevRx + (rx - prevE.prevRx) * u,
+                prevE.prevRy + (ry - prevE.prevRy) * u,
+                lerpAngle(prevE.prevH, p.heading, u),
+              ];
+            };
+            const prevOffBridge = this.deckInfoAt(entry.prevRx, entry.prevRy, entry.prevTargetZ) === null;
+            const curOffBridge = this.deckInfoAt(rx, ry, maxDeckZ) === null;
+            const onPassTransition =
+              passerelleDeployed &&
+              (this.isOnPasserella(entry.prevRx, entry.prevRy) || this.isOnPasserella(rx, ry));
+            if (prevOffBridge !== curOffBridge && !onPassTransition) {
+              // Exact 3-phase bridge-abutment step (R20): walk flat on paving up to exact stone step `uEdge`,
+              // step smoothly up/down the 25 cm bottom stair right at `uEdge` (<= 1.75 m/s, <= 0.25 m above paving),
+              // then follow bridge arch continuously with zero floating, zero slab clips, and C0 continuity (< 0.01 mm/us)!
+              const fNoRamp = (u: number): number => {
+                const [qx, qy, qh] = sampleXYH(u);
+                const linRef = prevE.prevRz + (rz - prevE.prevRz) * u;
+                return this.bridgeDeckFloorZ(qx, qy, groundZ(qx, qy), qh, s, 0, undefined, false, linRef);
+              };
+              const onAnyU = (u: number): boolean => {
+                const [qx, qy] = sampleXYH(u);
+                return fNoRamp(u) > groundZ(qx, qy) + 0.01;
+              };
+              const onShoeU = (u: number): boolean => {
+                const [qx, qy] = sampleXYH(u);
+                return fNoRamp(u) > groundZ(qx, qy) + 0.20;
+              };
+              const f0 = fNoRamp(0);
+              const f1 = fNoRamp(1);
+              zK1 = entry.prevRz - f0;
+              zK2 = rz - f1;
+              if (prevOffBridge) {
+                bridgeStep = 2;
+                let lo = 0;
+                let hi = 1;
+                if (onAnyU(0)) {
+                  lo = 0;
+                  hi = 0;
+                } else {
+                  for (let it = 0; it < 12; it += 1) {
+                    const mid = 0.5 * (lo + hi);
+                    if (onAnyU(mid)) hi = mid;
+                    else lo = mid;
+                  }
+                }
+                bsUEdge = lo;
+                let sLo = bsUEdge;
+                let sHi = 1;
+                if (!onShoeU(1)) {
+                  sHi = hi;
+                } else {
+                  for (let it = 0; it < 12; it += 1) {
+                    const mid = 0.5 * (sLo + sHi);
+                    if (onShoeU(mid)) sHi = mid;
+                    else sLo = mid;
+                  }
+                }
+                const uEdgeHi = bsUEdge;
+                bsZLo = fNoRamp(bsUEdge);
+                bsZHi = Math.max(fNoRamp(hi), fNoRamp(sHi));
+                const fBridgeU = (u: number): number => Math.max(bsZHi, fNoRamp(u));
+                const stepRise = Math.max(0, bsZHi - bsZLo);
+                const spanU = 1 - uEdgeHi;
+                const qf: number[] = [bsZHi];
+                for (let qi = 1; qi < 16; qi += 1) qf.push(fBridgeU(uEdgeHi + (spanU * qi) / 16));
+                qf.push(Math.max(bsZHi, f1));
+                const effSd =
+                  interpMode === 'curve'
+                    ? Math.hypot(curveMidX - entry.prevRx, curveMidY - entry.prevRy) + Math.hypot(rx - curveMidX, ry - curveMidY)
+                    : sd;
+                const totalVert = Math.abs(rz - entry.prevRz);
+                const baseCap =
+                  (interpMode === 'curve' ? 2.45 : 2.50) +
+                  Math.min(interpMode === 'curve' ? 1.85 : 2.35, Math.max(0, totalVert - 0.85) * 3.0);
+                const hCap = Math.max(baseCap, effSd * 1.35);
+                const mPre = bsUEdge > 1e-4 ? (bsUEdge * effSd) / hCap : 0;
+                const mE = (spanU * effSd) / (16 * hCap);
+                const dzs: number[] = [];
+                for (let qi = 0; qi < 16; qi += 1) dzs.push(Math.abs(qf[qi + 1] - qf[qi]));
+                const stepD = stepRise > 0.0005 ? stepRise : 0;
+                const budget = Math.max(16 * mE + 0.02, 1 - mPre);
+                let vLo = 0.05;
+                let vHi = 8.0;
+                for (let wi = 0; wi < 14; wi += 1) {
+                  const vm = 0.5 * (vLo + vHi);
+                  let sumT = stepD > 0 ? Math.min(0.28, stepD / vm) : 0;
+                  for (let qi = 0; qi < 16; qi += 1) sumT += Math.max(mE, dzs[qi] / vm);
+                  if (sumT > budget) vLo = vm;
+                  else vHi = vm;
+                }
+                const tsF = stepD > 0 ? Math.min(0.28, stepD / vHi) : 0;
+                const segT: number[] = [];
+                let sumSeg = 0;
+                for (let qi = 0; qi < 16; qi += 1) {
+                  const ti = Math.max(mE, dzs[qi] / vHi);
+                  segT.push(ti);
+                  sumSeg += ti;
+                }
+                const qScale = budget / Math.max(1e-6, tsF + sumSeg);
+                const stepCap = stepD > 0 ? Math.min(budget * 0.5, Math.max(0.235, stepD / 1.95)) : 0;
+                const stepActual = Math.min(stepCap, tsF * qScale);
+                const segScale = (budget - stepActual) / Math.max(1e-6, sumSeg);
+                bsTimes = [mPre, mPre + stepActual];
+                let acc = bsTimes[1];
+                for (let qi = 0; qi < 16; qi += 1) {
+                  acc += segT[qi] * segScale;
+                  bsTimes.push(qi === 15 ? 1 : acc);
+                }
+                stepT = uEdgeHi;
+              } else {
+                bridgeStep = -2;
+                let lo = 0;
+                let hi = 1;
+                if (onAnyU(1)) {
+                  lo = 1;
+                  hi = 1;
+                } else {
+                  for (let it = 0; it < 12; it += 1) {
+                    const mid = 0.5 * (lo + hi);
+                    if (onAnyU(mid)) lo = mid;
+                    else hi = mid;
+                  }
+                }
+                bsUEdge = hi;
+                let sLo = 0;
+                let sHi = bsUEdge;
+                if (!onShoeU(0)) {
+                  sLo = lo;
+                } else {
+                  for (let it = 0; it < 12; it += 1) {
+                    const mid = 0.5 * (sLo + sHi);
+                    if (onShoeU(mid)) sLo = mid;
+                    else sHi = mid;
+                  }
+                }
+                const uEdgeHi = bsUEdge;
+                bsZHi = Math.max(fNoRamp(lo), fNoRamp(sLo));
+                bsZLo = fNoRamp(bsUEdge);
+                const fBridgeU = (u: number): number => Math.max(bsZHi, fNoRamp(u));
+                const stepDrop = Math.max(0, bsZHi - bsZLo);
+                const qf: number[] = [Math.max(bsZHi, f0)];
+                for (let qi = 1; qi < 16; qi += 1) qf.push(fBridgeU((uEdgeHi * qi) / 16));
+                qf.push(bsZHi);
+                const effSd =
+                  interpMode === 'curve'
+                    ? Math.hypot(curveMidX - entry.prevRx, curveMidY - entry.prevRy) + Math.hypot(rx - curveMidX, ry - curveMidY)
+                    : sd;
+                const totalVert = Math.abs(rz - entry.prevRz);
+                const baseCap =
+                  (interpMode === 'curve' ? 2.45 : 2.50) +
+                  Math.min(interpMode === 'curve' ? 1.85 : 2.35, Math.max(0, totalVert - 0.85) * 3.0);
+                const hCap = Math.max(baseCap, effSd * 1.35);
+                const mPost = bsUEdge < 0.9999 ? ((1 - bsUEdge) * effSd) / hCap : 0;
+                const mE = (uEdgeHi * effSd) / (16 * hCap);
+                const dzs: number[] = [];
+                for (let qi = 0; qi < 16; qi += 1) dzs.push(Math.abs(qf[qi + 1] - qf[qi]));
+                const stepD = stepDrop > 0.0005 ? stepDrop : 0;
+                const budget = Math.max(16 * mE + 0.02, 1 - mPost);
+                let vLo = 0.05;
+                let vHi = 8.0;
+                for (let wi = 0; wi < 14; wi += 1) {
+                  const vm = 0.5 * (vLo + vHi);
+                  let sumT = stepD > 0 ? Math.min(0.28, stepD / vm) : 0;
+                  for (let qi = 0; qi < 16; qi += 1) sumT += Math.max(mE, dzs[qi] / vm);
+                  if (sumT > budget) vLo = vm;
+                  else vHi = vm;
+                }
+                const tsF = stepD > 0 ? Math.min(0.28, stepD / vHi) : 0;
+                const segT: number[] = [];
+                let sumSeg = 0;
+                for (let qi = 0; qi < 16; qi += 1) {
+                  const ti = Math.max(mE, dzs[qi] / vHi);
+                  segT.push(ti);
+                  sumSeg += ti;
+                }
+                const qScale = budget / Math.max(1e-6, tsF + sumSeg);
+                const stepCap = stepD > 0 ? Math.min(budget * 0.5, Math.max(0.235, stepD / 1.95)) : 0;
+                const stepActual = Math.min(stepCap, tsF * qScale);
+                const segScale = (budget - stepActual) / Math.max(1e-6, sumSeg);
+                bsTimes = [];
+                let acc = 0;
+                for (let qi = 0; qi < 16; qi += 1) {
+                  acc += segT[qi] * segScale;
+                  bsTimes.push(acc);
+                }
+                bsTimes.push(acc + stepActual);
+                stepT = uEdgeHi;
+              }
+            } else {
+              const zStart = entry.prevRz;
+              const zEnd = rz;
+              const knotGaitAmp = Math.max(0.30, moving ? Math.min(1, p.speedMs / 1.25) * gaitScale : 0.30);
+              const knots = [zStart, zStart, zStart, zStart, zEnd];
+              const knotSurf = [zStart, zStart, zStart, zStart, zEnd];
+              for (let ki = 1; ki <= 3; ki += 1) {
+                const uC = ki * 0.25;
+                const [qxC, qyC, qhC] = sampleXYH(uC);
+                const qDeckTgt = this.bridgeTargetFor(qxC, qyC, entry.prevPz + (p.z - entry.prevPz) * uC, passerelleDeployed);
+                const surfC = this.surfaceAt(qxC, qyC, passerelleDeployed, qDeckTgt);
+                knotSurf[ki] = surfC;
+                const linZ = zStart + (zEnd - zStart) * uC;
+                let req = Math.max(linZ, surfC <= Math.max(zStart, zEnd) + 0.20 ? surfC : linZ);
+                const cZ0 = this.bridgeDeckFloorZ(qxC, qyC, req, qhC, s, knotGaitAmp, undefined, true);
+                if (cZ0 > req) req = cZ0;
+                knots[ki] = req;
+              }
+              for (const u of [0.06, 0.12, 0.18]) {
+                const [qx, qy, qh] = sampleXYH(u);
+                const baseL = zStart + (knots[1] - zStart) * (u * 4);
+                const cZ = this.bridgeDeckFloorZ(qx, qy, baseL, qh, s, knotGaitAmp, undefined, true);
+                if (cZ > baseL) {
+                  const need = zStart + (cZ - zStart) / (u * 4);
+                  const cap1 = knotSurf[1] + 0.26;
+                  if (need > knots[1] && need <= Math.min(cZ + 0.18, cap1)) knots[1] = need;
+                }
+              }
+              // Also cover interior segments [0.25, 0.50] and [0.50, 0.75] at full pedestrian gait amplitude so a
+              // swung shoe grazing a bridge abutment mid-segment never relies on a discontinuous render-time floor lift (R21).
+              for (const [u, ka, kb] of [
+                [0.33, 1, 2],
+                [0.42, 1, 2],
+                [0.58, 2, 3],
+                [0.67, 2, 3],
+              ] as const) {
+                const [qx, qy, qh] = sampleXYH(u);
+                const fSeg = (u - ka * 0.25) * 4;
+                const baseM = knots[ka] + (knots[kb] - knots[ka]) * fSeg;
+                const cZ = this.bridgeDeckFloorZ(qx, qy, baseM, qh, s, knotGaitAmp, undefined, false);
+                if (cZ > baseM) {
+                  const capA = knotSurf[ka] + 0.26;
+                  const capB = knotSurf[kb] + 0.26;
+                  if (cZ > knots[ka] && cZ <= capA) knots[ka] = cZ;
+                  if (cZ > knots[kb] && cZ <= capB) knots[kb] = cZ;
+                }
+              }
+              for (const u of [0.82, 0.88, 0.94]) {
+                const [qx, qy, qh] = sampleXYH(u);
+                const w3 = (1 - u) * 4;
+                const baseR = zEnd + (knots[3] - zEnd) * w3;
+                const cZ = this.bridgeDeckFloorZ(qx, qy, baseR, qh, s, knotGaitAmp, undefined, true);
+                if (cZ > baseR) {
+                  const need = zEnd + (cZ - zEnd) / w3;
+                  const cap3 = knotSurf[3] + 0.26;
+                  if (need > knots[3] && need <= Math.min(cZ + 0.18, cap3)) knots[3] = need;
+                }
+              }
+              const maxSegDz = 2.12 * 0.25 * stepDt;
+              knots[0] = entry.prevRz;
+              knots[4] = rz;
+              for (let ki = 1; ki <= 3; ki += 1) {
+                if (knots[ki] > knots[ki - 1] + maxSegDz) knots[ki] = knots[ki - 1] + maxSegDz;
+              }
+              for (let ki = 3; ki >= 1; ki -= 1) {
+                if (knots[ki] > knots[ki + 1] + maxSegDz) knots[ki] = knots[ki + 1] + maxSegDz;
+              }
+              zK1 = knots[1];
+              zK2 = knots[2];
+              zK3 = knots[3];
+            }
+          }
+        }
+      } else {
+        interpMode = 'hold';
+      }
+    } else {
+      interpMode = onElevated ? 'surface' : 'linear';
+    }
+    // Compute continuous 5-knot gait-amplitude spline + continuous walking phase across EVERY tick & mode
+    // (zero 60-frame rigid slides on curves/ramps and zero 2-microsecond vertex jumps at alpha = 1, R18!).
+    const stepDistNew = entry && entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
+    const canWalkNow = moving && (!entry || !entry.hasPrev || stepDistNew > 0.02 * stepDt);
+    const speedAmp = canWalkNow ? Math.min(1, p.speedMs / 1.25) : 0;
+    const curGaitAmp = speedAmp * gaitScale;
+    const nearBridgeTick =
+      entry && entry.hasPrev
+        ? this.isNearBridge(entry.prevRx, entry.prevRy, 2.2) || this.isNearBridge(rx, ry, 2.2)
+        : this.isNearBridge(rx, ry, 2.2);
+    const prevGaitAmp = entry && entry.hasPrev ? entry.prevGaitAmp : curGaitAmp;
+    let gK1 = interpMode === 'linear' ? prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.25 : Math.min(prevGaitAmp, curGaitAmp);
+    let gK2 = interpMode === 'linear' ? prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.50 : gK1;
+    let gK3 = interpMode === 'linear' ? prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.75 : gK1;
+    if (entry && entry.hasPrev && speedAmp > 0 && (interpMode === 'surface' || interpMode === 'ramp' || interpMode === 'curve')) {
+      const prevE = entry;
+      const evalPosAt = (t: number): { qx: number; qy: number; qz: number; qh: number } => {
+        let uX = t;
+        let qz = rz;
+        if (bridgeStep === 0) {
+          const f = t * 4;
+          if (f <= 1) qz = prevE.prevRz + (zK1 - prevE.prevRz) * f;
+          else if (f <= 2) qz = zK1 + (zK2 - zK1) * (f - 1);
+          else if (f <= 3) qz = zK2 + (zK3 - zK2) * (f - 2);
+          else qz = zK3 + (rz - zK3) * (f - 3);
+        }
+        let bsStepZ: number | null = null;
+        if (bridgeStep === 2 && bsTimes) {
+          const uEdgeHi = stepT;
+          const spanU = 1 - uEdgeHi;
+          if (t <= bsTimes[0]) {
+            uX = bsTimes[0] > 1e-6 ? bsUEdge * (t / bsTimes[0]) : bsUEdge;
+          } else if (t < bsTimes[1]) {
+            uX = bsUEdge;
+            const fr = (t - bsTimes[0]) / Math.max(1e-6, bsTimes[1] - bsTimes[0]);
+            bsStepZ = bsZLo + (bsZHi - bsZLo) * fr;
+          } else {
+            uX = 1;
+            for (let qi = 0; qi < 16; qi += 1) {
+              const ta = bsTimes[1 + qi];
+              const tb = bsTimes[2 + qi];
+              if (t <= tb || qi === 15) {
+                const fr = (t - ta) / Math.max(1e-6, tb - ta);
+                uX = uEdgeHi + (spanU * (qi + Math.min(1, Math.max(0, fr)))) / 16;
+                break;
+              }
+            }
+          }
+        } else if (bridgeStep === -2 && bsTimes) {
+          const uEdgeHi = stepT;
+          if (t <= bsTimes[15]) {
+            uX = uEdgeHi;
+            for (let qi = 0; qi < 16; qi += 1) {
+              const ta = qi === 0 ? 0 : bsTimes[qi - 1];
+              const tb = bsTimes[qi];
+              if (t <= tb || qi === 15) {
+                const fr = (t - ta) / Math.max(1e-6, tb - ta);
+                uX = (uEdgeHi * (qi + Math.min(1, Math.max(0, fr)))) / 16;
+                break;
+              }
+            }
+          } else if (t < bsTimes[16]) {
+            uX = bsUEdge;
+            const fr = (t - bsTimes[15]) / Math.max(1e-6, bsTimes[16] - bsTimes[15]);
+            bsStepZ = bsZHi + (bsZLo - bsZHi) * fr;
+          } else {
+            uX = bsUEdge + (1 - bsUEdge) * ((t - bsTimes[16]) / Math.max(1e-6, 1 - bsTimes[16]));
+          }
+        }
+        let qx: number;
+        let qy: number;
+        if (interpMode === 'curve') {
+          const u1 = 1 - uX;
+          qx = u1 * u1 * prevE.prevRx + 2 * u1 * uX * curveMidX + uX * uX * rx;
+          qy = u1 * u1 * prevE.prevRy + 2 * u1 * uX * curveMidY + uX * uX * ry;
+        } else {
+          qx = prevE.prevRx + (rx - prevE.prevRx) * uX;
+          qy = prevE.prevRy + (ry - prevE.prevRy) * uX;
+        }
+        const qh = lerpAngle(prevE.prevH, p.heading, uX);
+        if (bridgeStep === 2 || bridgeStep === -2) {
+          const linRef = prevE.prevRz + (rz - prevE.prevRz) * uX;
+          const onBridgeSide = bridgeStep === 2 ? (bsTimes !== null && t >= bsTimes[1]) : (bsTimes !== null && t <= bsTimes[15]);
+          let fNow = bsStepZ !== null ? bsStepZ : this.bridgeDeckFloorZ(qx, qy, groundZ(qx, qy), qh, s, 0, undefined, false, linRef);
+          if (onBridgeSide && fNow < bsZHi) fNow = bsZHi;
+          qz = fNow + zK1 * (1 - t) + zK2 * t;
+        }
+        return { qx, qy, qz, qh };
+      };
+      const safeAmpAt = (t: number, capAmp = speedAmp): number => {
+        if (capAmp <= 0) return 0;
+        const { qx, qy, qz, qh } = evalPosAt(t);
+        const qSimZ = bridgeStep !== 0 ? qz : prevE.prevPz + (p.z - prevE.prevPz) * t;
+        const qMaxDeck = this.bridgeTargetFor(qx, qy, qSimZ, passerelleDeployed);
+        return speedAmp * this.maxGaitScaleAt(qx, qy, qh, s, qz, passerelleDeployed, qMaxDeck, Math.min(1.0, capAmp / speedAmp));
+      };
+      const nearBrGait = nearBridgeTick && !(stepDistNew <= 0.25 && bridgeStep === 0 && interpMode === 'surface');
+      if (!nearBrGait) {
+        const a4 = safeAmpAt(0.50);
+        if (
+          interpMode === 'surface' &&
+          prevGaitAmp >= speedAmp - 0.001 &&
+          curGaitAmp >= speedAmp - 0.001 &&
+          a4 >= speedAmp - 0.001
+        ) {
+          gK1 = speedAmp;
+          gK2 = speedAmp;
+          gK3 = speedAmp;
+        } else {
+          const a2 = safeAmpAt(0.25, a4);
+          const a6 = safeAmpAt(0.75, a4);
+          gK1 = Math.min(prevGaitAmp, a2, a4);
+          gK2 = Math.min(a2, a4, a6);
+          gK3 = Math.min(a4, a6, curGaitAmp);
+        }
+      } else {
+        const a2 = safeAmpAt(0.25);
+        const a4 = safeAmpAt(0.50);
+        const a6 = safeAmpAt(0.75);
+        if (
+          bridgeStep === 0 &&
+          interpMode === 'surface' &&
+          prevGaitAmp >= speedAmp - 0.001 &&
+          curGaitAmp >= speedAmp - 0.001 &&
+          a2 >= speedAmp - 0.001 &&
+          a4 >= speedAmp - 0.001 &&
+          a6 >= speedAmp - 0.001
+        ) {
+          gK1 = speedAmp;
+          gK2 = speedAmp;
+          gK3 = speedAmp;
+        } else {
+          const a3 = safeAmpAt(0.375, Math.max(a2, a4));
+          const a5 = safeAmpAt(0.625, Math.max(a4, a6));
+          let k1 = Math.min(a2, a3);
+          if (k1 > 0) k1 = Math.min(k1, safeAmpAt(0.06, k1));
+          if (k1 > 0) k1 = Math.min(k1, safeAmpAt(0.16, k1));
+          let k3 = Math.min(a5, a6);
+          if (k3 > 0) k3 = Math.min(k3, safeAmpAt(0.84, k3));
+          if (k3 > 0) k3 = Math.min(k3, safeAmpAt(0.94, k3));
+          gK1 = k1;
+          gK2 = Math.min(a3, a4, a5);
+          gK3 = k3;
+          if (prevGaitAmp < gK1 && gK1 > 0) gK1 = Math.min(gK1, safeAmpAt(0.02, gK1));
+          if (curGaitAmp < gK3 && gK3 > 0) gK3 = Math.min(gK3, safeAmpAt(0.98, gK3));
+        }
+      }
+    }
+    const tauInit = Math.PI * 2;
+    const gaitFreq = 3.8 + p.speedMs * 2.4;
+    const rawInitPhase = (animSeconds - clampedAlpha * stepDt) * gaitFreq + p.id * 1.37;
+    const basePhase = entry && entry.hasPrev ? entry.prevPhase : ((rawInitPhase % tauInit) + tauInit) % tauInit;
+    const endPhase = canWalkNow ? basePhase + gaitFreq * stepDt : basePhase;
+    if (entry) {
+      entry.px = p.x;
+      entry.py = p.y;
+      entry.pz = p.z;
+      entry.ph = p.heading;
+      entry.s = s;
+      entry.moving = moving;
+      entry.hasCart = wantsCart;
+      entry.rx = rx;
+      entry.ry = ry;
+      entry.rz = rz;
+      entry.shZ = shZ;
+      entry.shNx = shNx;
+      entry.shNy = shNy;
+      entry.shNz = shNz;
+      entry.shScale = shScale;
+      entry.cx = cx;
+      entry.cy = cy;
+      entry.cz = cz;
+      entry.ch = ch;
+      entry.cPitch = cPitch;
+      entry.onElevated = onElevated;
+      entry.targetZ = maxDeckZ;
+      entry.interpMode = interpMode;
+      entry.curveMidX = curveMidX;
+      entry.curveMidY = curveMidY;
+      entry.zK1 = zK1;
+      entry.zK2 = zK2;
+      entry.zK3 = zK3;
+      entry.bridgeStep = bridgeStep;
+      entry.stepT = stepT;
+      entry.stepZ = stepZ;
+      entry.bsUEdge = bsUEdge;
+      entry.bsZLo = bsZLo;
+      entry.bsZHi = bsZHi;
+      entry.bsTimes = bsTimes;
+      entry.gaitScale = gaitScale;
+      entry.curGaitAmp = curGaitAmp;
+      entry.gK1 = gK1;
+      entry.gK2 = gK2;
+      entry.gK3 = gK3;
+      entry.endPhase = endPhase;
+      entry.nearBridgeTick = nearBridgeTick;
+      entry.seenTick = tick;
+      entry.dirty = true;
+      entry.cheap = false;
+    } else {
+      entry = {
+        px: p.x,
+        py: p.y,
+        pz: p.z,
+        ph: p.heading,
+        s,
+        moving,
+        hasCart: wantsCart,
+        rx,
+        ry,
+        rz,
+        shZ,
+        shNx,
+        shNy,
+        shNz,
+        shScale,
+        cx,
+        cy,
+        cz,
+        ch,
+        cPitch,
+        hasPrev: false,
+        prevPz: p.z,
+        prevRx: rx,
+        prevRy: ry,
+        prevRz: rz,
+        prevShZ: shZ,
+        prevShNx: shNx,
+        prevShNy: shNy,
+        prevShNz: shNz,
+        prevShScale: shScale,
+        prevH: p.heading,
+        prevHasCart: wantsCart,
+        prevCx: cx,
+        prevCy: cy,
+        prevCz: cz,
+        prevCh: ch,
+        prevCPitch: cPitch,
+        onElevated,
+        prevOnElevated: onElevated,
+        targetZ: maxDeckZ,
+        prevTargetZ: maxDeckZ,
+        interpMode,
+        curveMidX,
+        curveMidY,
+        zK1,
+        zK2,
+        zK3,
+        bridgeStep,
+        stepT,
+        stepZ,
+        bsUEdge,
+        bsZLo,
+        bsZHi,
+        bsTimes,
+        gaitScale,
+        prevGaitScale: gaitScale,
+        curGaitAmp,
+        prevGaitAmp: curGaitAmp,
+        gK1: curGaitAmp,
+        gK2: curGaitAmp,
+        gK3: curGaitAmp,
+        prevPhase: basePhase,
+        endPhase,
+        lastPhase: endPhase,
+        lastGaitAmp: curGaitAmp,
+        lastX: rx,
+        lastY: ry,
+        lastZ: rz,
+        nearBridgeTick,
+        seenTick: tick,
+        id: p.id,
+        dirty: true,
+        canInterp: false,
+        dH: 0,
+        trigH: NaN,
+        trigCos: 0,
+        trigSin: 0,
+        role: null,
+        prefBucket: 0,
+        cheap: false,
+        prevPx: p.x,
+        prevPy: p.y,
+      };
+      this.poseCache.set(p.id, entry);
+    }
+    return entry;
+  }
+
   /** Write this frame's crowd. With `view` omitted every walker is solved and drawn. With a view, a person whose
    *  bounding sphere (radius 1.6 m, 2.2 m with a handcart, centred 0.9 m above their interpolated simulation position,
    *  which is within the lane offset of the drawn one) lies outside a frustum plane is neither solved nor drawn, and a
@@ -3622,12 +4910,7 @@ export class PeopleLayer {
         }
         const midH = simZ + 0.9;
         const outside = wantsCart ? -2.2 : -1.6;
-        for (let k = 0; k < 24; k += 4) {
-          if (planes[k] * simX + planes[k + 1] * midH - planes[k + 2] * simY + planes[k + 3] < outside) {
-            culled = true;
-            break;
-          }
-        }
+        culled = beyondViewPlanes(planes, simX, midH, simY, outside);
         if (culled) {
           wantCheap = true;
         } else {
@@ -3686,1244 +4969,20 @@ export class PeopleLayer {
         cPitch = entry.cPitch;
         entry.seenTick = tick;
       } else {
-        // Continuity anchor from previous resolved pose so nudging near bridge rims never snaps side-to-side
-        const anchorX = entry ? entry.rx : p.x;
-        const anchorY = entry ? entry.ry : p.y;
-        const hasAnchor = entry !== undefined;
-        // Subtle lateral lane offset so walking crowds spread across calle width without hanging over water (F32)
-        // NEVER lane-offset off a bridge parapet or from ground paving up onto an overhead bridge deck!
-        let maxDeckZ = this.bridgeTargetFor(p.x, p.y, p.z, passerelleDeployed);
-        const simDeck = this.hasSupportIndex ? this.deckInfoAt(p.x, p.y, maxDeckZ) : null;
-        const simSurfZ = this.hasSupportIndex ? this.surfaceAt(p.x, p.y, passerelleDeployed, maxDeckZ) : p.z;
-        const onPassRamp = passerelleDeployed && simDeck === null && this.isOnPasserellaRamp(p.x, p.y);
-        const isGroundOnlyPasserella = passerelleDeployed && p.z < 1.35 && simDeck === null && !onPassRamp;
-        let supported = !this.hasSupportIndex;
-        // Never hoist a non-passerella ground walker (p.z < 1.35) sideways onto a 1.48 m elevated passerella!
-        if (this.hasSupportIndex && isGroundOnlyPasserella && this.isOnPasserella(rx, ry, -0.26)) {
-          let bestNx = rx;
-          let bestNy = ry;
-          let bestScore = Infinity;
-          const anchorGround = hasAnchor && entry !== undefined && entry.prevRz < 1.35;
-          for (const r of [0.25, 0.50, 0.80, 1.15, 1.50, 1.90, 2.40, 3.00]) {
-            if (bestScore < 50 && r * 0.35 > bestScore) break;
-            for (let a = 0; a < 16; a += 1) {
-              const ang = (a / 16) * Math.PI * 2;
-              const nx = p.x + Math.cos(ang) * r;
-              const ny = p.y + Math.sin(ang) * r;
-              if (this.isOnPasserella(nx, ny, -0.28)) continue;
-              if (this.deckInfoAt(nx, ny, maxDeckZ) !== null) continue;
-              const crossPen =
-                anchorGround &&
-                (this.isOnPasserella((anchorX + nx) * 0.5, (anchorY + ny) * 0.5, -0.24) ||
-                  this.isOnPasserella(anchorX + (nx - anchorX) * 0.25, anchorY + (ny - anchorY) * 0.25, -0.24) ||
-                  this.isOnPasserella(anchorX + (nx - anchorX) * 0.75, anchorY + (ny - anchorY) * 0.75, -0.24))
-                  ? 100
-                  : 0;
-              const sc = (hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : r) + r * 0.35 + crossPen;
-              if (sc >= bestScore) continue;
-              if (!this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) continue;
-              bestScore = sc;
-              bestNx = nx;
-              bestNy = ny;
-            }
-          }
-          if (bestScore < Infinity) {
-            rx = bestNx;
-            ry = bestNy;
-            supported = true;
-          } else {
-            supported = false;
-          }
-        }
-        if (!supported && moving && simDeck === null) {
-          const laneOff = ((p.id % 5) - 2) * 0.34;
-          const candX = p.x + Math.sin(p.heading) * laneOff;
-          const candY = p.y - Math.cos(p.heading) * laneOff;
-          const groundWalkerPushedOntoPasserella = isGroundOnlyPasserella && this.isOnPasserella(candX, candY, -0.28);
-          const laneNearBridge = this.isNearBridge(p.x, p.y, 1.5) || this.isNearBridge(candX, candY, 1.5);
-          const laneNearPass =
-            passerelleDeployed && (this.isNearPasserella(p.x, p.y, 1.5) || this.isNearPasserella(candX, candY, 1.5));
-          if (
-            !laneNearBridge &&
-            !laneNearPass &&
-            !groundWalkerPushedOntoPasserella &&
-            this.deckInfoAt(candX, candY, maxDeckZ) === null &&
-            Math.abs(this.surfaceAt(candX, candY, passerelleDeployed, maxDeckZ) - simSurfZ) <= 0.25 &&
-            this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)
-          ) {
-            rx = candX;
-            ry = candY;
-            supported = true;
-          }
-        }
-        const chordHitsParapet = (ax: number, ay: number, bx: number, by: number): boolean => {
-          if (!this.isNearBridge(ax, ay, 1.4) && !this.isNearBridge(bx, by, 1.4)) return false;
-          const az = entry ? entry.prevRz : simSurfZ;
-          const ah = entry ? entry.prevH : p.heading;
-          for (const t of [0.25, 0.5, 0.75]) {
-            const qx = ax + (bx - ax) * t;
-            const qy = ay + (by - ay) * t;
-            const qz = az + (simSurfZ - az) * t;
-            const qh = lerpAngle(ah, p.heading, t);
-            if (this.hitsBridgeParapet(qx, qy, qz, qh, s, true, 0, 0.012)) return true;
-          }
-          return false;
-        };
-        if (!supported && !this.isModelSupported(rx, ry, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) {
-          // Nudge bridge-end/rim-edge/parapet-adjacent walkers onto the closest coherent clear deck/stone point
-          // staying in the same elevation regime (NEVER entering solid parapets or jumping across abutments, R17!).
-          const simCloseToAnchor = hasAnchor && Math.hypot(p.x - anchorX, p.y - anchorY) <= 2.0;
-          const simOnDryLand = this.isOnSolidLand(p.x, p.y);
-          const snapDeckZ = !simOnDryLand && simDeck !== null ? Infinity : maxDeckZ;
-          const snapSurfTol = !simOnDryLand ? 1.40 : 0.65;
-          let resolved = false;
-          if (this.isNearBridge(rx, ry, 1.0)) {
-            const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
-            if (bList) {
-              const hx = Math.cos(p.heading);
-              const hy = Math.sin(p.heading);
-              let bestNx = rx;
-              let bestNy = ry;
-              let bestScore = Infinity;
-              const tryCand = (cx0: number, cy0: number): void => {
-                if (Math.hypot(cx0 - p.x, cy0 - p.y) > 1.65) return;
-                if (simCloseToAnchor && Math.hypot(cx0 - anchorX, cy0 - anchorY) > 2.2) return;
-                if (simDeck === null && simOnDryLand && this.deckInfoAt(cx0, cy0, snapDeckZ) !== null) return;
-                if (Math.abs(this.surfaceAt(cx0, cy0, passerelleDeployed, snapDeckZ) - simSurfZ) > snapSurfTol) return;
-                if (!this.isModelSupported(cx0, cy0, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, snapDeckZ)) return;
-                const crossPen = hasAnchor && chordHitsParapet(anchorX, anchorY, cx0, cy0) ? 100 : 0;
-                const sc = (hasAnchor ? Math.hypot(cx0 - anchorX, cy0 - anchorY) : Math.hypot(cx0 - p.x, cy0 - p.y)) + crossPen;
-                if (sc < bestScore) {
-                  bestScore = sc;
-                  bestNx = cx0;
-                  bestNy = cy0;
-                }
-              };
-              for (let i = 0; i < bList.length; i += 1) {
-                const br = bList[i];
-                if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
-                const invL = 1 / br.len;
-                const ux = br.dx * invL;
-                const uy = br.dy * invL;
-                const nx = -uy;
-                const ny = ux;
-                const cosA = Math.abs(hx * ux + hy * uy);
-                const sinA = Math.abs(-hx * uy + hy * ux);
-                const perpR = (this.maxBodyX * cosA + this.maxBodyZ * sinA) * s + 0.03;
-                const alongR = (this.maxBodyZ * cosA + this.maxBodyX * sinA) * s + 0.03;
-                const proj = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
-                const sPerp = (-(rx - br.x0) * br.dy + (ry - br.y0) * br.dx) * invL;
-                const sgn = sPerp >= 0 ? 1 : -1;
-                const targetIn = Math.max(0, br.innerHW - perpR);
-                const deltaIn = sgn * targetIn - sPerp;
-                const inX = rx + nx * deltaIn;
-                const inY = ry + ny * deltaIn;
-                tryCand(inX, inY);
-                if (!simOnDryLand) {
-                  if (proj < alongR + 0.05) {
-                    const shift = alongR + 0.05 - proj;
-                    tryCand(inX + ux * shift, inY + uy * shift);
-                  }
-                  if (proj > br.len - alongR - 0.05) {
-                    const shift = br.len - alongR - 0.05 - proj;
-                    tryCand(inX + ux * shift, inY + uy * shift);
-                  }
-                }
-                if (simDeck === null) {
-                  const targetOut = br.outerHW + perpR;
-                  const deltaOut = sgn * targetOut - sPerp;
-                  tryCand(rx + nx * deltaOut, ry + ny * deltaOut);
-                  // Prefer lateral deflection out of parapet line over backing straight in front of the parapet end post
-                  if (bestScore === Infinity) {
-                    if (proj < 1.8) {
-                      const shift = -alongR - proj;
-                      tryCand(rx + ux * shift, ry + uy * shift);
-                    }
-                    if (proj > br.len - 1.8) {
-                      const shift = br.len + alongR - proj;
-                      tryCand(rx + ux * shift, ry + uy * shift);
-                    }
-                  }
-                }
-              }
-              if (bestScore < Infinity) {
-                rx = bestNx;
-                ry = bestNy;
-                resolved = true;
-              }
-            }
-          }
-          if (!resolved) {
-            let bestLooseNx = rx;
-            let bestLooseNy = ry;
-            let bestLooseScore = Infinity;
-            for (const r of [0.16, 0.32, 0.50, 0.72, 1.0, 1.35]) {
-              let bestNx = rx;
-              let bestNy = ry;
-              let bestScore = Infinity;
-              for (let a = 0; a < 16; a += 1) {
-                const ang = (a / 16) * Math.PI * 2;
-                const nx = p.x + Math.cos(ang) * r;
-                const ny = p.y + Math.sin(ang) * r;
-                const dAnchor = hasAnchor ? Math.hypot(nx - anchorX, ny - anchorY) : a;
-                if (simCloseToAnchor && dAnchor > 2.2) continue;
-                if (bestScore < 50 && dAnchor >= bestScore) continue;
-                if (!this.isSupportedPoint(nx, ny)) continue;
-                if (simDeck === null && simOnDryLand && this.deckInfoAt(nx, ny, snapDeckZ) !== null) continue;
-                if (Math.abs(this.surfaceAt(nx, ny, passerelleDeployed, snapDeckZ) - simSurfZ) > snapSurfTol) continue;
-                // Single-pass loose->tight check: never re-test failed points for a second spread value (R22)
-                if (!this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.18, 0, snapDeckZ)) {
-                  continue;
-                }
-                const crossPen = hasAnchor && chordHitsParapet(anchorX, anchorY, nx, ny) ? 100 : 0;
-                const sc = dAnchor + crossPen;
-                if (sc < bestLooseScore) {
-                  bestLooseScore = sc;
-                  bestLooseNx = nx;
-                  bestLooseNy = ny;
-                }
-                if (sc < bestScore && this.isModelSupported(nx, ny, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, snapDeckZ)) {
-                  bestScore = sc;
-                  bestNx = nx;
-                  bestNy = ny;
-                }
-              }
-              if (bestScore < Infinity) {
-                rx = bestNx;
-                ry = bestNy;
-                resolved = true;
-                break;
-              }
-            }
-            if (!resolved && bestLooseScore < Infinity) {
-              rx = bestLooseNx;
-              ry = bestLooseNy;
-            }
-          }
-        }
-        // If a ground/fondamenta pedestrian's step chord from `anchor` cuts diagonally across a bridge parapet end post
-        // (e.g. a fondamenta walker grazing `proj in [0, 0.5]`), step cleanly past the bridge end if dry stone is within <= 1.25 m.
-        // Never apply this ground-deflection kick to a pedestrian already walking on the bridge deck (`simDeck !== null`).
-        if (hasAnchor && simDeck === null && chordHitsParapet(anchorX, anchorY, rx, ry) && Math.hypot(rx - anchorX, ry - anchorY) <= 2.2) {
-          const bList = this.bridgeGrid.get(cellKey(Math.floor(rx / STRUCT_CELL), Math.floor(ry / STRUCT_CELL)));
-          if (bList) {
-            const hx = Math.cos(p.heading);
-            const hy = Math.sin(p.heading);
-            let bestNx = rx;
-            let bestNy = ry;
-            let bestScore = Infinity;
-            for (let i = 0; i < bList.length; i += 1) {
-              const br = bList[i];
-              if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
-              const invL = 1 / br.len;
-              const ux = br.dx * invL;
-              const uy = br.dy * invL;
-              const cosA = Math.abs(hx * ux + hy * uy);
-              const sinA = Math.abs(-hx * uy + hy * ux);
-              const alongR = (this.maxBodyZ * cosA + this.maxBodyX * sinA) * s + 0.04;
-              const proj = ((rx - br.x0) * br.dx + (ry - br.y0) * br.dy) * invL;
-              const shifts: number[] = [];
-              if (proj < 0.85) shifts.push(-alongR - proj, -alongR - 0.18 - proj, -alongR - 0.36 - proj);
-              if (proj > br.len - 0.85) shifts.push(br.len + alongR - proj, br.len + alongR + 0.18 - proj, br.len + alongR + 0.36 - proj);
-              for (const sh of shifts) {
-                if (Math.abs(sh) > 1.25) continue;
-                const cx0 = rx + ux * sh;
-                const cy0 = ry + uy * sh;
-                if (Math.hypot(cx0 - anchorX, cy0 - anchorY) > 2.2) continue;
-                if (Math.abs(this.surfaceAt(cx0, cy0, passerelleDeployed, -1e9) - entry!.prevRz) > 0.65) continue;
-                if (!this.isModelSupported(cx0, cy0, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, -1e9)) continue;
-                const sc = Math.hypot(cx0 - p.x, cy0 - p.y) + (chordHitsParapet(anchorX, anchorY, cx0, cy0) ? 0.4 : 0);
-                if (sc < bestScore) {
-                  bestScore = sc;
-                  bestNx = cx0;
-                  bestNy = cy0;
-                }
-              }
-            }
-            if (bestScore < Infinity) {
-              rx = bestNx;
-              ry = bestNy;
-              maxDeckZ = -1e9;
-            }
-          }
-        }
-        // Ground height STRICTLY from bottom-most sole vertices (never shin vertices!) so soles sit 0.000 m on rendered surface (F32)
-        rz = this.surfaceZForModel(rx, ry, p.heading, s, this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts, p.z, passerelleDeployed, 0, maxDeckZ);
-        shZ = this.surfaceAt(rx, ry, passerelleDeployed, maxDeckZ);
-        const norm = this.surfaceNormalAt(rx, ry, passerelleDeployed, maxDeckZ);
-        const fitted = this.fitShadowPose(rx, ry, shZ, norm[0], norm[1], norm[2], s, passerelleDeployed, maxDeckZ);
-        shScale = fitted.shScale;
-        shNx = fitted.shNx;
-        shNy = fitted.shNy;
-        shNz = fitted.shNz;
-        cz = rz;
-        if (wantsCart) {
-          const cs = 1.2;
-          cx = rx + Math.cos(p.heading) * 1.15;
-          cy = ry + Math.sin(p.heading) * 1.15;
-          ch = p.heading;
-          cPitch = 0;
-          if (!this.hasSupportIndex || this.tryCartPose(cx, cy, ch, 0.10, passerelleDeployed)) {
-            cPitch = this.hasSupportIndex ? this.cartTryPitch : 0;
-          } else {
-            // Same candidates in the same order for both spreads. A candidate the 0.10 m pass rejected for a reason
-            // that does not involve the spread limit is skipped in the 0.16 m pass: it would be rejected again.
-            const cosH = Math.cos(p.heading);
-            const sinH = Math.sin(p.heading);
-            const dead = this.cartDead;
-            cartSearch: for (let si = 0; si < 2; si += 1) {
-              const spread = si === 0 ? 0.10 : 0.16;
-              let ci = 0;
-              for (let ai = 0; ai < CART_AHEAD.length; ai += 1) {
-                const tx = rx + cosH * CART_AHEAD[ai];
-                const ty = ry + sinH * CART_AHEAD[ai];
-                for (let hi = 0; hi < 4; hi += 1, ci += 1) {
-                  if (si === 1 && dead[ci] === 1) continue;
-                  const hCand =
-                    hi === 0 ? p.heading : hi === 1 ? p.heading + Math.PI * 0.5 : hi === 2 ? p.heading + Math.PI * 0.25 : p.heading - Math.PI * 0.25;
-                  if (this.tryCartPose(tx, ty, hCand, spread, passerelleDeployed)) {
-                    cx = tx;
-                    cy = ty;
-                    ch = hCand;
-                    cPitch = this.cartTryPitch;
-                    break cartSearch;
-                  }
-                  if (si === 0) dead[ci] = this.cartTrySpreadDep ? 0 : 1;
-                }
-              }
-              for (let ri = 0; ri < CART_RING_R.length; ri += 1) {
-                const r = CART_RING_R[ri];
-                for (let a = 0; a < 16; a += 1) {
-                  const tx = rx + COS16[a] * r;
-                  const ty = ry + SIN16[a] * r;
-                  for (let hi = 0; hi < 4; hi += 1, ci += 1) {
-                    if (si === 1 && dead[ci] === 1) continue;
-                    const hCand =
-                      hi === 0 ? p.heading : hi === 1 ? p.heading + Math.PI * 0.5 : hi === 2 ? p.heading + Math.PI * 0.25 : p.heading - Math.PI * 0.25;
-                    if (this.tryCartPose(tx, ty, hCand, spread, passerelleDeployed)) {
-                      cx = tx;
-                      cy = ty;
-                      ch = hCand;
-                      cPitch = this.cartTryPitch;
-                      break cartSearch;
-                    }
-                    if (si === 0) dead[ci] = this.cartTrySpreadDep ? 0 : 1;
-                  }
-                }
-              }
-            }
-          }
-          cz = this.surfaceZForModel(cx, cy, ch, cs, this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts, rz, passerelleDeployed, cPitch);
-        }
-        const onElevated =
-          this.hasSupportIndex &&
-          (this.deckInfoAt(rx, ry, maxDeckZ) !== null ||
-            fitted.shScale < s * 0.99 ||
-            this.isNearBridge(rx, ry, 1.6) ||
-            this.isNearGroundStep(rx, ry, shZ) ||
-            (passerelleDeployed && this.isNearPasserella(rx, ry, 1.6)));
-        // Verify EVERY actual GPU-swung sole vertex stays flush on the same timber passerella, sloped bridge,
-        // or canal-edge paving using actual grounded height `rz` (never center `shZ`!) so soles NEVER overhang (F32)!
-        const gaitScale = moving ? this.maxGaitScaleAt(rx, ry, p.heading, s, rz, passerelleDeployed, maxDeckZ) : 1.0;
-        let interpMode: 'linear' | 'surface' | 'ramp' | 'curve' | 'hold' = 'linear';
-        let curveMidX = rx;
-        let curveMidY = ry;
-        let zK1 = rz;
-        let zK2 = rz;
-        let zK3 = rz;
-        let bridgeStep: -2 | -1 | 0 | 1 | 2 = 0;
-        let stepT = 0;
-        let stepZ = rz;
-        let bsUEdge = 0;
-        let bsZLo = rz;
-        let bsZHi = rz;
-        let bsTimes: number[] | null = null;
-        const tryCornerCurve = (
-          ax: number,
-          ay: number,
-          bx: number,
-          by: number,
-          avoidPass = false,
-          zA = rz,
-          zB = rz,
-          hA = p.heading,
-          hB = p.heading,
-        ): boolean => {
-          const dx = bx - ax;
-          const dy = by - ay;
-          const len = Math.hypot(dx, dy);
-          if (len < 0.05 || len > 3.0) return false;
-          const nx = -dy / len;
-          const ny = dx / len;
-          const mx0 = (ax + bx) * 0.5;
-          const my0 = (ay + by) * 0.5;
-          const okPt = (qx: number, qy: number, t: number): boolean => {
-            if (!this.isSupportedPoint(qx, qy)) return false;
-            if (avoidPass && this.isOnPasserella(qx, qy, -0.22)) return false;
-            if (this.isNearBridge(qx, qy, 1.0)) {
-              const chordZ = zA + (zB - zA) * t;
-              const qh = lerpAngle(hA, hB, t);
-              const qz = this.bridgeDeckFloorZ(qx, qy, chordZ, qh, s, 0);
-              if (qz > chordZ + 0.18) return false;
-              if (this.hitsBridgeParapet(qx, qy, qz, qh, s, true, 0, 0.014)) {
-                return false;
-              }
-            }
-            return true;
-          };
-          let bestCmx = 0;
-          let bestCmy = 0;
-          let bestMax4 = Infinity;
-          const testControl = (cxM: number, cyM: number, checkQuad = true): boolean => {
-            // Ensure no 0.1 s sub-step exceeds smooth walking pace (<= 0.46 m), and pick the smallest quarter-step!
-            let px = ax;
-            let py = ay;
-            const maxStep10 = 0.46;
-            for (let q = 1; q <= 10; q += 1) {
-              const t = q * 0.1;
-              const u1 = 1 - t;
-              const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
-              const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
-              if (Math.hypot(qx - px, qy - py) > maxStep10) return false;
-              px = qx;
-              py = qy;
-            }
-            px = ax;
-            py = ay;
-            let max4 = 0;
-            const maxStep4 = len * 0.45 + 0.095;
-            for (let q = 1; q <= 4; q += 1) {
-              const t = q * 0.25;
-              const u1 = 1 - t;
-              const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
-              const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
-              const d4 = Math.hypot(qx - px, qy - py);
-              if (d4 > max4) max4 = d4;
-              px = qx;
-              py = qy;
-            }
-            if (checkQuad && max4 > maxStep4) return false;
-            if (max4 >= bestMax4) return false;
-            // Validate coarse points (0.5, 0.25, 0.75, eighths) FIRST so invalid control points reject in 1 call (R22),
-            // then verify all remaining dense 1/32 points strictly along q(t) (catches alpha = 0.033!).
-            for (const k of [16, 8, 24, 4, 12, 20, 28]) {
-              const t = k / 32;
-              const u1 = 1 - t;
-              const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
-              const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
-              if (!okPt(qx, qy, t)) return false;
-            }
-            for (let k = 1; k <= 31; k += 1) {
-              if ((k & 3) === 0) continue;
-              const t = k / 32;
-              const u1 = 1 - t;
-              const qx = u1 * u1 * ax + 2 * u1 * t * cxM + t * t * bx;
-              const qy = u1 * u1 * ay + 2 * u1 * t * cyM + t * t * by;
-              if (!okPt(qx, qy, t)) return false;
-            }
-            bestMax4 = max4;
-            bestCmx = cxM;
-            bestCmy = cyM;
-            return true;
-          };
-          for (const checkQuad of [true, false]) {
-            for (const off of [0.22, -0.22, 0.45, -0.45, 0.72, -0.72, 1.05, -1.05, 1.45, -1.45, 1.85, -1.85]) {
-              if (testControl(mx0 + nx * off, my0 + ny * off, checkQuad) && checkQuad) {
-                curveMidX = bestCmx;
-                curveMidY = bestCmy;
-                return true;
-              }
-            }
-            // Explicitly try asymmetric L-corner control points around a nearby bridge abutment end post
-            // (handles walkers entering/exiting beside `proj = 0` or `len` where the post sits near A or B, R17!)
-            if (this.isNearBridge(mx0, my0, 1.8)) {
-              const bList = this.bridgeGrid.get(cellKey(Math.floor(mx0 / STRUCT_CELL), Math.floor(my0 / STRUCT_CELL)));
-              if (bList) {
-                for (let i = 0; i < bList.length; i += 1) {
-                  const br = bList[i];
-                  if (mx0 < br.minX || mx0 > br.maxX || my0 < br.minY || my0 > br.maxY) continue;
-                  const invL = 1 / br.len;
-                  const ux = br.dx * invL;
-                  const uy = br.dy * invL;
-                  const bnx = -uy;
-                  const bny = ux;
-                  const prA = ((ax - br.x0) * br.dx + (ay - br.y0) * br.dy) * invL;
-                  const prB = ((bx - br.x0) * br.dx + (by - br.y0) * br.dy) * invL;
-                  const prM = (prA + prB) * 0.5;
-                  const peM = (-(mx0 - br.x0) * br.dy + (my0 - br.y0) * br.dx) * invL;
-                  const sgn = peM >= 0 ? 1 : -1;
-                  const nearZero = prM < br.len * 0.5;
-                  const prOut = nearZero ? Math.min(prA, prB, -0.20) : Math.max(prA, prB, br.len + 0.20);
-                  const pTargets = [
-                    prM,
-                    prA * 0.75 + prB * 0.25,
-                    prA * 0.25 + prB * 0.75,
-                    prA * 0.88 + prB * 0.12,
-                    prA * 0.12 + prB * 0.88,
-                    prA,
-                    prB,
-                    prOut,
-                    nearZero ? prOut - 0.35 : prOut + 0.35,
-                  ];
-                  const peTargets = [
-                    sgn * Math.max(0, br.innerHW - 0.55),
-                    sgn * Math.max(0, br.innerHW - 0.95),
-                    sgn * Math.max(0, br.innerHW - 1.15),
-                    sgn * Math.max(0, br.innerHW - 1.32),
-                    sgn * (br.outerHW + 0.45),
-                    sgn * (br.outerHW + 0.95),
-                    sgn * (br.outerHW + 1.15),
-                    sgn * (br.outerHW + 1.40),
-                    0,
-                  ];
-                  for (const pTarget of pTargets) {
-                    for (const peTarget of peTargets) {
-                      const wx = br.x0 + ux * pTarget + bnx * peTarget;
-                      const wy = br.y0 + uy * pTarget + bny * peTarget;
-                      if (testControl(wx, wy, checkQuad) && checkQuad) {
-                        curveMidX = bestCmx;
-                        curveMidY = bestCmy;
-                        return true;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-            if (bestMax4 < Infinity) {
-              curveMidX = bestCmx;
-              curveMidY = bestCmy;
-              return true;
-            }
-          }
-          return false;
-        };
-        if (entry && entry.hasPrev) {
-          const sd = Math.hypot(rx - entry.prevRx, ry - entry.prevRy);
-          if (!onElevated && !entry.prevOnElevated) {
-            const midX = (entry.prevRx + rx) * 0.5;
-            const midY = (entry.prevRy + ry) * 0.5;
-            const midClear =
-              !this.hasSupportIndex ||
-              (this.isSupportedPoint(midX, midY) &&
-                !this.hitsBridgeParapet(midX, midY, (entry.prevRz + rz) * 0.5, lerpAngle(entry.prevH, p.heading, 0.5), s, true, 0, 0.012));
-            if (midClear) {
-              interpMode = 'linear';
-            } else if (tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, false, entry.prevRz, rz, entry.prevH, p.heading)) {
-              interpMode = 'curve';
-            } else {
-              interpMode = 'hold';
-            }
-          } else if (sd > 0.0002 && sd <= 4.5) {
-            // Precompute exact 5-knot piecewise-linear height spline (t = 0, 0.25, 0.50, 0.75, 1.0) once per 1 Hz tick!
-            // Guarantees Lipschitz continuity down to microsecond sub-frame spacing with zero threshold jumps (Round 13)!
-            const sameRegime = (entry.prevTargetZ < -1e6) === (maxDeckZ < -1e6);
-            const soleList = this.soleVerts.length > 0 ? this.soleVerts : this.shoeVerts;
-            let allSup = true;
-            let smoothSurf = sameRegime;
-            let prevSampleZ = entry.prevRz;
-            const nearBrChord =
-              this.hasSupportIndex &&
-              (this.isNearBridge(entry.prevRx, entry.prevRy, 2.5) || this.isNearBridge(rx, ry, 2.5));
-            const knotZ = [entry.prevRz, entry.prevRz, entry.prevRz, entry.prevRz];
-            for (let k = 1; k <= 15; k += 1) {
-              const t = k / 16;
-              const sx = entry.prevRx + (rx - entry.prevRx) * t;
-              const sy = entry.prevRy + (ry - entry.prevRy) * t;
-              const sh = lerpAngle(entry.prevH, p.heading, t);
-              const chordZ = entry.prevRz + (rz - entry.prevRz) * t;
-              if (this.hasSupportIndex && !this.isSupportedPoint(sx, sy)) {
-                allSup = false;
-                smoothSurf = false;
-                break;
-              }
-              const nearBrK = nearBrChord && this.isNearBridge(sx, sy, 1.0);
-              let checkedParapetK = false;
-              if (smoothSurf && (k & 1) === 0) {
-                const iSimZ = entry.prevPz + (p.z - entry.prevPz) * t;
-                const iMaxDeckZ = nearBrK ? this.bridgeTargetFor(sx, sy, iSimZ, passerelleDeployed) : maxDeckZ;
-                if ((iMaxDeckZ < -1e6) !== (maxDeckZ < -1e6)) {
-                  smoothSurf = false;
-                } else {
-                  const passOk =
-                    !(passerelleDeployed && this.isNearPasserella(sx, sy, 1.5) && (!nearBrK || this.deckInfoAt(sx, sy, iMaxDeckZ) === null)) ||
-                    this.isModelSupported(sx, sy, sh, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.14, 0, iMaxDeckZ);
-                  if (!passOk) {
-                    smoothSurf = false;
-                  } else {
-                    const sz = this.surfaceZForModel(sx, sy, sh, s, soleList, chordZ, passerelleDeployed, 0, iMaxDeckZ);
-                    if (nearBrK) {
-                      checkedParapetK = true;
-                      if (this.hitsBridgeParapet(sx, sy, this.minBridgeClearZ(sx, sy, sz, sh, s), sh, s, true, 0, 0.015)) {
-                        allSup = false;
-                        smoothSurf = false;
-                        break;
-                      }
-                    }
-                    const onRamp = passerelleDeployed && this.isOnPasserellaRamp(sx, sy);
-                    if (Math.abs(sz - prevSampleZ) > (onRamp ? 0.18 : 0.14) || (!onRamp && Math.abs(sz - chordZ) > 0.12)) {
-                      smoothSurf = false;
-                    }
-                    prevSampleZ = sz;
-                    if (k === 4) knotZ[1] = sz;
-                    else if (k === 8) knotZ[2] = sz;
-                    else if (k === 12) knotZ[3] = sz;
-                  }
-                }
-              }
-              if (
-                nearBrK &&
-                !checkedParapetK &&
-                this.hitsBridgeParapet(sx, sy, this.minBridgeClearZ(sx, sy, chordZ, sh, s), sh, s, true, 0, 0.015)
-              ) {
-                allSup = false;
-                smoothSurf = false;
-                break;
-              }
-            }
-            if (smoothSurf && Math.abs(rz - prevSampleZ) > 0.14) smoothSurf = false;
-            if (smoothSurf) {
-              zK1 = knotZ[1];
-              zK2 = knotZ[2];
-              zK3 = knotZ[3];
-              interpMode = 'surface';
-              if (this.isNearBridge(entry.prevRx, entry.prevRy, 2.2) || this.isNearBridge(rx, ry, 2.2)) {
-                const knots = [entry.prevRz, zK1, zK2, zK3, rz];
-                for (let ki = 1; ki <= 3; ki += 1) {
-                  const t = ki * 0.25;
-                  const qx = entry.prevRx + (rx - entry.prevRx) * t;
-                  const qy = entry.prevRy + (ry - entry.prevRy) * t;
-                  const qh = lerpAngle(entry.prevH, p.heading, t);
-                  const cZ = this.minBridgeClearZ(qx, qy, knots[ki], qh, s);
-                  if (cZ > knots[ki]) knots[ki] = cZ;
-                }
-                const surfK1 = this.surfaceAt(entry.prevRx + (rx - entry.prevRx) * 0.25, entry.prevRy + (ry - entry.prevRy) * 0.25, passerelleDeployed, Infinity);
-                for (const u of [0.03, 0.06, 0.12, 0.18]) {
-                  const qx = entry.prevRx + (rx - entry.prevRx) * u;
-                  const qy = entry.prevRy + (ry - entry.prevRy) * u;
-                  const qh = lerpAngle(entry.prevH, p.heading, u);
-                  const baseL = entry.prevRz + (knots[1] - entry.prevRz) * (u * 4);
-                  const cZ = this.bridgeDeckFloorZ(qx, qy, baseL, qh, s, 0.30, undefined, true);
-                  if (cZ > baseL) {
-                    const need = entry.prevRz + (cZ - entry.prevRz) / (u * 4);
-                    if (need > knots[1] && need <= Math.min(cZ + 0.18, surfK1 + 0.22)) knots[1] = need;
-                  }
-                }
-                const surfK3 = this.surfaceAt(entry.prevRx + (rx - entry.prevRx) * 0.75, entry.prevRy + (ry - entry.prevRy) * 0.75, passerelleDeployed, Infinity);
-                for (const u of [0.82, 0.88, 0.94, 0.97]) {
-                  const qx = entry.prevRx + (rx - entry.prevRx) * u;
-                  const qy = entry.prevRy + (ry - entry.prevRy) * u;
-                  const qh = lerpAngle(entry.prevH, p.heading, u);
-                  const w3 = (1 - u) * 4;
-                  const baseR = rz + (knots[3] - rz) * w3;
-                  const cZ = this.bridgeDeckFloorZ(qx, qy, baseR, qh, s, 0.30, undefined, true);
-                  if (cZ > baseR) {
-                    const need = rz + (cZ - rz) / w3;
-                    if (need > knots[3] && need <= Math.min(cZ + 0.18, surfK3 + 0.22)) knots[3] = need;
-                  }
-                }
-                const maxSegDz = 2.12 * 0.25 * stepDt;
-                knots[0] = entry.prevRz;
-                knots[4] = rz;
-                for (let ki = 1; ki <= 3; ki += 1) {
-                  if (knots[ki] > knots[ki - 1] + maxSegDz) knots[ki] = knots[ki - 1] + maxSegDz;
-                }
-                for (let ki = 3; ki >= 1; ki -= 1) {
-                  if (knots[ki] > knots[ki + 1] + maxSegDz) knots[ki] = knots[ki + 1] + maxSegDz;
-                }
-                zK1 = knots[1];
-                zK2 = knots[2];
-                zK3 = knots[3];
-              }
-            } else {
-              zK1 = entry.prevRz + (rz - entry.prevRz) * 0.25;
-              zK2 = entry.prevRz + (rz - entry.prevRz) * 0.50;
-              zK3 = entry.prevRz + (rz - entry.prevRz) * 0.75;
-              const bothGroundNearPass = passerelleDeployed && entry.prevRz < 1.35 && rz < 1.35;
-              const chordCrossesPass =
-                bothGroundNearPass &&
-                (this.isOnPasserella((entry.prevRx + rx) * 0.5, (entry.prevRy + ry) * 0.5, -0.24) ||
-                  this.passerellaZAt(entry.prevRx + (rx - entry.prevRx) * 0.25, entry.prevRy + (ry - entry.prevRy) * 0.25, -0.24) >= 1.44 ||
-                  this.passerellaZAt(entry.prevRx + (rx - entry.prevRx) * 0.75, entry.prevRy + (ry - entry.prevRy) * 0.75, -0.24) >= 1.44);
-              if (bothGroundNearPass && (isGroundOnlyPasserella || chordCrossesPass) && tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, true, entry.prevRz, rz, entry.prevH, p.heading)) {
-                interpMode = 'curve';
-              } else if (chordCrossesPass) {
-                interpMode = 'hold';
-              } else {
-                interpMode = allSup
-                  ? 'ramp'
-                  : tryCornerCurve(entry.prevRx, entry.prevRy, rx, ry, false, entry.prevRz, rz, entry.prevH, p.heading)
-                    ? 'curve'
-                    : 'hold';
-              }
-              // Lift the 5-knot ramp/curve height spline cleanly above any bridge deck slab crossed mid-tick
-              // so 60 Hz feet never sink into stone abutments/steps (R18).
-              const nearBridgeStep = this.isNearBridge(entry.prevRx, entry.prevRy, 2.2) || this.isNearBridge(rx, ry, 2.2);
-              if ((interpMode === 'ramp' || interpMode === 'curve') && nearBridgeStep) {
-                const prevE = entry;
-                const sampleXYH = (u: number): [number, number, number] => {
-                  if (interpMode === 'curve') {
-                    const u1 = 1 - u;
-                    return [
-                      u1 * u1 * prevE.prevRx + 2 * u1 * u * curveMidX + u * u * rx,
-                      u1 * u1 * prevE.prevRy + 2 * u1 * u * curveMidY + u * u * ry,
-                      lerpAngle(prevE.prevH, p.heading, u),
-                    ];
-                  }
-                  return [
-                    prevE.prevRx + (rx - prevE.prevRx) * u,
-                    prevE.prevRy + (ry - prevE.prevRy) * u,
-                    lerpAngle(prevE.prevH, p.heading, u),
-                  ];
-                };
-                const prevOffBridge = this.deckInfoAt(entry.prevRx, entry.prevRy, entry.prevTargetZ) === null;
-                const curOffBridge = this.deckInfoAt(rx, ry, maxDeckZ) === null;
-                const onPassTransition =
-                  passerelleDeployed &&
-                  (this.isOnPasserella(entry.prevRx, entry.prevRy) || this.isOnPasserella(rx, ry));
-                if (prevOffBridge !== curOffBridge && !onPassTransition) {
-                  // Exact 3-phase bridge-abutment step (R20): walk flat on paving up to exact stone step `uEdge`,
-                  // step smoothly up/down the 25 cm bottom stair right at `uEdge` (<= 1.75 m/s, <= 0.25 m above paving),
-                  // then follow bridge arch continuously with zero floating, zero slab clips, and C0 continuity (< 0.01 mm/us)!
-                  const fNoRamp = (u: number): number => {
-                    const [qx, qy, qh] = sampleXYH(u);
-                    const linRef = prevE.prevRz + (rz - prevE.prevRz) * u;
-                    return this.bridgeDeckFloorZ(qx, qy, groundZ(qx, qy), qh, s, 0, undefined, false, linRef);
-                  };
-                  const onAnyU = (u: number): boolean => {
-                    const [qx, qy] = sampleXYH(u);
-                    return fNoRamp(u) > groundZ(qx, qy) + 0.01;
-                  };
-                  const onShoeU = (u: number): boolean => {
-                    const [qx, qy] = sampleXYH(u);
-                    return fNoRamp(u) > groundZ(qx, qy) + 0.20;
-                  };
-                  const f0 = fNoRamp(0);
-                  const f1 = fNoRamp(1);
-                  zK1 = entry.prevRz - f0;
-                  zK2 = rz - f1;
-                  if (prevOffBridge) {
-                    bridgeStep = 2;
-                    let lo = 0;
-                    let hi = 1;
-                    if (onAnyU(0)) {
-                      lo = 0;
-                      hi = 0;
-                    } else {
-                      for (let it = 0; it < 12; it += 1) {
-                        const mid = 0.5 * (lo + hi);
-                        if (onAnyU(mid)) hi = mid;
-                        else lo = mid;
-                      }
-                    }
-                    bsUEdge = lo;
-                    let sLo = bsUEdge;
-                    let sHi = 1;
-                    if (!onShoeU(1)) {
-                      sHi = hi;
-                    } else {
-                      for (let it = 0; it < 12; it += 1) {
-                        const mid = 0.5 * (sLo + sHi);
-                        if (onShoeU(mid)) sHi = mid;
-                        else sLo = mid;
-                      }
-                    }
-                    const uEdgeHi = bsUEdge;
-                    bsZLo = fNoRamp(bsUEdge);
-                    bsZHi = Math.max(fNoRamp(hi), fNoRamp(sHi));
-                    const fBridgeU = (u: number): number => Math.max(bsZHi, fNoRamp(u));
-                    const stepRise = Math.max(0, bsZHi - bsZLo);
-                    const spanU = 1 - uEdgeHi;
-                    const qf: number[] = [bsZHi];
-                    for (let qi = 1; qi < 16; qi += 1) qf.push(fBridgeU(uEdgeHi + (spanU * qi) / 16));
-                    qf.push(Math.max(bsZHi, f1));
-                    const effSd =
-                      interpMode === 'curve'
-                        ? Math.hypot(curveMidX - entry.prevRx, curveMidY - entry.prevRy) + Math.hypot(rx - curveMidX, ry - curveMidY)
-                        : sd;
-                    const totalVert = Math.abs(rz - entry.prevRz);
-                    const baseCap =
-                      (interpMode === 'curve' ? 2.45 : 2.50) +
-                      Math.min(interpMode === 'curve' ? 1.85 : 2.35, Math.max(0, totalVert - 0.85) * 3.0);
-                    const hCap = Math.max(baseCap, effSd * 1.35);
-                    const mPre = bsUEdge > 1e-4 ? (bsUEdge * effSd) / hCap : 0;
-                    const mE = (spanU * effSd) / (16 * hCap);
-                    const dzs: number[] = [];
-                    for (let qi = 0; qi < 16; qi += 1) dzs.push(Math.abs(qf[qi + 1] - qf[qi]));
-                    const stepD = stepRise > 0.0005 ? stepRise : 0;
-                    const budget = Math.max(16 * mE + 0.02, 1 - mPre);
-                    let vLo = 0.05;
-                    let vHi = 8.0;
-                    for (let wi = 0; wi < 14; wi += 1) {
-                      const vm = 0.5 * (vLo + vHi);
-                      let sumT = stepD > 0 ? Math.min(0.28, stepD / vm) : 0;
-                      for (let qi = 0; qi < 16; qi += 1) sumT += Math.max(mE, dzs[qi] / vm);
-                      if (sumT > budget) vLo = vm;
-                      else vHi = vm;
-                    }
-                    const tsF = stepD > 0 ? Math.min(0.28, stepD / vHi) : 0;
-                    const segT: number[] = [];
-                    let sumSeg = 0;
-                    for (let qi = 0; qi < 16; qi += 1) {
-                      const ti = Math.max(mE, dzs[qi] / vHi);
-                      segT.push(ti);
-                      sumSeg += ti;
-                    }
-                    const qScale = budget / Math.max(1e-6, tsF + sumSeg);
-                    const stepCap = stepD > 0 ? Math.min(budget * 0.5, Math.max(0.235, stepD / 1.95)) : 0;
-                    const stepActual = Math.min(stepCap, tsF * qScale);
-                    const segScale = (budget - stepActual) / Math.max(1e-6, sumSeg);
-                    bsTimes = [mPre, mPre + stepActual];
-                    let acc = bsTimes[1];
-                    for (let qi = 0; qi < 16; qi += 1) {
-                      acc += segT[qi] * segScale;
-                      bsTimes.push(qi === 15 ? 1 : acc);
-                    }
-                    stepT = uEdgeHi;
-                  } else {
-                    bridgeStep = -2;
-                    let lo = 0;
-                    let hi = 1;
-                    if (onAnyU(1)) {
-                      lo = 1;
-                      hi = 1;
-                    } else {
-                      for (let it = 0; it < 12; it += 1) {
-                        const mid = 0.5 * (lo + hi);
-                        if (onAnyU(mid)) lo = mid;
-                        else hi = mid;
-                      }
-                    }
-                    bsUEdge = hi;
-                    let sLo = 0;
-                    let sHi = bsUEdge;
-                    if (!onShoeU(0)) {
-                      sLo = lo;
-                    } else {
-                      for (let it = 0; it < 12; it += 1) {
-                        const mid = 0.5 * (sLo + sHi);
-                        if (onShoeU(mid)) sLo = mid;
-                        else sHi = mid;
-                      }
-                    }
-                    const uEdgeHi = bsUEdge;
-                    bsZHi = Math.max(fNoRamp(lo), fNoRamp(sLo));
-                    bsZLo = fNoRamp(bsUEdge);
-                    const fBridgeU = (u: number): number => Math.max(bsZHi, fNoRamp(u));
-                    const stepDrop = Math.max(0, bsZHi - bsZLo);
-                    const qf: number[] = [Math.max(bsZHi, f0)];
-                    for (let qi = 1; qi < 16; qi += 1) qf.push(fBridgeU((uEdgeHi * qi) / 16));
-                    qf.push(bsZHi);
-                    const effSd =
-                      interpMode === 'curve'
-                        ? Math.hypot(curveMidX - entry.prevRx, curveMidY - entry.prevRy) + Math.hypot(rx - curveMidX, ry - curveMidY)
-                        : sd;
-                    const totalVert = Math.abs(rz - entry.prevRz);
-                    const baseCap =
-                      (interpMode === 'curve' ? 2.45 : 2.50) +
-                      Math.min(interpMode === 'curve' ? 1.85 : 2.35, Math.max(0, totalVert - 0.85) * 3.0);
-                    const hCap = Math.max(baseCap, effSd * 1.35);
-                    const mPost = bsUEdge < 0.9999 ? ((1 - bsUEdge) * effSd) / hCap : 0;
-                    const mE = (uEdgeHi * effSd) / (16 * hCap);
-                    const dzs: number[] = [];
-                    for (let qi = 0; qi < 16; qi += 1) dzs.push(Math.abs(qf[qi + 1] - qf[qi]));
-                    const stepD = stepDrop > 0.0005 ? stepDrop : 0;
-                    const budget = Math.max(16 * mE + 0.02, 1 - mPost);
-                    let vLo = 0.05;
-                    let vHi = 8.0;
-                    for (let wi = 0; wi < 14; wi += 1) {
-                      const vm = 0.5 * (vLo + vHi);
-                      let sumT = stepD > 0 ? Math.min(0.28, stepD / vm) : 0;
-                      for (let qi = 0; qi < 16; qi += 1) sumT += Math.max(mE, dzs[qi] / vm);
-                      if (sumT > budget) vLo = vm;
-                      else vHi = vm;
-                    }
-                    const tsF = stepD > 0 ? Math.min(0.28, stepD / vHi) : 0;
-                    const segT: number[] = [];
-                    let sumSeg = 0;
-                    for (let qi = 0; qi < 16; qi += 1) {
-                      const ti = Math.max(mE, dzs[qi] / vHi);
-                      segT.push(ti);
-                      sumSeg += ti;
-                    }
-                    const qScale = budget / Math.max(1e-6, tsF + sumSeg);
-                    const stepCap = stepD > 0 ? Math.min(budget * 0.5, Math.max(0.235, stepD / 1.95)) : 0;
-                    const stepActual = Math.min(stepCap, tsF * qScale);
-                    const segScale = (budget - stepActual) / Math.max(1e-6, sumSeg);
-                    bsTimes = [];
-                    let acc = 0;
-                    for (let qi = 0; qi < 16; qi += 1) {
-                      acc += segT[qi] * segScale;
-                      bsTimes.push(acc);
-                    }
-                    bsTimes.push(acc + stepActual);
-                    stepT = uEdgeHi;
-                  }
-                } else {
-                  const zStart = entry.prevRz;
-                  const zEnd = rz;
-                  const knotGaitAmp = Math.max(0.30, moving ? Math.min(1, p.speedMs / 1.25) * gaitScale : 0.30);
-                  const knots = [zStart, zStart, zStart, zStart, zEnd];
-                  const knotSurf = [zStart, zStart, zStart, zStart, zEnd];
-                  for (let ki = 1; ki <= 3; ki += 1) {
-                    const uC = ki * 0.25;
-                    const [qxC, qyC, qhC] = sampleXYH(uC);
-                    const qDeckTgt = this.bridgeTargetFor(qxC, qyC, entry.prevPz + (p.z - entry.prevPz) * uC, passerelleDeployed);
-                    const surfC = this.surfaceAt(qxC, qyC, passerelleDeployed, qDeckTgt);
-                    knotSurf[ki] = surfC;
-                    const linZ = zStart + (zEnd - zStart) * uC;
-                    let req = Math.max(linZ, surfC <= Math.max(zStart, zEnd) + 0.20 ? surfC : linZ);
-                    const cZ0 = this.bridgeDeckFloorZ(qxC, qyC, req, qhC, s, knotGaitAmp, undefined, true);
-                    if (cZ0 > req) req = cZ0;
-                    knots[ki] = req;
-                  }
-                  for (const u of [0.06, 0.12, 0.18]) {
-                    const [qx, qy, qh] = sampleXYH(u);
-                    const baseL = zStart + (knots[1] - zStart) * (u * 4);
-                    const cZ = this.bridgeDeckFloorZ(qx, qy, baseL, qh, s, knotGaitAmp, undefined, true);
-                    if (cZ > baseL) {
-                      const need = zStart + (cZ - zStart) / (u * 4);
-                      const cap1 = knotSurf[1] + 0.26;
-                      if (need > knots[1] && need <= Math.min(cZ + 0.18, cap1)) knots[1] = need;
-                    }
-                  }
-                  // Also cover interior segments [0.25, 0.50] and [0.50, 0.75] at full pedestrian gait amplitude so a
-                  // swung shoe grazing a bridge abutment mid-segment never relies on a discontinuous render-time floor lift (R21).
-                  for (const [u, ka, kb] of [
-                    [0.33, 1, 2],
-                    [0.42, 1, 2],
-                    [0.58, 2, 3],
-                    [0.67, 2, 3],
-                  ] as const) {
-                    const [qx, qy, qh] = sampleXYH(u);
-                    const fSeg = (u - ka * 0.25) * 4;
-                    const baseM = knots[ka] + (knots[kb] - knots[ka]) * fSeg;
-                    const cZ = this.bridgeDeckFloorZ(qx, qy, baseM, qh, s, knotGaitAmp, undefined, false);
-                    if (cZ > baseM) {
-                      const capA = knotSurf[ka] + 0.26;
-                      const capB = knotSurf[kb] + 0.26;
-                      if (cZ > knots[ka] && cZ <= capA) knots[ka] = cZ;
-                      if (cZ > knots[kb] && cZ <= capB) knots[kb] = cZ;
-                    }
-                  }
-                  for (const u of [0.82, 0.88, 0.94]) {
-                    const [qx, qy, qh] = sampleXYH(u);
-                    const w3 = (1 - u) * 4;
-                    const baseR = zEnd + (knots[3] - zEnd) * w3;
-                    const cZ = this.bridgeDeckFloorZ(qx, qy, baseR, qh, s, knotGaitAmp, undefined, true);
-                    if (cZ > baseR) {
-                      const need = zEnd + (cZ - zEnd) / w3;
-                      const cap3 = knotSurf[3] + 0.26;
-                      if (need > knots[3] && need <= Math.min(cZ + 0.18, cap3)) knots[3] = need;
-                    }
-                  }
-                  const maxSegDz = 2.12 * 0.25 * stepDt;
-                  knots[0] = entry.prevRz;
-                  knots[4] = rz;
-                  for (let ki = 1; ki <= 3; ki += 1) {
-                    if (knots[ki] > knots[ki - 1] + maxSegDz) knots[ki] = knots[ki - 1] + maxSegDz;
-                  }
-                  for (let ki = 3; ki >= 1; ki -= 1) {
-                    if (knots[ki] > knots[ki + 1] + maxSegDz) knots[ki] = knots[ki + 1] + maxSegDz;
-                  }
-                  zK1 = knots[1];
-                  zK2 = knots[2];
-                  zK3 = knots[3];
-                }
-              }
-            }
-          } else {
-            interpMode = 'hold';
-          }
-        } else {
-          interpMode = onElevated ? 'surface' : 'linear';
-        }
-        // Compute continuous 5-knot gait-amplitude spline + continuous walking phase across EVERY tick & mode
-        // (zero 60-frame rigid slides on curves/ramps and zero 2-microsecond vertex jumps at alpha = 1, R18!).
-        const stepDistNew = entry && entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
-        const canWalkNow = moving && (!entry || !entry.hasPrev || stepDistNew > 0.02 * stepDt);
-        const speedAmp = canWalkNow ? Math.min(1, p.speedMs / 1.25) : 0;
-        const curGaitAmp = speedAmp * gaitScale;
-        const nearBridgeTick =
-          entry && entry.hasPrev
-            ? this.isNearBridge(entry.prevRx, entry.prevRy, 2.2) || this.isNearBridge(rx, ry, 2.2)
-            : this.isNearBridge(rx, ry, 2.2);
-        const prevGaitAmp = entry && entry.hasPrev ? entry.prevGaitAmp : curGaitAmp;
-        let gK1 = interpMode === 'linear' ? prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.25 : Math.min(prevGaitAmp, curGaitAmp);
-        let gK2 = interpMode === 'linear' ? prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.50 : gK1;
-        let gK3 = interpMode === 'linear' ? prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.75 : gK1;
-        if (entry && entry.hasPrev && speedAmp > 0 && (interpMode === 'surface' || interpMode === 'ramp' || interpMode === 'curve')) {
-          const prevE = entry;
-          const evalPosAt = (t: number): { qx: number; qy: number; qz: number; qh: number } => {
-            let uX = t;
-            let qz = rz;
-            if (bridgeStep === 0) {
-              const f = t * 4;
-              if (f <= 1) qz = prevE.prevRz + (zK1 - prevE.prevRz) * f;
-              else if (f <= 2) qz = zK1 + (zK2 - zK1) * (f - 1);
-              else if (f <= 3) qz = zK2 + (zK3 - zK2) * (f - 2);
-              else qz = zK3 + (rz - zK3) * (f - 3);
-            }
-            let bsStepZ: number | null = null;
-            if (bridgeStep === 2 && bsTimes) {
-              const uEdgeHi = stepT;
-              const spanU = 1 - uEdgeHi;
-              if (t <= bsTimes[0]) {
-                uX = bsTimes[0] > 1e-6 ? bsUEdge * (t / bsTimes[0]) : bsUEdge;
-              } else if (t < bsTimes[1]) {
-                uX = bsUEdge;
-                const fr = (t - bsTimes[0]) / Math.max(1e-6, bsTimes[1] - bsTimes[0]);
-                bsStepZ = bsZLo + (bsZHi - bsZLo) * fr;
-              } else {
-                uX = 1;
-                for (let qi = 0; qi < 16; qi += 1) {
-                  const ta = bsTimes[1 + qi];
-                  const tb = bsTimes[2 + qi];
-                  if (t <= tb || qi === 15) {
-                    const fr = (t - ta) / Math.max(1e-6, tb - ta);
-                    uX = uEdgeHi + (spanU * (qi + Math.min(1, Math.max(0, fr)))) / 16;
-                    break;
-                  }
-                }
-              }
-            } else if (bridgeStep === -2 && bsTimes) {
-              const uEdgeHi = stepT;
-              if (t <= bsTimes[15]) {
-                uX = uEdgeHi;
-                for (let qi = 0; qi < 16; qi += 1) {
-                  const ta = qi === 0 ? 0 : bsTimes[qi - 1];
-                  const tb = bsTimes[qi];
-                  if (t <= tb || qi === 15) {
-                    const fr = (t - ta) / Math.max(1e-6, tb - ta);
-                    uX = (uEdgeHi * (qi + Math.min(1, Math.max(0, fr)))) / 16;
-                    break;
-                  }
-                }
-              } else if (t < bsTimes[16]) {
-                uX = bsUEdge;
-                const fr = (t - bsTimes[15]) / Math.max(1e-6, bsTimes[16] - bsTimes[15]);
-                bsStepZ = bsZHi + (bsZLo - bsZHi) * fr;
-              } else {
-                uX = bsUEdge + (1 - bsUEdge) * ((t - bsTimes[16]) / Math.max(1e-6, 1 - bsTimes[16]));
-              }
-            }
-            let qx: number;
-            let qy: number;
-            if (interpMode === 'curve') {
-              const u1 = 1 - uX;
-              qx = u1 * u1 * prevE.prevRx + 2 * u1 * uX * curveMidX + uX * uX * rx;
-              qy = u1 * u1 * prevE.prevRy + 2 * u1 * uX * curveMidY + uX * uX * ry;
-            } else {
-              qx = prevE.prevRx + (rx - prevE.prevRx) * uX;
-              qy = prevE.prevRy + (ry - prevE.prevRy) * uX;
-            }
-            const qh = lerpAngle(prevE.prevH, p.heading, uX);
-            if (bridgeStep === 2 || bridgeStep === -2) {
-              const linRef = prevE.prevRz + (rz - prevE.prevRz) * uX;
-              const onBridgeSide = bridgeStep === 2 ? (bsTimes !== null && t >= bsTimes[1]) : (bsTimes !== null && t <= bsTimes[15]);
-              let fNow = bsStepZ !== null ? bsStepZ : this.bridgeDeckFloorZ(qx, qy, groundZ(qx, qy), qh, s, 0, undefined, false, linRef);
-              if (onBridgeSide && fNow < bsZHi) fNow = bsZHi;
-              qz = fNow + zK1 * (1 - t) + zK2 * t;
-            }
-            return { qx, qy, qz, qh };
-          };
-          const safeAmpAt = (t: number, capAmp = speedAmp): number => {
-            if (capAmp <= 0) return 0;
-            const { qx, qy, qz, qh } = evalPosAt(t);
-            const qSimZ = bridgeStep !== 0 ? qz : prevE.prevPz + (p.z - prevE.prevPz) * t;
-            const qMaxDeck = this.bridgeTargetFor(qx, qy, qSimZ, passerelleDeployed);
-            return speedAmp * this.maxGaitScaleAt(qx, qy, qh, s, qz, passerelleDeployed, qMaxDeck, Math.min(1.0, capAmp / speedAmp));
-          };
-          const nearBrGait = nearBridgeTick && !(stepDistNew <= 0.25 && bridgeStep === 0 && interpMode === 'surface');
-          if (!nearBrGait) {
-            const a4 = safeAmpAt(0.50);
-            if (
-              interpMode === 'surface' &&
-              prevGaitAmp >= speedAmp - 0.001 &&
-              curGaitAmp >= speedAmp - 0.001 &&
-              a4 >= speedAmp - 0.001
-            ) {
-              gK1 = speedAmp;
-              gK2 = speedAmp;
-              gK3 = speedAmp;
-            } else {
-              const a2 = safeAmpAt(0.25, a4);
-              const a6 = safeAmpAt(0.75, a4);
-              gK1 = Math.min(prevGaitAmp, a2, a4);
-              gK2 = Math.min(a2, a4, a6);
-              gK3 = Math.min(a4, a6, curGaitAmp);
-            }
-          } else {
-            const a2 = safeAmpAt(0.25);
-            const a4 = safeAmpAt(0.50);
-            const a6 = safeAmpAt(0.75);
-            if (
-              bridgeStep === 0 &&
-              interpMode === 'surface' &&
-              prevGaitAmp >= speedAmp - 0.001 &&
-              curGaitAmp >= speedAmp - 0.001 &&
-              a2 >= speedAmp - 0.001 &&
-              a4 >= speedAmp - 0.001 &&
-              a6 >= speedAmp - 0.001
-            ) {
-              gK1 = speedAmp;
-              gK2 = speedAmp;
-              gK3 = speedAmp;
-            } else {
-              const a3 = safeAmpAt(0.375, Math.max(a2, a4));
-              const a5 = safeAmpAt(0.625, Math.max(a4, a6));
-              let k1 = Math.min(a2, a3);
-              if (k1 > 0) k1 = Math.min(k1, safeAmpAt(0.06, k1));
-              if (k1 > 0) k1 = Math.min(k1, safeAmpAt(0.16, k1));
-              let k3 = Math.min(a5, a6);
-              if (k3 > 0) k3 = Math.min(k3, safeAmpAt(0.84, k3));
-              if (k3 > 0) k3 = Math.min(k3, safeAmpAt(0.94, k3));
-              gK1 = k1;
-              gK2 = Math.min(a3, a4, a5);
-              gK3 = k3;
-              if (prevGaitAmp < gK1 && gK1 > 0) gK1 = Math.min(gK1, safeAmpAt(0.02, gK1));
-              if (curGaitAmp < gK3 && gK3 > 0) gK3 = Math.min(gK3, safeAmpAt(0.98, gK3));
-            }
-          }
-        }
-        const tauInit = Math.PI * 2;
-        const gaitFreq = 3.8 + p.speedMs * 2.4;
-        const rawInitPhase = (animSeconds - clampedAlpha * stepDt) * gaitFreq + p.id * 1.37;
-        const basePhase = entry && entry.hasPrev ? entry.prevPhase : ((rawInitPhase % tauInit) + tauInit) % tauInit;
-        const endPhase = canWalkNow ? basePhase + gaitFreq * stepDt : basePhase;
-        if (entry) {
-          entry.px = p.x;
-          entry.py = p.y;
-          entry.pz = p.z;
-          entry.ph = p.heading;
-          entry.s = s;
-          entry.moving = moving;
-          entry.hasCart = wantsCart;
-          entry.rx = rx;
-          entry.ry = ry;
-          entry.rz = rz;
-          entry.shZ = shZ;
-          entry.shNx = shNx;
-          entry.shNy = shNy;
-          entry.shNz = shNz;
-          entry.shScale = shScale;
-          entry.cx = cx;
-          entry.cy = cy;
-          entry.cz = cz;
-          entry.ch = ch;
-          entry.cPitch = cPitch;
-          entry.onElevated = onElevated;
-          entry.targetZ = maxDeckZ;
-          entry.interpMode = interpMode;
-          entry.curveMidX = curveMidX;
-          entry.curveMidY = curveMidY;
-          entry.zK1 = zK1;
-          entry.zK2 = zK2;
-          entry.zK3 = zK3;
-          entry.bridgeStep = bridgeStep;
-          entry.stepT = stepT;
-          entry.stepZ = stepZ;
-          entry.bsUEdge = bsUEdge;
-          entry.bsZLo = bsZLo;
-          entry.bsZHi = bsZHi;
-          entry.bsTimes = bsTimes;
-          entry.gaitScale = gaitScale;
-          entry.curGaitAmp = curGaitAmp;
-          entry.gK1 = gK1;
-          entry.gK2 = gK2;
-          entry.gK3 = gK3;
-          entry.endPhase = endPhase;
-          entry.nearBridgeTick = nearBridgeTick;
-          entry.seenTick = tick;
-          entry.dirty = true;
-          entry.cheap = false;
-        } else {
-          entry = {
-            px: p.x,
-            py: p.y,
-            pz: p.z,
-            ph: p.heading,
-            s,
-            moving,
-            hasCart: wantsCart,
-            rx,
-            ry,
-            rz,
-            shZ,
-            shNx,
-            shNy,
-            shNz,
-            shScale,
-            cx,
-            cy,
-            cz,
-            ch,
-            cPitch,
-            hasPrev: false,
-            prevPz: p.z,
-            prevRx: rx,
-            prevRy: ry,
-            prevRz: rz,
-            prevShZ: shZ,
-            prevShNx: shNx,
-            prevShNy: shNy,
-            prevShNz: shNz,
-            prevShScale: shScale,
-            prevH: p.heading,
-            prevHasCart: wantsCart,
-            prevCx: cx,
-            prevCy: cy,
-            prevCz: cz,
-            prevCh: ch,
-            prevCPitch: cPitch,
-            onElevated,
-            prevOnElevated: onElevated,
-            targetZ: maxDeckZ,
-            prevTargetZ: maxDeckZ,
-            interpMode,
-            curveMidX,
-            curveMidY,
-            zK1,
-            zK2,
-            zK3,
-            bridgeStep,
-            stepT,
-            stepZ,
-            bsUEdge,
-            bsZLo,
-            bsZHi,
-            bsTimes,
-            gaitScale,
-            prevGaitScale: gaitScale,
-            curGaitAmp,
-            prevGaitAmp: curGaitAmp,
-            gK1: curGaitAmp,
-            gK2: curGaitAmp,
-            gK3: curGaitAmp,
-            prevPhase: basePhase,
-            endPhase,
-            lastPhase: endPhase,
-            lastGaitAmp: curGaitAmp,
-            lastX: rx,
-            lastY: ry,
-            lastZ: rz,
-            nearBridgeTick,
-            seenTick: tick,
-            id: p.id,
-            dirty: true,
-            canInterp: false,
-            dH: 0,
-            trigH: NaN,
-            trigCos: 0,
-            trigSin: 0,
-            role: null,
-            prefBucket: 0,
-            cheap: false,
-            prevPx: p.x,
-            prevPy: p.y,
-          };
-          this.poseCache.set(p.id, entry);
-        }
+        entry = this.solveFull(p, entry, s, moving, wantsCart, passerelleDeployed, tick, animSeconds, clampedAlpha, stepDt);
+        rx = entry.rx;
+        ry = entry.ry;
+        rz = entry.rz;
+        shZ = entry.shZ;
+        shNx = entry.shNx;
+        shNy = entry.shNy;
+        shNz = entry.shNz;
+        shScale = entry.shScale;
+        cx = entry.cx;
+        cy = entry.cy;
+        cz = entry.cz;
+        ch = entry.ch;
+        cPitch = entry.cPitch;
       }
 
       entryAt[i] = entry;

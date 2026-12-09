@@ -108,4 +108,18 @@ describe('programs compiled ahead', () => {
     const offenders = files.filter((f) => /\brenderer\s*\.\s*compileAsync\s*\(/.test(readFileSync(f, 'utf8')));
     expect(offenders).toEqual([]);
   });
+
+  it('leaves a browser without parallel compile to link on the warm-up frames, behind the loading card', async () => {
+    // Without KHR_parallel_shader_compile three reports every program ready at once, so the wait ends at once
+    const programs: FakeProgram[] = [];
+    const ready = { ready: true, isReady: () => true };
+    expect(await settledWithin(compileAhead(rendererWith(programs), () => programs.push(ready)), 5)).toBe(true);
+    // and each program links on its first draw. The app draws the warm-up frames after that wait and lifts the
+    // card only once the GPU has finished them, so that first draw is never a frame on screen.
+    const main = readFileSync(join(import.meta.dirname, '../src/app/main.ts'), 'utf8');
+    const order = ['await programsReady;', 'stage.render(warmBloom);', 'await stage.whenGpuDone();', "loading.classList.add('is-hidden');"];
+    const at = order.map((line) => main.indexOf(line));
+    expect(at.every((i) => i > 0), `each of ${order.join(' / ')} is in main.ts`).toBe(true);
+    expect([...at].sort((a, b) => a - b)).toEqual(at);
+  });
 });
