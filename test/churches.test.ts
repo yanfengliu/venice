@@ -92,6 +92,29 @@ describe('church walls', async () => {
     }
   });
 
+  it('are brick: red-brown walls, not the cream of a plastered house', () => {
+    for (const b of churches) {
+      const mesh = buildBuildings([b]).group.getObjectByName('venice-landmarks-and-stone') as THREE.Mesh;
+      const pos = mesh.geometry.getAttribute('position');
+      const col = mesh.geometry.getAttribute('color');
+      const [cx, cy] = centroid(b.poly);
+      // Below the eaves there is only wall and glass; the white stone of a drum and lantern starts above them
+      const eaves = elevationAt(cx, cy) + b.h - GROUND_SLACK_M;
+      let wall = 0;
+      let brick = 0;
+      for (let i = 0; i < col.count; i += 1) {
+        if (pos.getY(i) >= eaves) continue;
+        const [r, g, bl] = [col.getX(i), col.getY(i), col.getZ(i)];
+        if (r === glass[0] && g === glass[1] && bl === glass[2]) continue;
+        wall += 1;
+        // Brick is far redder than it is green or blue; cream stucco and Istrian stone are nearly grey
+        if (r > g * 1.3 && r > bl * 1.5) brick += 1;
+      }
+      expect(wall, b.name).toBeGreaterThan(0);
+      expect(brick, b.name).toBe(wall);
+    }
+  });
+
   it('have tall windows on every long wall, lying on the wall and high up in it', () => {
     let windowed = 0;
     let blind = 0;
@@ -123,6 +146,13 @@ describe('church walls', async () => {
       // On the outside of the wall, where they can be seen (a window beside an inner corner may run into the
       // next wing of the same church)
       expect(outside, b.name).toBeGreaterThan(panes.length * 0.8);
+      // Round-headed, not a flat-topped slot: above the sill and the springing line the glass steps in through
+      // at least three more heights to its crown, and only a sliver of it reaches the crown
+      const heights = new Set(panes.map(([, , z]) => Math.round(z * 1000)));
+      expect(heights.size, b.name).toBeGreaterThanOrEqual(5);
+      const atCrown = panes.filter(([, , z]) => high - z < 0.005).length;
+      expect(atCrown, b.name).toBeGreaterThan(0);
+      expect(atCrown, b.name).toBeLessThan(panes.length * 0.15);
       // Above the heads of the people in the campo, under the eaves, and taller than wide. The ground under a
       // building is taken at one point of it, so heights are held to a hand's breadth
       expect(low, b.name).toBeGreaterThanOrEqual(3.2 - GROUND_SLACK_M);
