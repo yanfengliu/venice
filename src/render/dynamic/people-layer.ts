@@ -189,7 +189,26 @@ const SIN16 = Float64Array.from({ length: 16 }, (_, a) => Math.sin((a / 16) * Ma
 const GRID_CELL = 80;
 const STRUCT_CELL = 16;
 const SOLID_CELL = 2;
+/** How far from a person the open-paving solve may make a structure query, and the widest pad any structure query
+ *  adds to a bridge or passerella box before testing it (`isNearBridge` and `isNearPasserella` use up to 2.5 m). */
+const OPEN_REACH = 2;
+const MAX_QUERY_PAD = 2.5;
 const RING_SLAB_H = 8;
+
+/** True iff some box in `list` comes within `r` of `(x, y)` on both axes. */
+function boxWithin(
+  list: readonly { minX: number; maxX: number; minY: number; maxY: number }[] | undefined,
+  x: number,
+  y: number,
+  r: number,
+): boolean {
+  if (!list) return false;
+  for (let i = 0; i < list.length; i += 1) {
+    const b = list[i];
+    if (x >= b.minX - r && x <= b.maxX + r && y >= b.minY - r && y <= b.maxY + r) return true;
+  }
+  return false;
+}
 
 function cellKey(gx: number, gy: number): number {
   return (gx + 4096) * 8192 + (gy + 4096);
@@ -2631,6 +2650,245 @@ export class PeopleLayer {
     return Math.max(-0.58, Math.min(0.58, -Math.atan2(dz, 1.1)));
   }
 
+  /** True iff no bridge box and (when deployed) no passerella plank, corner or ramp box lies within
+   *  `OPEN_REACH + MAX_QUERY_PAD` of `(x, y)` on either axis. Every structure query reads the list of its own 16 m cell
+   *  and rejects a box the query point is outside of (padded by at most `MAX_QUERY_PAD`) before anything else, so each
+   *  query made within `OPEN_REACH` of `(x, y)` then answers "nothing here": no deck, no plank, not near either. */
+  private isOpenPaving(x: number, y: number, passerelleDeployed: boolean): boolean {
+    if (this.structCols === 0) return false;
+    const r = OPEN_REACH + MAX_QUERY_PAD;
+    const gx0 = Math.floor((x - r - this.structOriginX) / STRUCT_CELL);
+    const gx1 = Math.floor((x + r - this.structOriginX) / STRUCT_CELL);
+    const gy0 = Math.floor((y - r - this.structOriginY) / STRUCT_CELL);
+    const gy1 = Math.floor((y + r - this.structOriginY) / STRUCT_CELL);
+    if (gx0 < 0 || gx1 >= this.structCols || gy0 < 0 || gy1 >= this.structRows) return false;
+    const want = passerelleDeployed ? 3 : 1;
+    for (let gy = gy0; gy <= gy1; gy += 1) {
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        const idx = gy * this.structCols + gx;
+        const mask = this.structMask[idx] & want;
+        if (mask === 0) continue;
+        if ((mask & 1) !== 0 && boxWithin(this.bridgeCells[idx], x, y, r)) return false;
+        if ((mask & 2) !== 0) {
+          if (boxWithin(this.passCells[idx], x, y, r) || boxWithin(this.cornerCells[idx], x, y, r) || boxWithin(this.rampCells[idx], x, y, r)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  /** The solve for someone on open paving, where every bridge and passerella query within reach is known to find
+   *  nothing (see `isOpenPaving`): the general solve's arithmetic with those queries folded away. It covers the common
+   *  outcome only (position accepted, level ground, straight chord over land); for anything else it returns null,
+   *  having changed nothing, and the general solve decides. Otherwise it returns the updated or new cache entry. */
+  private solveOnOpenPaving(
+    p: Person,
+    entry: CachedPose | undefined,
+    s: number,
+    moving: boolean,
+    passerelleDeployed: boolean,
+    tick: number,
+    animSeconds: number,
+    clampedAlpha: number,
+    stepDt: number,
+  ): CachedPose | null {
+    const px = p.x;
+    const py = p.y;
+    if (this.soleVerts.length === 0 || !this.isOpenPaving(px, py, passerelleDeployed)) return null;
+    const heading = p.heading;
+    // bridgeTargetFor, deckInfoAt and surfaceAt at the simulation position: no deck, no plank, bare paving.
+    const g = elevationAt(px, py);
+    const maxDeckZ = p.z <= g + 0.08 ? -1e9 : p.z;
+    let rx = px;
+    let ry = py;
+    let z0 = g;
+    let supported = false;
+    if (moving) {
+      const laneOff = ((p.id % 5) - 2) * 0.34;
+      const candX = px + Math.sin(heading) * laneOff;
+      const candY = py - Math.cos(heading) * laneOff;
+      const candZ = elevationAt(candX, candY);
+      if (
+        Math.abs(candZ - g) <= 0.25 &&
+        this.isModelSupported(candX, candY, heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)
+      ) {
+        rx = candX;
+        ry = candY;
+        z0 = candZ;
+        supported = true;
+      }
+    }
+    if (!supported && !this.isModelSupported(px, py, heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) {
+      return null;
+    }
+    let hasPrev = false;
+    if (entry !== undefined) {
+      // The previous pose may lie anywhere (clock jumps), so its own bridge tests are made, not assumed.
+      if (this.isNearBridge(entry.rx, entry.ry, 1.4)) return null;
+      if (entry.hasPrev) {
+        hasPrev = true;
+        if (entry.prevOnElevated) return null;
+        const midX = (entry.prevRx + rx) * 0.5;
+        const midY = (entry.prevRy + ry) * 0.5;
+        if (!(Math.abs(midX - px) <= OPEN_REACH && Math.abs(midY - py) <= OPEN_REACH)) return null;
+        if (this.isNearBridge(entry.prevRx, entry.prevRy, 2.2)) return null;
+        if (!this.isOnSolidLand(midX, midY)) return null;
+      }
+    }
+    // isNearGroundStep: level paving within 0.65 m, so soles, shadow and stride need no fitting.
+    const e1 = elevationAt(rx + 0.65, ry + 0.65);
+    if (Math.abs(e1 - z0) > 0.005) return null;
+    const e2 = elevationAt(rx - 0.65, ry + 0.65);
+    if (Math.abs(e2 - z0) > 0.005) return null;
+    const e3 = elevationAt(rx + 0.65, ry - 0.65);
+    if (Math.abs(e3 - z0) > 0.005) return null;
+    const e4 = elevationAt(rx - 0.65, ry - 0.65);
+    if (Math.abs(e4 - z0) > 0.005) return null;
+    const rz = z0 - this.minSoleY * s;
+    let gaitScale = 1.0;
+    if (
+      moving &&
+      !(
+        this.isSolidDisk(rx, ry, 0.72 * Math.max(1, s)) &&
+        !(Math.abs(e1 - rz) > 0.005 || Math.abs(e2 - rz) > 0.005 || Math.abs(e3 - rz) > 0.005 || Math.abs(e4 - rz) > 0.005)
+      )
+    ) {
+      gaitScale = this.maxGaitScaleAt(rx, ry, heading, s, rz, passerelleDeployed, maxDeckZ);
+    }
+    const stepDistNew = entry !== undefined && hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
+    const canWalkNow = moving && (!hasPrev || stepDistNew > 0.02 * stepDt);
+    const speedAmp = canWalkNow ? Math.min(1, p.speedMs / 1.25) : 0;
+    const curGaitAmp = speedAmp * gaitScale;
+    const prevGaitAmp = entry !== undefined && hasPrev ? entry.prevGaitAmp : curGaitAmp;
+    const tauInit = Math.PI * 2;
+    const gaitFreq = 3.8 + p.speedMs * 2.4;
+    const rawInitPhase = (animSeconds - clampedAlpha * stepDt) * gaitFreq + p.id * 1.37;
+    const basePhase = entry !== undefined && hasPrev ? entry.prevPhase : ((rawInitPhase % tauInit) + tauInit) % tauInit;
+    const endPhase = canWalkNow ? basePhase + gaitFreq * stepDt : basePhase;
+    if (entry !== undefined) {
+      entry.px = px;
+      entry.py = py;
+      entry.pz = p.z;
+      entry.ph = heading;
+      entry.s = s;
+      entry.moving = moving;
+      entry.hasCart = false;
+      entry.rx = rx;
+      entry.ry = ry;
+      entry.rz = rz;
+      entry.shZ = z0;
+      entry.shNx = 0;
+      entry.shNy = 1;
+      entry.shNz = 0;
+      entry.shScale = s;
+      entry.cx = 0;
+      entry.cy = 0;
+      entry.cz = rz;
+      entry.ch = heading;
+      entry.cPitch = 0;
+      entry.onElevated = false;
+      entry.targetZ = maxDeckZ;
+      entry.interpMode = 'linear';
+      entry.curveMidX = rx;
+      entry.curveMidY = ry;
+      entry.zK1 = rz;
+      entry.zK2 = rz;
+      entry.zK3 = rz;
+      entry.bridgeStep = 0;
+      entry.stepT = 0;
+      entry.stepZ = rz;
+      entry.bsUEdge = 0;
+      entry.bsZLo = rz;
+      entry.bsZHi = rz;
+      entry.bsTimes = null;
+      entry.gaitScale = gaitScale;
+      entry.curGaitAmp = curGaitAmp;
+      entry.gK1 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.25;
+      entry.gK2 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.50;
+      entry.gK3 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.75;
+      entry.endPhase = endPhase;
+      entry.nearBridgeTick = false;
+      entry.seenTick = tick;
+      return entry;
+    }
+    const created: CachedPose = {
+      px,
+      py,
+      pz: p.z,
+      ph: heading,
+      s,
+      moving,
+      hasCart: false,
+      rx,
+      ry,
+      rz,
+      shZ: z0,
+      shNx: 0,
+      shNy: 1,
+      shNz: 0,
+      shScale: s,
+      cx: 0,
+      cy: 0,
+      cz: rz,
+      ch: heading,
+      cPitch: 0,
+      hasPrev: false,
+      prevPz: p.z,
+      prevRx: rx,
+      prevRy: ry,
+      prevRz: rz,
+      prevShZ: z0,
+      prevShNx: 0,
+      prevShNy: 1,
+      prevShNz: 0,
+      prevShScale: s,
+      prevH: heading,
+      prevHasCart: false,
+      prevCx: 0,
+      prevCy: 0,
+      prevCz: rz,
+      prevCh: heading,
+      prevCPitch: 0,
+      onElevated: false,
+      prevOnElevated: false,
+      targetZ: maxDeckZ,
+      prevTargetZ: maxDeckZ,
+      interpMode: 'linear',
+      curveMidX: rx,
+      curveMidY: ry,
+      zK1: rz,
+      zK2: rz,
+      zK3: rz,
+      bridgeStep: 0,
+      stepT: 0,
+      stepZ: rz,
+      bsUEdge: 0,
+      bsZLo: rz,
+      bsZHi: rz,
+      bsTimes: null,
+      gaitScale,
+      prevGaitScale: gaitScale,
+      curGaitAmp,
+      prevGaitAmp: curGaitAmp,
+      gK1: curGaitAmp,
+      gK2: curGaitAmp,
+      gK3: curGaitAmp,
+      prevPhase: basePhase,
+      endPhase,
+      lastPhase: endPhase,
+      lastGaitAmp: curGaitAmp,
+      lastX: rx,
+      lastY: ry,
+      lastZ: rz,
+      nearBridgeTick: false,
+      seenTick: tick,
+    };
+    this.poseCache.set(p.id, created);
+    return created;
+  }
+
   update(people: readonly Person[], animSeconds: number, passerelleDeployed = false, alpha = 1, stepDt = 1.0): void {
     if (this.buckets.length === 0) return;
     if (passerelleDeployed !== this.lastPasserelleDeployed) {
@@ -2674,16 +2932,23 @@ export class PeopleLayer {
       let cPitch = 0;
 
       let entry = this.poseCache.get(p.id);
-      if (
-        entry &&
+      let solved =
+        entry !== undefined &&
         entry.px === p.x &&
         entry.py === p.y &&
         entry.pz === p.z &&
         entry.ph === p.heading &&
         entry.s === s &&
         entry.moving === moving &&
-        entry.hasCart === wantsCart
-      ) {
+        entry.hasCart === wantsCart;
+      if (!solved && !wantsCart) {
+        const open = this.solveOnOpenPaving(p, entry, s, moving, passerelleDeployed, tick, animSeconds, clampedAlpha, stepDt);
+        if (open !== null) {
+          entry = open;
+          solved = true;
+        }
+      }
+      if (entry !== undefined && solved) {
         rx = entry.rx;
         ry = entry.ry;
         rz = entry.rz;
