@@ -132,6 +132,11 @@ interface CachedPose {
   /** Role the preferred crowd bucket was chosen for. */
   role: string | null;
   prefBucket: number;
+  /** True while this is the far pose of `solveCheap` (only ever set when `update` is given a view). */
+  cheap: boolean;
+  /** Simulation position at the last `capturePrev`, for the interpolated position the view tests use. */
+  prevPx: number;
+  prevPy: number;
 }
 
 // ---- Ground elevation -------------------------------------------------------------------------------------------
@@ -614,6 +619,18 @@ const WORKER_MODEL_IDS = [
   'venice-gondolier',
 ] as const;
 
+/** What the camera sees this frame. Passing one to `PeopleLayer.update` turns on frustum culling and the far pose. */
+export interface CrowdView {
+  /** Six frustum planes in three.js world space (x east, y up, z = -north), each [nx, ny, nz, d] with the normal pointing INTO the frustum, flattened to 24 numbers. A point p is inside when nx*px + ny*py + nz*pz + d >= 0 for all six. */
+  readonly planes: ArrayLike<number>;
+  /** Camera position in three.js world space. */
+  readonly camX: number;
+  readonly camY: number;
+  readonly camZ: number;
+  /** People farther than this from the camera (metres) get the cheap pose: simulation position, the cheap ground/deck height, plain stride — none of the parapet, gait-scale, shadow-fit or cart-pose solving. */
+  readonly detailDistance: number;
+}
+
 export class PeopleLayer {
   readonly group = new THREE.Group();
   readonly crowdMeshes: THREE.InstancedMesh[] = [];
@@ -691,6 +708,13 @@ export class PeopleLayer {
   private readonly entryAt: (CachedPose | undefined)[] = [];
   private lastPasserelleDeployed = false;
   private frameTick = 0;
+  /** The view's planes with unit normals, and how the last `update` split the crowd (see `viewCounts`). */
+  private readonly viewPlanes = new Float64Array(24);
+  private lastSolved = 0;
+  private lastCheap = 0;
+  private lastCulled = 0;
+  /** Lowest wheel (or chassis) vertex of the handcart model, for the far pose's cart height; NaN until first used. */
+  private cartMinY = NaN;
   /** Why the last `isModelSupported` call returned false: 1 = centre rejected (same for every pitch and spread),
    *  2 = a vertex or the penetration check rejected (same for every spread), 3 = the vertical spread limit rejected. */
   private supFailKind = 0;
@@ -1320,6 +1344,8 @@ export class PeopleLayer {
     for (const entry of this.poseCache.values()) {
       entry.hasPrev = true;
       entry.dirty = true;
+      entry.prevPx = entry.px;
+      entry.prevPy = entry.py;
       entry.prevPz = entry.pz;
       entry.prevRx = entry.rx;
       entry.prevRy = entry.ry;
@@ -1357,6 +1383,13 @@ export class PeopleLayer {
   renderedPositionOf(personId: number): { x: number; y: number; h: number } | null {
     const entry = this.poseCache.get(personId);
     return entry ? { x: entry.lastX, y: entry.lastY, h: entry.lastZ + 1.2 } : null;
+  }
+
+  /** How the last `update` treated the people it was given (riders excluded): `solved` were drawn with the full
+   *  pose, `cheap` were drawn with the far pose, `culled` were outside the view and not drawn. With no view everyone
+   *  drawn is `solved`. */
+  viewCounts(): { solved: number; cheap: number; culled: number } {
+    return { solved: this.lastSolved, cheap: this.lastCheap, culled: this.lastCulled };
   }
 
   private bridgesAtCell(x: number, y: number): BridgeRect[] | undefined {
@@ -3031,6 +3064,7 @@ export class PeopleLayer {
       entry.nearBridgeTick = false;
       entry.seenTick = tick;
       entry.dirty = true;
+      entry.cheap = false;
       return entry;
     }
     const created: CachedPose = {
@@ -3113,12 +3147,207 @@ export class PeopleLayer {
       trigSin: 0,
       role: null,
       prefBucket: 0,
+      cheap: false,
+      prevPx: px,
+      prevPy: py,
     };
     this.poseCache.set(p.id, created);
     return created;
   }
 
-  update(people: readonly Person[], animSeconds: number, passerelleDeployed = false, alpha = 1, stepDt = 1.0): void {
+  /** The far pose, for people beyond the view's `detailDistance` or outside its frustum: the simulation's own
+   *  position, heading and height, a level full-size shadow, the stride the walking speed gives, and a handcart
+   *  1.15 m straight ahead at the same height. It makes no geometry query at all: no lane offset or support search,
+   *  no parapet or deck-slab clearance, no shadow fit, no stride limit and no handcart placement search. Frames
+   *  between sub-steps interpolate it in a straight line like any other 'linear' pose. */
+  private solveCheap(
+    p: Person,
+    entry: CachedPose | undefined,
+    s: number,
+    moving: boolean,
+    wantsCart: boolean,
+    tick: number,
+    animSeconds: number,
+    clampedAlpha: number,
+    stepDt: number,
+  ): CachedPose {
+    const rx = p.x;
+    const ry = p.y;
+    const heading = p.heading;
+    const rz = p.z - this.minSoleY * s;
+    let cx = 0;
+    let cy = 0;
+    let cz = rz;
+    if (wantsCart) {
+      if (this.cartMinY !== this.cartMinY) {
+        const cv = this.wheelVerts.length > 0 ? this.wheelVerts : this.cartVerts;
+        let minY = cv.length > 0 ? Infinity : 0;
+        for (let i = 1; i < cv.length; i += 3) if (cv[i] < minY) minY = cv[i];
+        this.cartMinY = minY;
+      }
+      cx = rx + Math.cos(heading) * 1.15;
+      cy = ry + Math.sin(heading) * 1.15;
+      cz = p.z - this.cartMinY * 1.2;
+    }
+    const hasPrev = entry !== undefined && entry.hasPrev;
+    const stepDistNew = entry !== undefined && hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
+    const canWalkNow = moving && (!hasPrev || stepDistNew > 0.02 * stepDt);
+    const curGaitAmp = canWalkNow ? Math.min(1, p.speedMs / 1.25) : 0;
+    const prevGaitAmp = entry !== undefined && hasPrev ? entry.prevGaitAmp : curGaitAmp;
+    const tauInit = Math.PI * 2;
+    const gaitFreq = 3.8 + p.speedMs * 2.4;
+    const rawInitPhase = (animSeconds - clampedAlpha * stepDt) * gaitFreq + p.id * 1.37;
+    const basePhase = entry !== undefined && hasPrev ? entry.prevPhase : ((rawInitPhase % tauInit) + tauInit) % tauInit;
+    const endPhase = canWalkNow ? basePhase + gaitFreq * stepDt : basePhase;
+    if (entry !== undefined) {
+      entry.px = rx;
+      entry.py = ry;
+      entry.pz = p.z;
+      entry.ph = heading;
+      entry.s = s;
+      entry.moving = moving;
+      entry.hasCart = wantsCart;
+      entry.rx = rx;
+      entry.ry = ry;
+      entry.rz = rz;
+      entry.shZ = p.z;
+      entry.shNx = 0;
+      entry.shNy = 1;
+      entry.shNz = 0;
+      entry.shScale = s;
+      entry.cx = cx;
+      entry.cy = cy;
+      entry.cz = cz;
+      entry.ch = heading;
+      entry.cPitch = 0;
+      entry.onElevated = false;
+      entry.targetZ = -1e9;
+      entry.interpMode = 'linear';
+      entry.curveMidX = rx;
+      entry.curveMidY = ry;
+      entry.zK1 = rz;
+      entry.zK2 = rz;
+      entry.zK3 = rz;
+      entry.bridgeStep = 0;
+      entry.stepT = 0;
+      entry.stepZ = rz;
+      entry.bsUEdge = 0;
+      entry.bsZLo = rz;
+      entry.bsZHi = rz;
+      entry.bsTimes = null;
+      entry.gaitScale = 1;
+      entry.curGaitAmp = curGaitAmp;
+      entry.gK1 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.25;
+      entry.gK2 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.50;
+      entry.gK3 = prevGaitAmp + (curGaitAmp - prevGaitAmp) * 0.75;
+      if (!hasPrev) entry.prevPhase = basePhase;
+      entry.endPhase = endPhase;
+      entry.nearBridgeTick = false;
+      entry.seenTick = tick;
+      entry.dirty = true;
+      entry.cheap = true;
+      return entry;
+    }
+    const created: CachedPose = {
+      px: rx,
+      py: ry,
+      pz: p.z,
+      ph: heading,
+      s,
+      moving,
+      hasCart: wantsCart,
+      rx,
+      ry,
+      rz,
+      shZ: p.z,
+      shNx: 0,
+      shNy: 1,
+      shNz: 0,
+      shScale: s,
+      cx,
+      cy,
+      cz,
+      ch: heading,
+      cPitch: 0,
+      hasPrev: false,
+      prevPz: p.z,
+      prevRx: rx,
+      prevRy: ry,
+      prevRz: rz,
+      prevShZ: p.z,
+      prevShNx: 0,
+      prevShNy: 1,
+      prevShNz: 0,
+      prevShScale: s,
+      prevH: heading,
+      prevHasCart: wantsCart,
+      prevCx: cx,
+      prevCy: cy,
+      prevCz: cz,
+      prevCh: heading,
+      prevCPitch: 0,
+      onElevated: false,
+      prevOnElevated: false,
+      targetZ: -1e9,
+      prevTargetZ: -1e9,
+      interpMode: 'linear',
+      curveMidX: rx,
+      curveMidY: ry,
+      zK1: rz,
+      zK2: rz,
+      zK3: rz,
+      bridgeStep: 0,
+      stepT: 0,
+      stepZ: rz,
+      bsUEdge: 0,
+      bsZLo: rz,
+      bsZHi: rz,
+      bsTimes: null,
+      gaitScale: 1,
+      prevGaitScale: 1,
+      curGaitAmp,
+      prevGaitAmp: curGaitAmp,
+      gK1: curGaitAmp,
+      gK2: curGaitAmp,
+      gK3: curGaitAmp,
+      prevPhase: basePhase,
+      endPhase,
+      lastPhase: endPhase,
+      lastGaitAmp: curGaitAmp,
+      lastX: rx,
+      lastY: ry,
+      lastZ: rz,
+      nearBridgeTick: false,
+      seenTick: tick,
+      id: p.id,
+      dirty: true,
+      canInterp: false,
+      dH: 0,
+      trigH: NaN,
+      trigCos: 0,
+      trigSin: 0,
+      role: null,
+      prefBucket: 0,
+      cheap: true,
+      prevPx: rx,
+      prevPy: ry,
+    };
+    this.poseCache.set(p.id, created);
+    return created;
+  }
+
+  /** Write this frame's crowd. With `view` omitted every walker is solved and drawn. With a view, a person whose
+   *  bounding sphere (radius 1.6 m, 2.2 m with a handcart, centred 0.9 m above their interpolated simulation position,
+   *  which is within the lane offset of the drawn one) lies outside a frustum plane is neither solved nor drawn, and a
+   *  person farther than `detailDistance` from the camera gets the far pose of `solveCheap`. */
+  update(
+    people: readonly Person[],
+    animSeconds: number,
+    passerelleDeployed = false,
+    alpha = 1,
+    stepDt = 1.0,
+    view?: CrowdView,
+  ): void {
     if (this.buckets.length === 0) return;
     if (passerelleDeployed !== this.lastPasserelleDeployed) {
       this.poseCache.clear();
@@ -3136,6 +3365,40 @@ export class PeopleLayer {
     let shCount = 0;
     let cCount = 0;
     const shArr = this.shadowMesh ? (this.shadowMesh.instanceMatrix.array as Float32Array) : null;
+    // Entries kept alive this frame (drawn or culled) and how the drawn ones split between the two poses.
+    let seen = 0;
+    let nCheap = 0;
+    let nCulled = 0;
+    let planes: Float64Array | null = null;
+    let camX = 0;
+    let camY = 0;
+    let camZ = 0;
+    let detailSq = Infinity;
+    if (view !== undefined) {
+      planes = this.viewPlanes;
+      for (let k = 0; k < 24; k += 4) {
+        const nx = Number(view.planes[k]);
+        const ny = Number(view.planes[k + 1]);
+        const nz = Number(view.planes[k + 2]);
+        const len = Math.hypot(nx, ny, nz);
+        if (len > 0 && len < Infinity) {
+          planes[k] = nx / len;
+          planes[k + 1] = ny / len;
+          planes[k + 2] = nz / len;
+          planes[k + 3] = Number(view.planes[k + 3]) / len;
+        } else {
+          // A missing or degenerate plane culls nothing.
+          planes[k] = 0;
+          planes[k + 1] = 0;
+          planes[k + 2] = 0;
+          planes[k + 3] = Infinity;
+        }
+      }
+      camX = view.camX;
+      camY = view.camY;
+      camZ = view.camZ;
+      detailSq = view.detailDistance >= 0 ? view.detailDistance * view.detailDistance : 0;
+    }
 
     for (let i = 0; i < people.length; i += 1) {
       const p = people[i];
@@ -3177,12 +3440,67 @@ export class PeopleLayer {
         entry.s === s &&
         entry.moving === moving &&
         entry.hasCart === wantsCart;
-      if (!solved && !wantsCart) {
-        const open = this.solveOnOpenPaving(p, entry, s, moving, passerelleDeployed, tick, animSeconds, clampedAlpha, stepDt);
-        if (open !== null) {
-          entry = open;
-          solved = true;
+      // View tests on the interpolated simulation position (three.js axes: x, height, -y).
+      let wantCheap = false;
+      let culled = false;
+      let simX = p.x;
+      let simY = p.y;
+      let simZ = p.z;
+      if (planes !== null) {
+        if (entry !== undefined && entry.hasPrev && clampedAlpha < 1) {
+          simX = entry.prevPx + (simX - entry.prevPx) * clampedAlpha;
+          simY = entry.prevPy + (simY - entry.prevPy) * clampedAlpha;
+          simZ = entry.prevPz + (simZ - entry.prevPz) * clampedAlpha;
         }
+        const midH = simZ + 0.9;
+        const outside = wantsCart ? -2.2 : -1.6;
+        for (let k = 0; k < 24; k += 4) {
+          if (planes[k] * simX + planes[k + 1] * midH - planes[k + 2] * simY + planes[k + 3] < outside) {
+            culled = true;
+            break;
+          }
+        }
+        if (culled) {
+          wantCheap = true;
+        } else {
+          const ddx = simX - camX;
+          const ddy = midH - camY;
+          const ddz = -simY - camZ;
+          wantCheap = ddx * ddx + ddy * ddy + ddz * ddz > detailSq;
+        }
+      }
+      if (entry !== undefined && entry.cheap !== wantCheap) {
+        // Changing between the full and the far pose: solve again and start from the new pose with no blend
+        // between the two kinds, the stride starting where a pose without history starts.
+        solved = false;
+        entry.hasPrev = false;
+        const gf = 3.8 + p.speedMs * 2.4;
+        const raw = (animSeconds - clampedAlpha * stepDt) * gf + p.id * 1.37;
+        entry.prevPhase = ((raw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      }
+      if (!solved) {
+        if (wantCheap) {
+          entry = this.solveCheap(p, entry, s, moving, wantsCart, tick, animSeconds, clampedAlpha, stepDt);
+          solved = true;
+        } else if (!wantsCart) {
+          const open = this.solveOnOpenPaving(p, entry, s, moving, passerelleDeployed, tick, animSeconds, clampedAlpha, stepDt);
+          if (open !== null) {
+            entry = open;
+            solved = true;
+          }
+        }
+      }
+      if (culled && entry !== undefined) {
+        // Outside the view: nothing is drawn. The entry stays alive, at the far pose, so the person can be
+        // followed and comes back into view already interpolating.
+        entry.seenTick = tick;
+        entry.lastX = simX;
+        entry.lastY = simY;
+        entry.lastZ = simZ;
+        entryAt[i] = entry;
+        seen += 1;
+        nCulled += 1;
+        continue;
       }
       if (entry !== undefined && solved) {
         rx = entry.rx;
@@ -4350,6 +4668,7 @@ export class PeopleLayer {
           entry.nearBridgeTick = nearBridgeTick;
           entry.seenTick = tick;
           entry.dirty = true;
+          entry.cheap = false;
         } else {
           entry = {
             px: p.x,
@@ -4431,6 +4750,9 @@ export class PeopleLayer {
             trigSin: 0,
             role: null,
             prefBucket: 0,
+            cheap: false,
+            prevPx: p.x,
+            prevPy: p.y,
           };
           this.poseCache.set(p.id, entry);
         }
@@ -4844,6 +5166,8 @@ export class PeopleLayer {
         shCount += 1;
       }
       pCount += 1;
+      seen += 1;
+      if (wantCheap) nCheap += 1;
 
       // Draw a loaded Venetian handcart (carrello) rolled ahead of active porters with EVERY decoded wheel/chassis
       // vertex verified both horizontally and vertically on solid stone or rendered bridge decks (F32)!
@@ -4865,7 +5189,10 @@ export class PeopleLayer {
     entryAt.length = people.length;
 
     // Prune departed / boarded person IDs so poseCache never retains stale entries over long runs (F32)
-    if (this.poseCache.size > pCount) {
+    this.lastSolved = pCount - nCheap;
+    this.lastCheap = nCheap;
+    this.lastCulled = nCulled;
+    if (this.poseCache.size > seen) {
       for (const [id, entry] of this.poseCache) {
         if (entry.seenTick !== tick) {
           entry.id = -1;

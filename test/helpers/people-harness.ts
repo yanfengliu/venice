@@ -1,12 +1,13 @@
 // Equivalence harness for PeopleLayer: drives fixed seed-7 scenarios through the layer exactly the way
 // src/app/main.ts does and digests every instanced buffer the layer writes, frame by frame.
-// Used by test/people-layer-equivalence.test.ts (pinned digests) and test/helpers/people-bench.ts (CPU timing).
+// Used by test/people-layer-equivalence.test.ts (pinned digests), test/people-layer-view.test.ts (camera views)
+// and test/helpers/people-bench.ts (CPU timing).
 
 import { createHash, type Hash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type * as THREE from 'three';
-import { PeopleLayer } from '../../src/render/dynamic/people-layer.ts';
+import * as THREE from 'three';
+import { PeopleLayer, type CrowdView } from '../../src/render/dynamic/people-layer.ts';
 import { decodeModel, type Model, type ModelInfo } from '../../src/render/models/library.ts';
 import { buildHumanoidMotionAtlas, type HumanoidMotionAtlas } from '../../src/render/models/motions.ts';
 import type { Layout } from '../../src/shared/layout.ts';
@@ -35,26 +36,81 @@ export async function loadHarnessAssets(): Promise<HarnessAssets> {
   return { layout, models, atlas };
 }
 
-/** Exact copy of `createSimAt` in src/app/main.ts: warm up 12 minutes, seed the layer one sub-step before the clock. */
-export function appWarmedSim(layout: Layout, layer: PeopleLayer, clockS: number, weather: WeatherPresetId, mose: MoseMode): Sim {
+/** A camera placed the way src/render/camera.ts places the app's: looking at map `(x, y)` at height `h` from
+ *  `distance` metres away, `tiltDeg` above the horizon, facing `bearingDeg` clockwise from north. */
+export function orbitCamera(x: number, y: number, h: number, distance: number, tiltDeg: number, bearingDeg: number, fovDeg = 42, aspect = 16 / 9): THREE.PerspectiveCamera {
+  const camera = new THREE.PerspectiveCamera(fovDeg, aspect, 3.0, 20_000);
+  const tilt = (tiltDeg * Math.PI) / 180;
+  const bear = (bearingDeg * Math.PI) / 180;
+  const horiz = distance * Math.cos(tilt);
+  camera.position.set(x - Math.sin(bear) * horiz, Math.max(3, h + distance * Math.sin(tilt)), -(y - Math.cos(bear) * horiz));
+  camera.lookAt(x, h, -y);
+  camera.updateMatrixWorld(true);
+  camera.updateProjectionMatrix();
+  return camera;
+}
+
+export function frustumOf(camera: THREE.PerspectiveCamera): THREE.Frustum {
+  return new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+}
+
+/** The `CrowdView` a camera gives: its six frustum planes (three.js normals already point inward) and its position. */
+export function crowdViewFrom(camera: THREE.PerspectiveCamera, detailDistance: number): CrowdView {
+  const planes: number[] = [];
+  for (const pl of frustumOf(camera).planes) planes.push(pl.normal.x, pl.normal.y, pl.normal.z, pl.constant);
+  return { planes, camX: camera.position.x, camY: camera.position.y, camZ: camera.position.z, detailDistance };
+}
+
+/** A view that culls nothing and keeps everyone on the full pose: it must change nothing at all. */
+export const EVERYTHING_VIEW: CrowdView = {
+  planes: [1, 0, 0, 1e9, -1, 0, 0, 1e9, 0, 1, 0, 1e9, 0, -1, 0, 1e9, 0, 0, 1, 1e9, 0, 0, -1, 1e9],
+  camX: 0,
+  camY: 0,
+  camZ: 0,
+  detailDistance: Infinity,
+};
+
+/** The two benchmark views: an overview from 2,400 m with the frustum opened wide so that nobody is culled (every
+ *  person drawn, all on the far pose), and the app's camera 150 m from Piazza San Marco. */
+export function overviewView(detailDistance = 350): CrowdView {
+  return crowdViewFrom(orbitCamera(250, -150, 4, 2400, 84, 22, 150), detailDistance);
+}
+
+export function streetView(detailDistance = 350): CrowdView {
+  return crowdViewFrom(orbitCamera(468, -367, 4, 150, 36, 22), detailDistance);
+}
+
+/** Exact copy of `createSimAt` in src/app/main.ts: warm up 12 minutes, seed the layer one sub-step before the clock.
+ *  Several layers (each with its own optional view) can be seeded on the same simulation. */
+export function appWarmedSim(
+  layout: Layout,
+  layer: PeopleLayer | readonly PeopleLayer[],
+  clockS: number,
+  weather: WeatherPresetId,
+  mose: MoseMode,
+  views: readonly (CrowdView | undefined)[] = [],
+): Sim {
   const WARM_UP_S = 12 * 60;
   const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
   const sim = new Sim(layout, { seed: 7, startTime: startAt, weather, moseMode: mose });
   sim.warmUp(WARM_UP_S - 1);
   for (let k = 0; k < CONFIG.moveSubsteps - 1; k += 1) sim.stepMove(false);
-  layer.resetInterpolation();
-  layer.update(sim.people.people, 0, sim.tide.passerelleDeployed, 1, CONFIG.dtMove);
-  layer.capturePrev();
+  const layers = layer instanceof PeopleLayer ? [layer] : layer;
+  for (let i = 0; i < layers.length; i += 1) {
+    layers[i].resetInterpolation();
+    layers[i].update(sim.people.people, 0, sim.tide.passerelleDeployed, 1, CONFIG.dtMove, views[i]);
+    layers[i].capturePrev();
+  }
   sim.stepMove();
   return sim;
 }
 
 /** The 13:30 peak: seed 7 from 08:30 advanced five hours in whole seconds, layer seeded on the final state. */
-export function peakSim(layout: Layout, layer: PeopleLayer): Sim {
+export function peakSim(layout: Layout, layer: PeopleLayer, view?: CrowdView): Sim {
   const sim = new Sim(layout, { seed: 7, startTime: 8.5 * 3600, weather: 'clear', moseMode: 'auto' });
   sim.run(5 * 3600);
   layer.resetInterpolation();
-  layer.update(sim.people.people, 0, sim.tide.passerelleDeployed, 1, CONFIG.dtMove);
+  layer.update(sim.people.people, 0, sim.tide.passerelleDeployed, 1, CONFIG.dtMove, view);
   return sim;
 }
 

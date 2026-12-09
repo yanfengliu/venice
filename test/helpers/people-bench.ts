@@ -1,48 +1,87 @@
-// CPU timing of PeopleLayer.update at the 13:30 peak in the app's 60 fps cadence (run with `node test/helpers/people-bench.ts`).
-// One capturePrev + stepMove every sixth frame, alpha sweeping 1/6..1, exactly as src/app/main.ts drives the layer at 1x.
+// CPU timing of PeopleLayer.update at the 13:30 peak (run with `node test/helpers/people-bench.ts [sub-steps]`).
+// One simulation drives three layers side by side: no view, the overview and the street-level view of
+// people-harness.ts. Two cadences are timed: the app's 1x at 60 fps (one capturePrev + stepMove every sixth frame,
+// alpha sweeping 1/6..1) and one frame per sub-step, which is what every frame costs at 5x on a 42 fps display.
 
-import { PeopleLayer } from '../../src/render/dynamic/people-layer.ts';
+import { PeopleLayer, type CrowdView } from '../../src/render/dynamic/people-layer.ts';
 import { CONFIG } from '../../src/sim/config.ts';
-import { loadHarnessAssets, peakSim } from './people-harness.ts';
+import { Sim } from '../../src/sim/sim.ts';
+import { loadHarnessAssets, overviewView, streetView } from './people-harness.ts';
 
-const SUBSTEPS = Number(process.argv[2] ?? 100);
+const SUBSTEPS = Number(process.argv[2] ?? 150);
 const WARM_SUBSTEPS = 30;
 
 function stats(ms: number[]): string {
   const s = [...ms].sort((a, b) => a - b);
   const at = (q: number): number => s[Math.min(s.length - 1, Math.floor(q * s.length))];
-  const mean = s.reduce((a, b) => a + b, 0) / s.length;
-  return `median ${at(0.5).toFixed(2)} ms, p95 ${at(0.95).toFixed(2)} ms, max ${s[s.length - 1].toFixed(2)} ms, mean ${mean.toFixed(2)} ms (${s.length} frames)`;
+  return `median ${at(0.5).toFixed(2)} ms, p95 ${at(0.95).toFixed(2)} ms`;
+}
+
+interface Rig {
+  readonly name: string;
+  readonly layer: PeopleLayer;
+  readonly view: CrowdView | undefined;
+  all: number[];
+  first: number[];
+  rest: number[];
+  solo: number[];
 }
 
 const assets = await loadHarnessAssets();
-const layer = new PeopleLayer(assets.models, assets.layout, assets.atlas);
+const rigs: Rig[] = [
+  { name: 'no view', view: undefined },
+  { name: 'overview (2,400 m, nobody culled, detail 350 m)', view: overviewView() },
+  { name: 'street level (150 m from Piazza San Marco, detail 350 m)', view: streetView() },
+].map((r) => ({ ...r, layer: new PeopleLayer(assets.models, assets.layout, assets.atlas), all: [], first: [], rest: [], solo: [] }));
+
 const t0 = performance.now();
-const sim = peakSim(assets.layout, layer);
-console.log(`peak sim ready in ${((performance.now() - t0) / 1000).toFixed(1)} s: ${sim.people.people.length} people, ${layer.renderedCount().people} drawn`);
+const sim = new Sim(assets.layout, { seed: 7, startTime: 8.5 * 3600, weather: 'clear', moseMode: 'auto' });
+sim.run(5 * 3600);
+for (const r of rigs) {
+  r.layer.resetInterpolation();
+  r.layer.update(sim.people.people, 0, sim.tide.passerelleDeployed, 1, CONFIG.dtMove, r.view);
+}
+console.log(`peak sim ready in ${((performance.now() - t0) / 1000).toFixed(1)} s: ${sim.people.people.length} people`);
 
 let anim = 0;
-const run = (subSteps: number, all: number[] | null, first: number[] | null, rest: number[] | null): void => {
-  for (let s = 0; s < subSteps; s += 1) {
-    layer.capturePrev();
-    sim.stepMove();
-    for (let f = 1; f <= 6; f += 1) {
-      anim += 1 / 60;
-      const t = performance.now();
-      layer.update(sim.people.people, anim, sim.tide.passerelleDeployed, f / 6, CONFIG.dtMove);
-      const dt = performance.now() - t;
-      all?.push(dt);
-      (f === 1 ? first : rest)?.push(dt);
-    }
-  }
+const timed = (r: Rig, alpha: number): number => {
+  const t = performance.now();
+  r.layer.update(sim.people.people, anim, sim.tide.passerelleDeployed, alpha, CONFIG.dtMove, r.view);
+  return performance.now() - t;
 };
 
-run(WARM_SUBSTEPS, null, null, null);
-const all: number[] = [];
-const first: number[] = [];
-const rest: number[] = [];
-run(SUBSTEPS, all, first, rest);
-console.log(`drawn ${layer.renderedCount().people} people, ${layer.renderedCount().carts} carts`);
-console.log(`all frames:          ${stats(all)}`);
-console.log(`after a sub-step:    ${stats(first)}`);
-console.log(`interpolated frames: ${stats(rest)}`);
+// 1x at 60 fps.
+for (let s = 0; s < WARM_SUBSTEPS + SUBSTEPS; s += 1) {
+  for (const r of rigs) r.layer.capturePrev();
+  sim.stepMove();
+  for (let f = 1; f <= 6; f += 1) {
+    anim += 1 / 60;
+    for (let k = 0; k < rigs.length; k += 1) {
+      // Rotate who goes first so no layer always pays for the cold caches the sub-step left behind.
+      const r = rigs[(k + s + f) % rigs.length];
+      const dt = timed(r, f / 6);
+      if (s < WARM_SUBSTEPS) continue;
+      r.all.push(dt);
+      (f === 1 ? r.first : r.rest).push(dt);
+    }
+  }
+}
+// One frame per sub-step.
+for (let s = 0; s < SUBSTEPS; s += 1) {
+  for (const r of rigs) r.layer.capturePrev();
+  sim.stepMove();
+  anim += 1 / 42;
+  for (let k = 0; k < rigs.length; k += 1) {
+    const r = rigs[(k + s) % rigs.length];
+    r.solo.push(timed(r, 0.6));
+  }
+}
+
+for (const r of rigs) {
+  const c = r.layer.viewCounts();
+  console.log(`\n${r.name}: ${c.solved} full pose, ${c.cheap} far pose, ${c.culled} culled, ${r.layer.renderedCount().carts} carts drawn`);
+  console.log(`  1x, all frames:          ${stats(r.all)}`);
+  console.log(`  1x, after a sub-step:    ${stats(r.first)}`);
+  console.log(`  1x, interpolated frames: ${stats(r.rest)}`);
+  console.log(`  a sub-step every frame:  ${stats(r.solo)}`);
+}
