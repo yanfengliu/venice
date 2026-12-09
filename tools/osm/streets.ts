@@ -219,7 +219,10 @@ export function buildStreets(
     { name: 'Ponte degli Scalzi', a: p(45.44156, 12.32270), b: p(45.44088, 12.32312), style: 'scalzi', arch: 6.6, width: 8.5 },
     { name: 'Ponte della Costituzione', a: p(45.43839, 12.31868), b: p(45.43928, 12.31968), style: 'costituzione', arch: 6.6, width: 9.0 },
     { name: 'Ponte delle Guglie', a: p(45.44357, 12.32528), b: p(45.44374, 12.32580), style: 'stone', arch: 5.2, width: 6.2 },
-    { name: 'Ponte dei Tre Archi', a: p(45.44530, 12.32074), b: p(45.44558, 12.32114), style: 'stone', arch: 5.0, width: 5.4 },
+    // OpenStreetMap's span (step and footway ways 240496271-240496281), seated 1.5 m onto each fondamenta; the earlier
+    // hand-entered ends sat 22 m downstream with the north-east foot on the building line, blocking its landing. The
+    // true span is 30 m, not 44, so the arch rises to 5.8 m to keep the canal lanes' soffit clearance above 5.3 m.
+    { name: 'Ponte dei Tre Archi', a: p(45.445478, 12.320599), b: p(45.445672, 12.320876), style: 'stone', arch: 5.8, width: 5.4 },
   ];
   for (const cb of canonicalBridges) {
     rawBridges.push({
@@ -336,10 +339,12 @@ export function buildStreets(
     const len = dist(a, b);
     const cx = (a[0] + b[0]) / 2;
     const cy = (a[1] + b[1]) / 2;
-    // Skip fragments near the 6 canonical Grand Canal/Cannaregio spans
+    // Skip fragments near the 6 canonical Grand Canal/Cannaregio spans (a differently named bridge nearby, such as
+    // Ponte de la Saponela 23 m from Ponte dei Tre Archi, is its own crossing and stays)
     let nearCanonical = false;
     for (let bi = 0; bi < canonicalBridges.length; bi += 1) {
       const cb = rawBridges[bi];
+      if (ch.name && ch.name !== cb.name) continue;
       if (Math.hypot(cx - (cb.x0 + cb.x1) * 0.5, cy - (cb.y0 + cb.y1) * 0.5) < 28) {
         nearCanonical = true;
         break;
@@ -582,6 +587,68 @@ export function buildStreets(
       const mx = ax + sdx * tm;
       const my = ay + sdy * tm;
       if (!onSolidGround(mx, my) && !pointOnBridgeDeck(mx, my, bridgePad)) return true;
+    }
+    return false;
+  };
+  /** True when any part of segment pa->pb leaves solid ground. Unlike `segmentCrossesUnsupportedWater`, bridge decks
+   *  do not count as support (a ground link must not run under another span's arch), except the deck of `ownBi`:
+   *  a link leaving that bridge's own abutment may start on its deck. */
+  const segmentLeavesLand = (pa: Vec2, pb: Vec2, ownBi = -1): boolean => {
+    const own = ownBi === -1 ? null : rawBridges[ownBi];
+    const ownLen = own ? Math.hypot(own.x1 - own.x0, own.y1 - own.y0) : 0;
+    const onOwnDeck = (x: number, y: number): boolean => {
+      if (!own || ownLen < 1) return false;
+      const proj = ((x - own.x0) * (own.x1 - own.x0) + (y - own.y0) * (own.y1 - own.y0)) / ownLen;
+      if (proj < 0 || proj > ownLen) return false;
+      return Math.abs(-(x - own.x0) * (own.y1 - own.y0) + (y - own.y0) * (own.x1 - own.x0)) / ownLen <= own.width * 0.5 - 0.05;
+    };
+    const supported = (x: number, y: number): boolean => onSolidGround(x, y) || onOwnDeck(x, y);
+    const ax = pa[0];
+    const ay = pa[1];
+    const sdx = pb[0] - ax;
+    const sdy = pb[1] - ay;
+    const len = Math.hypot(sdx, sdy);
+    if (!supported(ax, ay) || !supported(pb[0], pb[1])) return true;
+    if (len <= 1e-5) return false;
+    const minX = Math.min(ax, pb[0]) - 0.1;
+    const maxX = Math.max(ax, pb[0]) + 0.1;
+    const minY = Math.min(ay, pb[1]) - 0.1;
+    const maxY = Math.max(ay, pb[1]) + 0.1;
+    const ts: number[] = [0, 1];
+    const addSeg = (x0: number, y0: number, x1: number, y1: number): void => {
+      if (Math.max(x0, x1) < minX || Math.min(x0, x1) > maxX || Math.max(y0, y1) < minY || Math.min(y0, y1) > maxY) return;
+      const rdx = x1 - x0;
+      const rdy = y1 - y0;
+      const denom = sdx * rdy - sdy * rdx;
+      if (Math.abs(denom) <= 1e-12) return;
+      const t = ((x0 - ax) * rdy - (y0 - ay) * rdx) / denom;
+      const u = ((x0 - ax) * sdy - (y0 - ay) * sdx) / denom;
+      if (t > 0 && t < 1 && u >= -1e-9 && u <= 1 + 1e-9) ts.push(t);
+    };
+    const addRing = (ring: readonly number[]): void => {
+      for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) addSeg(ring[j], ring[j + 1], ring[i], ring[i + 1]);
+    };
+    for (const polys of [islandPolys, cutoutPolys]) {
+      for (const poly of polys) {
+        if (poly.maxX < minX || poly.minX > maxX || poly.maxY < minY || poly.minY > maxY) continue;
+        addRing(poly.outer);
+        for (const h of poly.holes) addRing(h);
+      }
+    }
+    if (own && ownLen >= 1) {
+      const ux = (own.x1 - own.x0) / ownLen;
+      const uy = (own.y1 - own.y0) / ownLen;
+      const hw = own.width * 0.5 - 0.05;
+      const c = [own.x0 - uy * hw, own.y0 + ux * hw, own.x1 - uy * hw, own.y1 + ux * hw, own.x1 + uy * hw, own.y1 - ux * hw, own.x0 + uy * hw, own.y0 - ux * hw];
+      addRing(c);
+    }
+    const steps = Math.max(10, Math.ceil(len * 4));
+    for (let k = 1; k < steps; k += 1) ts.push(k / steps);
+    ts.sort((u, v) => u - v);
+    for (let k = 0; k + 1 < ts.length; k += 1) {
+      if ((ts[k + 1] - ts[k]) * len <= 1e-5) continue;
+      const tm = (ts[k] + ts[k + 1]) * 0.5;
+      if (!supported(ax + sdx * tm, ay + sdy * tm)) return true;
     }
     return false;
   };
@@ -1765,6 +1832,129 @@ export function buildStreets(
     log(`streets bridge-solid connectivity healer: reconnected ${healedPairs} blocked pairs, ${healedComps} split components`);
   }
 
+  // Join every bridge landing to its own bank's street network. The steps above attach a landing to the nearest
+  // coordinate, which is often an orphan left by a dropped segment or a fragment cut off by a canal, and nothing
+  // checked that the landing reaches its bank: 259 of 482 bridge edges led into a piece of fewer than 60 nodes (the
+  // Rialto's far landing reached 3), so walkers took kilometre detours. For each side of each crossing that reaches
+  // fewer than JOIN_BANK nodes without the bridge, link the closest pair (node of that piece, node that does reach
+  // JOIN_BANK nodes without the bridge) over solid ground only, so the link cannot cross a canal to the other bank or
+  // run under a span, clear of every low bridge slab, directly or through one elbow waypoint off any building.
+  const JOIN_BANK = 60;
+  const JOIN_MAX_D = 45;
+  {
+    const jAdj: number[][] = Array.from({ length: coords.length }, () => []);
+    const addAdj = (a: number, b: number): void => {
+      while (jAdj.length <= Math.max(a, b)) jAdj.push([]);
+      jAdj[a].push(b);
+      jAdj[b].push(a);
+    };
+    for (const e of postEdges) addAdj(e.a, e.b);
+    let synced = postEdges.length;
+    const sync = (): void => {
+      for (; synced < postEdges.length; synced += 1) addAdj(postEdges[synced].a, postEdges[synced].b);
+    };
+    /** Nodes reachable from `start` without the crossing A-B, up to `cap` of them. */
+    const reachSet = (start: number, A: number, B: number, cap: number): Set<number> => {
+      const seen = new Set<number>([start]);
+      const queue = [start];
+      for (let h = 0; h < queue.length && seen.size < cap; h += 1) {
+        const u = queue[h];
+        for (const v of jAdj[u]) {
+          if ((u === A && v === B) || (u === B && v === A) || seen.has(v)) continue;
+          seen.add(v);
+          queue.push(v);
+        }
+      }
+      return seen;
+    };
+    // A link leaving the bridge's own abutment (skipBi = that bridge) may start on its deck and step off its foot.
+    const clearLink = (pa: Vec2, pb: Vec2, skipBi: number): boolean =>
+      !segmentLeavesLand(pa, pb, skipBi) && hitLowBridgeSeg(pa, pb, 0.30, 0.05, skipBi) === -1;
+    const JG = 16;
+    const joinGrid = new Map<string, number[]>();
+    for (let i = 0; i < coords.length; i += 1) {
+      if (bridgeEndNodeSet.has(i) || !onSolidGround(coords[i][0], coords[i][1])) continue;
+      if (hitLowBridgeAt(coords[i][0], coords[i][1], 0.34, 0.08) !== -1) continue;
+      const k = `${Math.floor(coords[i][0] / JG)},${Math.floor(coords[i][1] / JG)}`;
+      let list = joinGrid.get(k);
+      if (!list) joinGrid.set(k, (list = []));
+      list.push(i);
+    }
+    let joined = 0;
+    let viaElbow = 0;
+    const unjoined: string[] = [];
+    const R = Math.ceil(JOIN_MAX_D / JG);
+    for (let bi = 0; bi < bGeoms.length; bi += 1) {
+      const A = bEnd0[bi];
+      const B = bEnd1[bi];
+      if (A === -1 || B === -1) continue;
+      for (const landing of [bLand0[bi], bLand1[bi]]) {
+        if (landing === -1) continue;
+        sync();
+        const piece = reachSet(landing, A, B, JOIN_BANK);
+        if (piece.size >= JOIN_BANK) continue;
+        const pairs: { u: number; v: number; d: number }[] = [];
+        for (const u of piece) {
+          if (bridgeEndNodeSet.has(u) && u !== landing && u !== A && u !== B) continue;
+          const gx = Math.floor(coords[u][0] / JG);
+          const gy = Math.floor(coords[u][1] / JG);
+          for (let dx = -R; dx <= R; dx += 1) {
+            for (let dy = -R; dy <= R; dy += 1) {
+              for (const v of joinGrid.get(`${gx + dx},${gy + dy}`) ?? []) {
+                if (piece.has(v) || jAdj[v].length === 0) continue;
+                const d = dist(coords[u], coords[v]);
+                if (d <= JOIN_MAX_D) pairs.push({ u, v, d });
+              }
+            }
+          }
+        }
+        pairs.sort((p, q) => p.d - q.d || p.u - q.u || p.v - q.v);
+        const bankOk = new Map<number, boolean>();
+        let ok = false;
+        for (const pr of pairs) {
+          let good = bankOk.get(pr.v);
+          if (good === undefined) {
+            good = reachSet(pr.v, A, B, JOIN_BANK).size >= JOIN_BANK;
+            bankOk.set(pr.v, good);
+          }
+          if (!good) continue;
+          const skipBi = pr.u === A || pr.u === B ? bi : -1;
+          const pu = coords[pr.u];
+          const pv = coords[pr.v];
+          if (clearLink(pu, pv, skipBi)) {
+            pushPostEdge(pr.u, pr.v, 3.4, 'calle');
+            ufUnite(pr.u, pr.v);
+            ok = true;
+            break;
+          }
+          if (pr.d < 0.2) continue;
+          const nx = -(pv[1] - pu[1]) / pr.d;
+          const ny = (pv[0] - pu[0]) / pr.d;
+          elbow: for (const frac of [0.5, 0.3, 0.7, 0.15, 0.85]) {
+            for (const off of [1.2, -1.2, 2.4, -2.4, 3.8, -3.8, 5.5, -5.5, 7.5, -7.5]) {
+              const w: Vec2 = [round1(pu[0] + (pv[0] - pu[0]) * frac + nx * off), round1(pu[1] + (pv[1] - pu[1]) * frac + ny * off)];
+              if (!onSolidGround(w[0], w[1]) || inAnyBldgEarly(w[0], w[1]) || hitLowBridgeAt(w[0], w[1], 0.34, 0.08) !== -1) continue;
+              if (!clearLink(pu, w, skipBi) || !clearLink(w, pv, -1)) continue;
+              const mid = pushRawNode(w);
+              protectedPostNodes.add(mid);
+              pushPostEdge(pr.u, mid, 3.4, 'calle');
+              pushPostEdge(mid, pr.v, 3.4, 'calle');
+              ufUnite(pr.u, mid);
+              ufUnite(mid, pr.v);
+              viaElbow += 1;
+              ok = true;
+              break elbow;
+            }
+          }
+          if (ok) break;
+        }
+        if (ok) joined += 1;
+        else unjoined.push(`${rawBridges[bi].name ?? `#${bi}`} (side reaches ${piece.size})`);
+      }
+    }
+    log(`streets bridge landings joined to their banks: ${joined} (${viaElbow} via an elbow); ${unjoined.length} sides still short of ${JOIN_BANK} nodes`);
+  }
+
   // Compact near-collinear degree-2 ground chains after rerouting so streets.json stays comfortably < 960 KiB
   // while keeping EVERY bridge end, outward landing node, and flank elbow intact (never recreating a bridge chord!).
   const cAdj: number[][] = Array.from({ length: coords.length }, () => []);
@@ -1968,33 +2158,8 @@ export function buildStreets(
     if (!prev || edge.length < prev.length) dedupFinal.set(key, edge);
   }
   const rawFinalEdges = [...dedupFinal.values()];
-  // Final verification (F41): drop any redundant water-clip edge without mutating frozen bridge geometries!
+  // Final verification (F41): elbow, or failing that drop, any water-clip edge without mutating frozen bridge geometries!
   const keepEdgeFlags = new Uint8Array(rawFinalEdges.length).fill(1);
-  const edgeAdj: number[][] = Array.from({ length: keptCoords.length }, () => []);
-  rawFinalEdges.forEach((e, idx) => {
-    edgeAdj[e.a].push(idx);
-    edgeAdj[e.b].push(idx);
-  });
-  const stillConnectedWithout = (skipIdx: number, start: number, goal: number): boolean => {
-    const seen = new Uint8Array(keptCoords.length);
-    const q = [start];
-    seen[start] = 1;
-    let h = 0;
-    while (h < q.length) {
-      const u = q[h++];
-      for (const ei of edgeAdj[u]) {
-        if (ei === skipIdx || !keepEdgeFlags[ei]) continue;
-        const ed = rawFinalEdges[ei];
-        const v = ed.a === u ? ed.b : ed.a;
-        if (v === goal) return true;
-        if (!seen[v]) {
-          seen[v] = 1;
-          q.push(v);
-        }
-      }
-    }
-    return false;
-  };
   let droppedWaterEdges = 0;
   let elbowedWaterEdges = 0;
   const extraFinalEdges: StreetEdge[] = [];
@@ -2005,10 +2170,10 @@ export function buildStreets(
     const pa = keptCoords[e.a];
     const pb = keptCoords[e.b];
     if (!segmentCrossesUnsupportedWater(pa, pb, -0.05)) continue;
-    if (stillConnectedWithout(ei, e.a, e.b)) {
-      keepEdgeFlags[ei] = 0;
-      droppedWaterEdges += 1;
-    } else {
+    // A clip that can be elbowed is kept even when its ends stay connected some other way: "still connected" may
+    // mean back over a bridge and round by another, so dropping it can leave that bridge's landing a dead end
+    // (Ponte dell'Abbazia's north landing lost its only link to the campo this way).
+    {
       // Reroute a grazing corner via a clear dry-land midpoint without mutating any frozen bridge geometry!
       const sdx = pb[0] - pa[0];
       const sdy = pb[1] - pa[1];
@@ -2053,7 +2218,7 @@ export function buildStreets(
   }
   const edges = [...rawFinalEdges.filter((_, idx) => keepEdgeFlags[idx] === 1), ...extraFinalEdges];
   if (droppedWaterEdges > 0 || elbowedWaterEdges > 0) {
-    log(`streets water-support audit: dropped ${droppedWaterEdges} redundant water-clip edges, elbowed ${elbowedWaterEdges}`);
+    log(`streets water-support audit: dropped ${droppedWaterEdges} water-clip edges no elbow could clear, elbowed ${elbowedWaterEdges}`);
   }
 
   const nearestNode = (target: Vec2): number => {
