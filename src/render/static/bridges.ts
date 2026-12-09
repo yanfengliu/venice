@@ -522,7 +522,7 @@ export function buildBridgesAndRails(streets: Streets): THREE.Group {
     { macroStrength: 0.18, groundAo: true, hueDrift: 0.03, key: 'bridges-stone-pbr' },
   );
   bridgeMat.userData.skipEnvMap = true;
-  const mesh = new THREE.Mesh(builder.build(true), bridgeMat);
+  const mesh = new THREE.Mesh(builder.build(), bridgeMat);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   mesh.renderOrder = 6;
@@ -560,7 +560,7 @@ export function buildBridgesAndRails(streets: Streets): THREE.Group {
       { macroStrength: 0.18, hueDrift: 0.04, key: 'bridges-tiles-pbr' },
     );
     rialtoRoofMat.userData.skipEnvMap = true;
-    const rialtoRoofMesh = new THREE.Mesh(tileBuilder.build(true), rialtoRoofMat);
+    const rialtoRoofMesh = new THREE.Mesh(tileBuilder.build(), rialtoRoofMat);
     rialtoRoofMesh.castShadow = true;
     rialtoRoofMesh.receiveShadow = true;
     rialtoRoofMesh.renderOrder = 6;

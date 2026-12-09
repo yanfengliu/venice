@@ -9,6 +9,7 @@ import { resolvePontoons } from '../../shared/pontoons.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import type { TideSim } from '../../sim/water/tide.ts';
 import { MeshBuilder, rgb, tint } from '../builder.ts';
+import { PolygonSet } from '../ring-index.ts';
 import { flatModelMaterial, glowingModelMaterial, type Models } from '../models/library.ts';
 import { istrianStoneTextures, parkGroundTextures } from '../textures.ts';
 
@@ -92,28 +93,10 @@ export function buildProps(
 
   // Fast bbox prefilters for buildings, islands, canal cutouts, and bridges so ZERO street lamps
   // or wellheads ever stand in open canal water, inside facades, or inside bridge parapets (R17)!
-  const makePolyBox = (outer: readonly number[], holes: readonly (readonly number[])[] = []) => {
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let k = 0; k < outer.length; k += 2) {
-      const bx = outer[k], by = outer[k + 1];
-      if (bx < x0) x0 = bx;
-      if (bx > x1) x1 = bx;
-      if (by < y0) y0 = by;
-      if (by > y1) y1 = by;
-    }
-    return { x0, y0, x1, y1, outer, holes };
-  };
-  const inPolyBox = (px: number, py: number, bb: { x0: number; y0: number; x1: number; y1: number; outer: readonly number[]; holes: readonly (readonly number[])[] }): boolean => {
-    if (px < bb.x0 || px > bb.x1 || py < bb.y0 || py > bb.y1) return false;
-    if (!pointInFlatRing(px, py, bb.outer)) return false;
-    for (let h = 0; h < bb.holes.length; h += 1) {
-      if (pointInFlatRing(px, py, bb.holes[h])) return false;
-    }
-    return true;
-  };
-  const bBoxes = (buildings ?? []).map((b) => makePolyBox(b.poly, b.holes ?? []));
-  const islBoxes = (land?.islands ?? []).map((isl) => makePolyBox(isl.poly.outer, isl.poly.holes ?? []));
-  const cutBoxes = (land?.canalCutouts ?? []).map((cut) => makePolyBox(cut.outer, cut.holes ?? []));
+  const buildingSet = new PolygonSet((buildings ?? []).map((b) => ({ outer: b.poly, holes: b.holes })));
+  const islandSet = new PolygonSet((land?.islands ?? []).map((isl) => ({ outer: isl.poly.outer, holes: isl.poly.holes })));
+  const cutoutSet = new PolygonSet(land?.canalCutouts ?? []);
+  const hasIslands = (land?.islands ?? []).length > 0;
   const brFootprints = (streets?.bridges ?? []).map((br) => {
     const dx = br.x1 - br.x0;
     const dy = br.y1 - br.y0;
@@ -134,27 +117,9 @@ export function buildProps(
       maxY: Math.max(br.y0, br.y1) + halfW + pad,
     };
   });
-  const inAnyBuilding = (px: number, py: number): boolean => {
-    for (let i = 0; i < bBoxes.length; i += 1) {
-      if (inPolyBox(px, py, bBoxes[i])) return true;
-    }
-    return false;
-  };
-  const onDryIslandPt = (px: number, py: number): boolean => {
-    if (islBoxes.length === 0) return true;
-    let onIsl = false;
-    for (let i = 0; i < islBoxes.length; i += 1) {
-      if (inPolyBox(px, py, islBoxes[i])) {
-        onIsl = true;
-        break;
-      }
-    }
-    if (!onIsl) return false;
-    for (let i = 0; i < cutBoxes.length; i += 1) {
-      if (inPolyBox(px, py, cutBoxes[i])) return false;
-    }
-    return true;
-  };
+  const inAnyBuilding = (px: number, py: number): boolean => buildingSet.contains(px, py);
+  const onDryIslandPt = (px: number, py: number): boolean =>
+    !hasIslands || (islandSet.contains(px, py) && !cutoutSet.contains(px, py));
   const onAnyBridge = (px: number, py: number): boolean => {
     for (let i = 0; i < brFootprints.length; i += 1) {
       const b = brFootprints[i];

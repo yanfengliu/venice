@@ -45,10 +45,15 @@ export function buildStaticWorld(layout: Layout, models?: Models): StaticWorld {
   group.name = 'venice-world';
 
   const ground = buildGround(layout.land, layout.canals, layout.buildings, layout.streets);
+  performance.mark('venice:world-ground');
   const buildings = buildBuildings(layout.buildings);
+  performance.mark('venice:world-buildings');
   const bridges = buildBridgesAndRails(layout.streets);
+  performance.mark('venice:world-bridges');
   const props = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets, models);
+  performance.mark('venice:world-props');
   const water = createWaterLayer();
+  performance.mark('venice:world-water');
 
   group.add(ground.group, buildings.group, bridges, props.group, water.mesh);
 

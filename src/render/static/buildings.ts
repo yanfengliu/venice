@@ -759,7 +759,7 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
   );
   wallMaterial.userData.skipEnvMap = true;
 
-  const wallMesh = new THREE.Mesh(walls.build(true), wallMaterial);
+  const wallMesh = new THREE.Mesh(walls.build(), wallMaterial);
   wallMesh.castShadow = true;
   wallMesh.receiveShadow = true;
   wallMesh.renderOrder = 6;
@@ -797,7 +797,7 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     { macroStrength: 0.28, hueDrift: 0.06, key: 'buildings-roofs-pbr' },
   );
   roofMat.userData.skipEnvMap = true;
-  const roofMesh = new THREE.Mesh(roofs.build(true), roofMat);
+  const roofMesh = new THREE.Mesh(roofs.build(), roofMat);
   roofMesh.castShadow = true;
   roofMesh.receiveShadow = true;
   roofMesh.renderOrder = 6;
@@ -818,7 +818,7 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     { macroStrength: 0.20, groundAo: true, hueDrift: 0.04, key: 'buildings-stone-pbr' },
   );
   stoneMat.userData.skipEnvMap = true;
-  const stoneMesh = new THREE.Mesh(stone.build(true), stoneMat);
+  const stoneMesh = new THREE.Mesh(stone.build(), stoneMat);
   stoneMesh.castShadow = true;
   stoneMesh.receiveShadow = true;
   stoneMesh.renderOrder = 6;
@@ -828,7 +828,7 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
   if (domes.count > 0) {
     const domePbr = leadDomeTextures();
     const domeMesh = new THREE.Mesh(
-      domes.build(true),
+      domes.build(),
       enhanceVeniceMaterial(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
@@ -868,7 +868,7 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
       { macroStrength: 0.12, groundAo: true, hueDrift: 0.02, key: 'buildings-ducale-pbr' },
     );
     ducaleMaterial.userData.envScale = 0.48;
-    const ducaleMesh = new THREE.Mesh(ducale.build(true), ducaleMaterial);
+    const ducaleMesh = new THREE.Mesh(ducale.build(), ducaleMaterial);
     ducaleMesh.castShadow = true;
     ducaleMesh.receiveShadow = true;
     ducaleMesh.renderOrder = 6;

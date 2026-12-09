@@ -52,12 +52,19 @@ const setProgress = (fraction: number, text: string): void => {
 
 const nextFrame = (): Promise<void> => new Promise((r) => requestAnimationFrame(() => r()));
 
+/** Start-up stage marks (ms since navigation start), read by the load gate in tools/visual/. */
+const mark = (name: string): void => {
+  performance.mark(`venice:${name}`);
+};
+
 async function start(): Promise<void> {
   const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
   const hudRoot = document.querySelector<HTMLElement>('#hud')!;
 
+  mark('start');
   const stage = new Stage({ canvas, preserveDrawingBuffer: params.has('capture') });
   const camera = new MapCamera(stage.camera, canvas);
+  mark('stage');
 
   let layout;
   let provenance;
@@ -78,10 +85,13 @@ async function start(): Promise<void> {
     loading.classList.remove('is-hidden');
     throw err;
   }
+  mark('assets');
   setProgress(0.68, 'Building palazzi, canals, bridges & lagoon water…');
   await nextFrame();
 
+  mark('build-begin');
   const world = buildStaticWorld(layout, models);
+  mark('static-world');
   const streetLife = buildStreetLife(layout, models);
   const pickOccluders: THREE.Object3D[] = [...world.occluders, streetLife.group];
   const vesselLayer = new VesselLayer(models, motionAtlas);
@@ -91,6 +101,7 @@ async function start(): Promise<void> {
   stage.bindReflectiveMaterials(stage.scene);
   world.setLinearWater(true);
   stage.onResize((w, h) => world.resize(w, h));
+  mark('layers');
   const reflectionHidden: THREE.Object3D[] = [
     ...stage.reflectionHidden,
     ...world.reflectionHidden,
@@ -126,7 +137,9 @@ async function start(): Promise<void> {
   setProgress(0.88, 'Warming up Grand Canal marine traffic & city economy…');
   await nextFrame();
 
+  mark('sim-begin');
   let sim = createSimAt(startClock, startWeather, startMose);
+  mark('sim');
   const rawSpeed = params.has('speed') ? Number(params.get('speed')) : 1;
   let speed: Speed = (SPEEDS.includes(rawSpeed as Speed) ? rawSpeed : 1) as Speed;
   let activePreset = presetById(params.get('view')).id;
@@ -336,6 +349,9 @@ async function start(): Promise<void> {
   window.__venice = {
     ready: true,
     gpu: stage.gpuName,
+    stage,
+    world,
+    layers: { vesselLayer, peopleLayer, birdsLayer, streetLife },
     sim: () => sim,
     camera,
     view: () => camera.view(),
@@ -427,6 +443,7 @@ async function start(): Promise<void> {
 
   setProgress(1, 'Ready');
   loading.classList.add('is-hidden');
+  mark('ready');
 
   let lastFrame = performance.now();
   const loop = (now: number): void => {
@@ -501,6 +518,7 @@ async function start(): Promise<void> {
     const nightBloom = Math.max(0, Math.min(1, (1 - stage.day * 1.15) + stage.golden * 0.25));
     const mainStats = stage.render(nightBloom);
     renderedFrames += 1;
+    if (renderedFrames <= 3) mark(`frame-${renderedFrames}`);
     lastFrameCalls = reflStats.calls + mainStats.calls;
     lastFrameTriangles = reflStats.triangles + mainStats.triangles;
 

@@ -70,17 +70,21 @@ function makeDataTexture(data: Uint8Array, size: number, srgb: boolean): THREE.D
 function heightToNormal(height: Float32Array, size: number, strength: number): THREE.DataTexture {
   const out = new Uint8Array(size * size * 4);
   const mask = size - 1;
-  const hAt = (x: number, y: number): number => height[((y & mask) * size) + (x & mask)];
   for (let y = 0; y < size; y += 1) {
+    const rowT = ((y - 1) & mask) * size;
+    const rowM = y * size;
+    const rowB = ((y + 1) & mask) * size;
     for (let x = 0; x < size; x += 1) {
-      const tl = hAt(x - 1, y - 1);
-      const t = hAt(x, y - 1);
-      const tr = hAt(x + 1, y - 1);
-      const l = hAt(x - 1, y);
-      const r = hAt(x + 1, y);
-      const bl = hAt(x - 1, y + 1);
-      const b = hAt(x, y + 1);
-      const br = hAt(x + 1, y + 1);
+      const xl = (x - 1) & mask;
+      const xr = (x + 1) & mask;
+      const tl = height[rowT + xl];
+      const t = height[rowT + x];
+      const tr = height[rowT + xr];
+      const l = height[rowM + xl];
+      const r = height[rowM + xr];
+      const bl = height[rowB + xl];
+      const b = height[rowB + x];
+      const br = height[rowB + xr];
       const dX = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
       const dY = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
       let nx = -dX;
@@ -90,7 +94,7 @@ function heightToNormal(height: Float32Array, size: number, strength: number): T
       nx *= inv;
       ny *= inv;
       nz *= inv;
-      const idx = (y * size + x) * 4;
+      const idx = (rowM + x) * 4;
       out[idx] = clampByte((nx * 0.5 + 0.5) * 255);
       out[idx + 1] = clampByte((ny * 0.5 + 0.5) * 255);
       out[idx + 2] = clampByte((nz * 0.5 + 0.5) * 255);
