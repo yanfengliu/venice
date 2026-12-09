@@ -3445,8 +3445,19 @@ export class MarineSim {
             let foundLat = false;
             for (let lat = minLat; lat <= maxLat; lat += narrow || lat < minLat + 3 ? 0.25 : 1.0) {
               const p = this.net.sampleDirected(a, s, side * lat);
-              const hList = narrow ? [p.heading, p.heading + 0.04, p.heading - 0.04, p.heading + 0.08, p.heading - 0.08] : [p.heading];
-              for (const h of hList) {
+              // The lane heading, then (in a narrow canal) 0.04 and 0.08 rad to either side, in this order.
+              const hTries = narrow ? 5 : 1;
+              for (let hi = 0; hi < hTries; hi += 1) {
+                const h =
+                  hi === 0
+                    ? p.heading
+                    : hi === 1
+                      ? p.heading + 0.04
+                      : hi === 2
+                        ? p.heading - 0.04
+                        : hi === 3
+                          ? p.heading + 0.08
+                          : p.heading - 0.08;
                 if (!isPoseValid(p.x, p.y, h)) continue;
                 const aD = Math.hypot(p.x - anchorX, p.y - anchorY);
                 const peelD = Math.hypot(peelPose.x - p.x, peelPose.y - p.y);
