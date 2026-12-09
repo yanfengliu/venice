@@ -53,7 +53,9 @@ try {
   });
   const width = 1920;
   const height = 1080;
-  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  // Device pixel ratio 2, as on the owner's displays: clicks and picking are in CSS pixels while the 3D view
+  // is drawn at its own, changing, pixel ratio, and the two must not be confused
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push(`console: ${m.text()}`);
   });
@@ -213,7 +215,8 @@ try {
   };
   // Piazza San Marco open stone basin center (45.4342, 12.3385 -> local ~468.5, -367.2)
   const smDryScreen = await page.evaluate(() => window.__venice.screenOfPoint(468.5, -367.2, 0.85));
-  const dryBuf = await page.screenshot();
+  // One image pixel per CSS pixel, whatever the device pixel ratio: the patch is looked up in CSS pixels
+  const dryBuf = await page.screenshot({ scale: 'css' });
   const dryRgb = smDryScreen?.onScreen ? await samplePatchRgb(dryBuf, smDryScreen.sx, smDryScreen.sy) : null;
 
   // Jump to rising morning spring tide (06:45), set Acqua Alta + MOSE lowered, advance to 09:15 peak surge (> +120 cm)
@@ -226,7 +229,7 @@ try {
   await page.waitForTimeout(400);
   const floodState = await page.evaluate(() => JSON.parse(window.render_game_to_text()));
   const smFloodScreen = await page.evaluate((h) => window.__venice.screenOfPoint(468.5, -367.2, h), floodState.tideCm / 100);
-  const floodBuf = await page.screenshot();
+  const floodBuf = await page.screenshot({ scale: 'css' });
   const floodRgb = smFloodScreen?.onScreen ? await samplePatchRgb(floodBuf, smFloodScreen.sx, smFloodScreen.sy) : null;
   const floodPixelDelta =
     dryRgb && floodRgb ? Math.hypot(floodRgb.r - dryRgb.r, floodRgb.g - dryRgb.g, floodRgb.b - dryRgb.b) : 0;

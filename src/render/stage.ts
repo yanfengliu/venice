@@ -9,6 +9,7 @@ import { Sky } from 'three/addons/objects/Sky.js';
 import { daylight, goldenHour, sunAt } from '../shared/sun.ts';
 import type { WeatherState } from '../sim/water/weather.ts';
 import { PostPipeline } from './post.ts';
+import { GpuFrameTimer, ResolutionGovernor } from './resolution.ts';
 import { GroundFitSunShadow } from './sun-shadow.ts';
 
 const DEG = Math.PI / 180;
@@ -46,6 +47,11 @@ export function stepHaze(current: number, targetHaze: number, dt: number, snap =
 export interface StageOptions {
   canvas: HTMLCanvasElement;
   preserveDrawingBuffer?: boolean;
+  /**
+   * Drawn pixels per CSS pixel for the 3D view: 'auto' (the default) lets the governor hold the frame rate,
+   * 'display' pins the display's own density, a number pins that ratio (never above the display's).
+   */
+  pixelRatio?: 'auto' | 'display' | number;
 }
 
 /** Bake a crisp lightweight procedural Venetian sky + terracotta lagoon bounce PMREM for PBR IBL. */
@@ -130,6 +136,13 @@ export class Stage {
   private readonly rainMat: THREE.PointsMaterial;
   private readonly listeners: (() => void)[] = [];
   private readonly resizeCallbacks: ((w: number, h: number) => void)[] = [];
+  private readonly gpuTimer: GpuFrameTimer;
+  private readonly governor: ResolutionGovernor;
+  private readonly displayRatio: number;
+  /** The ratio pinned by the caller, or null while the governor chooses. */
+  private pinnedRatio: number | null = null;
+  /** GPU time of the latest frame measured (ms), or 0 where the GPU cannot time itself. */
+  gpuFrameMs = 0;
   private shadowFrame = 0;
   private lastShadowCamKey = '';
   private lastShadowSun = Number.NaN;
@@ -143,7 +156,16 @@ export class Stage {
       powerPreference: 'high-performance',
       preserveDrawingBuffer: options.preserveDrawingBuffer ?? false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // The 3D view has its own pixel ratio, at most the display's (see resolution.ts)
+    this.displayRatio = Math.min(window.devicePixelRatio || 1, 2);
+    this.governor = new ResolutionGovernor({
+      displayRatio: this.displayRatio,
+      cssWidth: options.canvas.clientWidth || window.innerWidth,
+      cssHeight: options.canvas.clientHeight || window.innerHeight,
+    });
+    this.pinPixelRatio(options.pixelRatio ?? 'auto');
+    this.renderer.setPixelRatio(this.wantedRatio);
+    this.gpuTimer = new GpuFrameTimer(this.renderer.getContext() as WebGL2RenderingContext);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.AgXToneMapping;
     this.renderer.toneMappingExposure = 0.96;
@@ -390,6 +412,55 @@ export class Stage {
     return this.post.render(this.renderer, this.scene, this.camera, nightBloom);
   }
 
+  /** Drawn pixels per CSS pixel of the 3D view right now. */
+  get pixelRatio(): number {
+    return this.renderer.getPixelRatio();
+  }
+
+  /** True when the governor is choosing the pixel ratio, false when it is pinned. */
+  get pixelRatioIsAuto(): boolean {
+    return this.pinnedRatio === null;
+  }
+
+  private get wantedRatio(): number {
+    return this.pinnedRatio ?? this.governor.ratio;
+  }
+
+  /**
+   * Pins the 3D view's pixel ratio ('display' for the display's own, or a number, never above the display's),
+   * or hands it back to the governor ('auto'). Takes effect with the next frame.
+   */
+  pinPixelRatio(ratio: 'auto' | 'display' | number): void {
+    if (ratio === 'auto') this.pinnedRatio = null;
+    else this.pinnedRatio = ratio === 'display' ? this.displayRatio : Math.max(0.5, Math.min(this.displayRatio, ratio));
+  }
+
+  /**
+   * Call before a frame's first draw. A change of resolution decided after the last frame is made here:
+   * resizing the canvas clears it, so it must happen before the frame is drawn, never after.
+   */
+  frameBegin(): void {
+    if (this.wantedRatio !== this.renderer.getPixelRatio()) this.renderer.setPixelRatio(this.wantedRatio);
+    this.gpuTimer.begin(this.renderer.getPixelRatio());
+  }
+
+  /**
+   * Call after a frame's last draw, with the time since the previous frame and the time the CPU spent on
+   * this one (ms). Feeds the governor with what the frame cost.
+   */
+  frameEnd(intervalMs: number, cpuMs: number): void {
+    this.gpuTimer.end();
+    const judging = this.pinnedRatio === null;
+    if (this.gpuTimer.supported) {
+      this.gpuTimer.poll((gpuMs, ratio) => {
+        this.gpuFrameMs = gpuMs;
+        if (judging) this.governor.frame(gpuMs, ratio);
+      });
+    } else if (judging) {
+      this.governor.interval(intervalMs, cpuMs);
+    }
+  }
+
   /**
    * Starts compiling the shader programs of everything now in the scene and of the post pipeline, and resolves
    * when they are ready. Call once the scene is assembled; the first frame then draws without stalling on them.
@@ -431,6 +502,7 @@ export class Stage {
 
   dispose(): void {
     for (const off of this.listeners) off();
+    this.gpuTimer.dispose();
     this.post.dispose();
     this.sun.dispose();
     this.envDay.dispose();

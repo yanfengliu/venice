@@ -1,0 +1,276 @@
+// The governor that picks the 3D view's pixel ratio (src/render/resolution.ts) is pure, so its behaviour is
+// pinned here against simulated GPUs: it must find the sharpest picture that fits a frame, stay there, and
+// follow the scene when the scene's cost changes.
+
+import { describe, expect, it } from 'vitest';
+import { GOVERNOR_WINDOW, RATIO_STEPS, ResolutionGovernor, ratioSteps } from '../src/render/resolution.ts';
+
+const CEILING = 14.5;
+const HEADROOM = 12;
+
+function rng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+/** A GPU whose frame costs `fixed + perPixel * ratio^2` ms, a little noisy, with every fourth frame heavier. */
+interface FakeGpu {
+  fixed: number;
+  perPixel: number;
+  noise: number;
+  heavyEvery: number;
+  heavyExtra: number;
+}
+
+const steady = (fixed: number, perPixel: number): FakeGpu => ({ fixed, perPixel, noise: 0, heavyEvery: 0, heavyExtra: 0 });
+
+/** What a frame costs at `ratio`, at worst (the heavy frames included): what the governor has to fit. */
+const worstCost = (gpu: FakeGpu, ratio: number): number => (gpu.fixed + gpu.perPixel * ratio * ratio) * (1 + gpu.noise) + gpu.heavyExtra;
+
+/**
+ * Runs the governor against a GPU for `frames` frames, with results arriving `latency` frames late, as timer
+ * queries do. Returns the ratio drawn at on each frame.
+ */
+function run(governor: ResolutionGovernor, gpuAt: (frame: number) => FakeGpu, frames: number, random: () => number, latency = 4): number[] {
+  const drawn: number[] = [];
+  const inFlight: { ms: number; ratio: number }[] = [];
+  let ratio = governor.ratio;
+  for (let f = 0; f < frames; f += 1) {
+    const gpu = gpuAt(f);
+    drawn.push(ratio);
+    const jitter = 1 + (random() * 2 - 1) * gpu.noise;
+    const heavy = gpu.heavyEvery > 0 && f % gpu.heavyEvery === 0 ? gpu.heavyExtra : 0;
+    inFlight.push({ ms: (gpu.fixed + gpu.perPixel * ratio * ratio) * jitter + heavy, ratio });
+    if (inFlight.length > latency) {
+      const done = inFlight.shift()!;
+      ratio = governor.frame(done.ms, done.ratio);
+    }
+  }
+  return drawn;
+}
+
+const changes = (drawn: readonly number[]): number => drawn.reduce((n, r, i) => (i > 0 && r !== drawn[i - 1] ? n + 1 : n), 0);
+
+/** How often the ratio turned round: went up after going down, or down after going up. */
+function reversals(drawn: readonly number[]): number {
+  let turns = 0;
+  let last = 0;
+  for (let i = 1; i < drawn.length; i += 1) {
+    const dir = Math.sign(drawn[i] - drawn[i - 1]);
+    if (dir === 0) continue;
+    if (last !== 0 && dir !== last) turns += 1;
+    last = dir;
+  }
+  return turns;
+}
+
+describe('pixel-ratio steps', () => {
+  it('offers only ratios the display can show, always ending at the display own ratio', () => {
+    expect(ratioSteps(2)).toEqual([1, 1.25, 1.5, 1.75, 2]);
+    expect(ratioSteps(1)).toEqual([1]);
+    expect(ratioSteps(1.5)).toEqual([1, 1.25, 1.5]);
+    expect(ratioSteps(1.1)).toEqual([1, 1.1]);
+    expect(ratioSteps(3)).toEqual([1, 1.25, 1.5, 1.75, 2]);
+    expect(ratioSteps(0.8)).toEqual([0.8]);
+    expect(ratioSteps(Number.NaN)).toEqual([1]);
+    expect([...RATIO_STEPS]).toEqual([...RATIO_STEPS].sort((a, b) => a - b));
+  });
+
+  it('starts no higher than a 4K frame', () => {
+    const start = (displayRatio: number, cssWidth: number, cssHeight: number): number => new ResolutionGovernor({ displayRatio, cssWidth, cssHeight }).ratio;
+    expect(start(2, 2560, 1440)).toBe(1.5); // 5K display: 3840x2160 drawn
+    expect(start(2, 1470, 956)).toBe(2); // MacBook Air panel: all of its pixels
+    expect(start(2, 3840, 2160)).toBe(1);
+    expect(start(1, 1920, 1080)).toBe(1);
+    expect(start(1, 5120, 2880)).toBe(1); // never below the lowest step
+  });
+});
+
+describe('resolution governor with GPU timing', () => {
+  it('settles on the sharpest step that fits a frame and stays there', () => {
+    const random = rng(11);
+    let scenes = 0;
+    for (let k = 0; k < 400; k += 1) {
+      // Every mix of fixed and per-pixel cost, from a GPU that is idle at full density to one that cannot keep up at the lowest
+      const gpu: FakeGpu = {
+        fixed: random() * 9,
+        perPixel: 0.4 + random() * 9,
+        noise: random() * 0.04,
+        heavyEvery: random() < 0.5 ? 4 : 0,
+        heavyExtra: random() * 2.5,
+      };
+      const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470 + Math.floor(random() * 1100), cssHeight: 956 });
+      const drawn = run(governor, () => gpu, 6000, random);
+      const settled = drawn[drawn.length - 1];
+      const label = `scene ${k}: fixed ${gpu.fixed.toFixed(2)} per-pixel ${gpu.perPixel.toFixed(2)} heavy ${gpu.heavyEvery ? gpu.heavyExtra.toFixed(2) : 'none'}`;
+
+      // Stays put once settled. A step whose cost sits right at the threshold may be taken late, once;
+      // what must never happen is going back and forth.
+      expect(changes(drawn.slice(2000)), label).toBeLessThanOrEqual(1);
+      expect(reversals(drawn.slice(1000)), label).toBe(0);
+      // Gets there in a handful of moves: down to what fits, up to what is spare, and at most one try that fails
+      expect(changes(drawn), label).toBeLessThanOrEqual(8);
+      expect(reversals(drawn), label).toBeLessThanOrEqual(2);
+
+      const steps = governor.steps;
+      const at = steps.indexOf(settled);
+      const typicalWorst = (ratio: number): number => (gpu.fixed + gpu.perPixel * ratio * ratio) * (1 + gpu.noise) + (gpu.heavyEvery ? gpu.heavyExtra : 0);
+      // Fits a frame, unless even the lowest step cannot
+      if (at > 0) expect(typicalWorst(settled) * (1 - 2 * gpu.noise), label).toBeLessThanOrEqual(CEILING);
+      // And is not needlessly soft: it never leaves unused a step that would fit with room to spare
+      if (at < steps.length - 1) expect(typicalWorst(steps[at + 1]), label).toBeGreaterThanOrEqual(HEADROOM * 0.85);
+      scenes += 1;
+    }
+    expect(scenes).toBe(400);
+  });
+
+  it('reaches both ends: full density on a fast GPU, the lowest step on one that cannot keep up', () => {
+    const fast = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    const fastRun = run(fast, () => steady(1, 2), 2000, rng(1));
+    expect(fastRun[0]).toBe(1.5);
+    expect(fastRun[fastRun.length - 1]).toBe(2);
+
+    const slow = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    const slowRun = run(slow, () => steady(4, 14), 2000, rng(2));
+    expect(slowRun[0]).toBe(2);
+    expect(slowRun[slowRun.length - 1]).toBe(1);
+    // It went straight down rather than a step per second: at the lowest step within three windows
+    expect(slowRun.indexOf(1)).toBeLessThanOrEqual(GOVERNOR_WINDOW * 3 + 8);
+  });
+
+  it('follows the scene: softer within a second of the view getting heavy, sharp again a few seconds after it clears', () => {
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    const light = steady(2, 2.4); // 11.6 ms at full density
+    const heavy = steady(2, 5.5); // 24 ms at full density, 14.4 ms at 1.5
+    const drawn = run(governor, (f) => (f >= 1000 && f < 2000 ? heavy : light), 3200, rng(5));
+    expect(drawn[999]).toBe(2);
+    // Down within 60 frames of the heavy view arriving
+    const down = drawn.findIndex((r, f) => f >= 1000 && r < 2);
+    expect(down).toBeGreaterThanOrEqual(1000);
+    expect(down).toBeLessThanOrEqual(1060);
+    expect(worstCost(heavy, drawn[1999])).toBeLessThanOrEqual(CEILING);
+    // Back at full density within about four seconds of it leaving
+    const up = drawn.findIndex((r, f) => f >= 2000 && r === 2);
+    expect(up).toBeGreaterThanOrEqual(2000);
+    expect(up).toBeLessThanOrEqual(2000 + 300);
+    expect(drawn[drawn.length - 1]).toBe(2);
+  });
+
+  it('measures how much of the cost follows the pixels, so a mostly fixed cost does not hold the picture soft', () => {
+    // Shadow maps, the mirror and vertex work cost the same at any ratio. Here they are nearly all of the
+    // frame: 10.1 ms at 1.5 and only 11 ms at full density, which fits. Assuming the cost follows the pixel
+    // count would predict 13 ms for the last step and stop one short of it.
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    const drawn = run(governor, () => steady(9, 0.5), 3000, rng(21));
+    expect(drawn[0]).toBe(1.5);
+    expect(drawn[drawn.length - 1]).toBe(2);
+    expect(reversals(drawn)).toBe(0);
+  });
+
+  it('does not keep retrying a step that failed', () => {
+    // A cliff: above 1.5 every frame costs 80% more (a target that no longer fits a cache, say). Everything
+    // measured below the cliff says the next step will fit, and it does not.
+    const cliff = (ratio: number): number => (3 + 2.2 * ratio * ratio) * (ratio > 1.5 ? 1.8 : 1);
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    const random = rng(31);
+    const drawn: number[] = [];
+    const inFlight: { ms: number; ratio: number }[] = [];
+    let ratio = governor.ratio;
+    for (let f = 0; f < 20_000; f += 1) {
+      drawn.push(ratio);
+      inFlight.push({ ms: cliff(ratio) * (1 + (random() * 2 - 1) * 0.03), ratio });
+      if (inFlight.length > 4) {
+        const done = inFlight.shift()!;
+        ratio = governor.frame(done.ms, done.ratio);
+      }
+    }
+    expect(cliff(1.5)).toBeLessThan(HEADROOM);
+    expect(cliff(1.75)).toBeGreaterThan(CEILING);
+    expect(drawn[drawn.length - 1]).toBe(1.5);
+    // One try over the cliff, at most two: never a habit
+    expect(drawn.filter((r) => r > 1.5).length).toBeLessThanOrEqual(2 * (GOVERNOR_WINDOW + 8));
+    expect(changes(drawn)).toBeLessThanOrEqual(4);
+  });
+
+  it('does not chase a view that flickers between light and heavy', () => {
+    // Heavy for 40 frames, light for 40: no lull is long enough to be worth a sharper picture that the
+    // next heavy stretch would take away again
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    const light = steady(2, 1.6);
+    const heavy = steady(2, 5.5);
+    const drawn = run(governor, (f) => (Math.floor(f / 40) % 2 === 0 ? heavy : light), 8000, rng(41));
+    expect(changes(drawn)).toBeLessThanOrEqual(3);
+    expect(changes(drawn.slice(1000))).toBe(0);
+    expect(worstCost(heavy, drawn[drawn.length - 1])).toBeLessThanOrEqual(CEILING);
+  });
+
+  it('ignores results for frames drawn before the last change, and nonsense', () => {
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    expect(governor.ratio).toBe(2);
+    // A flood of terrible timings, but for another ratio: nothing to do with what is drawn now
+    for (let i = 0; i < 500; i += 1) expect(governor.frame(80, 1.5)).toBe(2);
+    for (let i = 0; i < 500; i += 1) expect(governor.frame(Number.NaN, 2)).toBe(2);
+    // The same timings for the ratio in use do count
+    let ratio = 2;
+    for (let i = 0; i < GOVERNOR_WINDOW; i += 1) ratio = governor.frame(80, 2);
+    expect(ratio).toBe(1);
+  });
+
+  it('judges by the slow frames, so a refresh every fourth frame has to fit too', () => {
+    // 9 ms most frames, 16 ms every fourth: the average fits a frame, the heavy frames do not
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    const gpu: FakeGpu = { fixed: 1, perPixel: 2, noise: 0, heavyEvery: 4, heavyExtra: 7 };
+    const drawn = run(governor, () => gpu, 1500, rng(3));
+    expect(drawn[drawn.length - 1]).toBeLessThan(2);
+  });
+});
+
+describe('resolution governor without GPU timing', () => {
+  /** Frames arrive every 16.7 ms while the GPU keeps up, every 33.3 ms once the cost passes a frame. */
+  const intervalAt = (gpu: FakeGpu, ratio: number): number => (gpu.fixed + gpu.perPixel * ratio * ratio <= 15.5 ? 16.7 : 33.3);
+
+  it('steps down while frames arrive late, and does not for a busy CPU', () => {
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    const gpu = steady(2, 5.5); // fits at 1.5 and below
+    let ratio = governor.ratio;
+    for (let f = 0; f < 600; f += 1) ratio = governor.interval(intervalAt(gpu, ratio), 3);
+    expect(ratio).toBe(1.5);
+
+    // The same late frames, but the CPU took most of each: fewer pixels would not help, so nothing moves
+    const busy = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    for (let f = 0; f < 5000; f += 1) expect(busy.interval(33.3, 25)).toBe(2);
+    for (let f = 0; f < 100; f += 1) expect(busy.interval(Number.NaN, 0)).toBe(2);
+  });
+
+  it('tries a step up now and then, and waits twice as long after each try that failed', () => {
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    const gpu = steady(2, 5.5);
+    let ratio = governor.ratio;
+    const tries: number[] = [];
+    let above = 0;
+    const frames = 400_000;
+    for (let f = 0; f < frames; f += 1) {
+      const next = governor.interval(intervalAt(gpu, ratio), 3);
+      if (next > ratio) tries.push(f);
+      if (ratio > 1.5) above += 1;
+      ratio = next;
+    }
+    expect(ratio).toBe(1.5);
+    // It keeps trying, but the tries thin out: each gap at least as long as the one before, the last many times the first
+    expect(tries.length).toBeGreaterThanOrEqual(4);
+    expect(tries.length).toBeLessThanOrEqual(16);
+    const gaps = tries.slice(1).map((t, i) => t - tries[i]);
+    for (let i = 1; i < gaps.length; i += 1) expect(gaps[i]).toBeGreaterThanOrEqual(gaps[i - 1]);
+    expect(gaps[gaps.length - 1]).toBeGreaterThanOrEqual(gaps[0] * 4);
+    // Almost none of the time is spent at a ratio the GPU cannot hold
+    expect(above / frames).toBeLessThan(0.01);
+
+    // When the scene really did get lighter, the try sticks
+    const light = steady(2, 2.4);
+    for (let f = 0; f < 60_000; f += 1) ratio = governor.interval(intervalAt(light, ratio), 3);
+    expect(ratio).toBe(2);
+  });
+});

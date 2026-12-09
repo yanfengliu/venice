@@ -75,7 +75,14 @@ async function start(): Promise<void> {
   const hudRoot = document.querySelector<HTMLElement>('#hud')!;
 
   mark('start');
-  const stage = new Stage({ canvas, preserveDrawingBuffer: params.has('capture') });
+  // Captures are taken at the display's full density; otherwise the 3D resolution follows the frame rate,
+  // unless ?ratio= pins it
+  const ratioParam = Number(params.get('ratio'));
+  const stage = new Stage({
+    canvas,
+    preserveDrawingBuffer: params.has('capture'),
+    pixelRatio: ratioParam > 0 ? ratioParam : params.has('capture') ? 'display' : 'auto',
+  });
   const camera = new MapCamera(stage.camera, canvas);
   mark('stage');
 
@@ -118,7 +125,6 @@ async function start(): Promise<void> {
   const birdsLayer = new BirdsLayer();
   stage.scene.add(world.group, streetLife.group, vesselLayer.group, peopleLayer.group, birdsLayer.group);
   stage.bindReflectiveMaterials(stage.scene);
-  stage.onResize((w, h) => world.resize(w, h));
   mark('layers');
   // Every shader program a frame needs starts compiling now, on the GPU's own threads, while this thread
   // goes on to warm the simulation up. Drawing them cold instead froze the first frame for over a second.
@@ -425,6 +431,9 @@ async function start(): Promise<void> {
       frame: renderedFrames,
       calls: lastFrameCalls,
       triangles: lastFrameTriangles,
+      pixelRatio: stage.pixelRatio,
+      pixelRatioAuto: stage.pixelRatioIsAuto,
+      gpuMs: stage.gpuFrameMs,
     }),
     renderedInstances: () => ({
       vessels: vesselLayer.renderedCount(),
@@ -530,6 +539,7 @@ async function start(): Promise<void> {
 
   let lastFrame = performance.now();
   const loop = (now: number): void => {
+    const cpuStart = performance.now();
     const dt = Math.min(0.1, Math.max(0.001, (now - lastFrame) / 1000));
     lastFrame = now;
     fpsSmoothed = fpsSmoothed * 0.9 + (1 / dt) * 0.1;
@@ -575,9 +585,11 @@ async function start(): Promise<void> {
     }
 
     const nightBloom = poseFrame(dt);
+    stage.frameBegin();
     const reflStats = drawMirror();
     const wakeStats = drawWakes();
     const mainStats = stage.render(nightBloom);
+    stage.frameEnd(dt * 1000, performance.now() - cpuStart);
     renderedFrames += 1;
     if (renderedFrames <= 3) {
       mark(`frame-${renderedFrames}`);
