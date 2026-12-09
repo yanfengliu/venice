@@ -19,6 +19,7 @@ import {
   resolvePontoons,
   starboardOffsetForCanal,
   vaporettoHullPontoonDistance,
+  vaporettoHullPontoonGapExceeds,
   type PontoonPose,
 } from '../../shared/pontoons.ts';
 import { elevationAt, railElevationAt, subdividePolyline } from '../../shared/sestieri.ts';
@@ -345,6 +346,66 @@ export function hullsOverlap(
   return true;
 }
 
+/**
+ * `hullsOverlap` for callers that test one hull against many and already hold the terms it derives: the centre
+ * offset (dx, dy) = b - a, the reach `(aLen + bLen) * 0.5 + margin + 1`, each hull's heading cosine and sine,
+ * and each hull's half length and half beam grown by the margin. Same arithmetic, same answer.
+ */
+function hullsOverlapTrig(
+  dx: number,
+  dy: number,
+  maxR: number,
+  ca: number,
+  sa: number,
+  haL: number,
+  haW: number,
+  cb: number,
+  sb: number,
+  hbL: number,
+  hbW: number,
+): boolean {
+  if (dx * dx + dy * dy >= maxR * maxR) return false;
+  const cDot = Math.abs(ca * cb + sa * sb);
+  const sDot = Math.abs(ca * sb - sa * cb);
+  if (Math.abs(dx * ca + dy * sa) >= haL + cDot * hbL + sDot * hbW) return false;
+  if (Math.abs(-dx * sa + dy * ca) >= haW + sDot * hbL + cDot * hbW) return false;
+  if (Math.abs(dx * cb + dy * sb) >= cDot * haL + sDot * haW + hbL) return false;
+  if (Math.abs(-dx * sb + dy * cb) >= sDot * haL + cDot * haW + hbW) return false;
+  return true;
+}
+
+/** Hull-shaped samples as flat columns: centre, heading (with its cosine and sine), length and beam. */
+interface HullSampleTable {
+  readonly n: number;
+  readonly x: Float64Array;
+  readonly y: Float64Array;
+  readonly h: Float64Array;
+  readonly cos: Float64Array;
+  readonly sin: Float64Array;
+  readonly len: Float64Array;
+  readonly beam: Float64Array;
+}
+
+function hullSampleTable(x: number[], y: number[], h: number[], len: number[], beam: number[]): HullSampleTable {
+  const n = x.length;
+  const cos = new Float64Array(n);
+  const sin = new Float64Array(n);
+  for (let i = 0; i < n; i += 1) {
+    cos[i] = Math.cos(h[i]);
+    sin[i] = Math.sin(h[i]);
+  }
+  return {
+    n,
+    x: Float64Array.from(x),
+    y: Float64Array.from(y),
+    h: Float64Array.from(h),
+    cos,
+    sin,
+    len: Float64Array.from(len),
+    beam: Float64Array.from(beam),
+  };
+}
+
 const CLASS_PRIORITY: Record<VesselClass, number> = {
   emergency: 7,
   vaporetto: 6,
@@ -407,6 +468,8 @@ export class MarineSim {
   private readonly grandfatheredClosedEdge = new Map<number, number>();
   /** Precomputed passing-lane hull clearance samples near each canal node so berths NEVER block fairways (F1). */
   private readonly nearbyLaneSamples = new Map<number, { x: number; y: number; h: number; len: number; beam: number }[]>();
+  /** Every sample of the index above once, as flat columns (the berth-slot builder searches them by place). */
+  private laneSampleTable: HullSampleTable | null = null;
   /** Exact land islands, canal cutouts and building spatial hash so berth/waiting pockets NEVER touch land or buildings (F0). */
   private readonly landIslands: { outer: BoundedPoly; holes: BoundedPoly[] }[] = [];
   private readonly landCutouts: { outer: BoundedPoly; holes: BoundedPoly[] }[] = [];
@@ -2016,7 +2079,11 @@ export class MarineSim {
   /** Precompute passing-lane sample hulls near every canal node so `placeAtBerth` keeps docked/idle
    *  vessels 100% clear of EVERY passing canal lane on straightaways, curves and junctions (F1). */
   private buildLaneSampleIndex(): void {
-    const allSamples: { edgeId: number; a: number; b: number; x: number; y: number; h: number; len: number; beam: number }[] = [];
+    const smpX: number[] = [];
+    const smpY: number[] = [];
+    const smpH: number[] = [];
+    const smpLen: number[] = [];
+    const smpBeam: number[] = [];
     for (const edge of this.net.edges) {
       const wide = !needsSingleDirLock(edge);
       const off = starboardOffsetForCanal(edge.kind, edge.width, CONFIG.marine.laneOffsetFraction);
@@ -2033,19 +2100,66 @@ export class MarineSim {
         for (let s = 0; s <= steps; s += 1) {
           const d = (s / steps) * edge.length;
           const pose = this.net.sampleDirected(de, d, off);
-          allSamples.push({ edgeId: edge.id, a: edge.a, b: edge.b, x: pose.x, y: pose.y, h: pose.heading, len: probeLen, beam: probeBeam });
+          smpX.push(pose.x);
+          smpY.push(pose.y);
+          smpH.push(pose.heading);
+          smpLen.push(probeLen);
+          smpBeam.push(probeBeam);
         }
       }
     }
-    for (let nid = 0; nid < this.net.nodes.length; nid += 1) {
-      const cn = this.net.nodes[nid];
+    this.laneSampleTable = hullSampleTable(smpX, smpY, smpH, smpLen, smpBeam);
+    // A node's bucket lists, in sampling order, every sample within 96 m of it on both axes. Nodes sit in
+    // 128 m cells so each sample is offered only to the nodes near it; a node or a sample that cannot be
+    // placed (non-finite coordinate) is paired the slow way, against everything.
+    const nodes = this.net.nodes;
+    const NODE_CELL = 128;
+    const buckets: ({ x: number; y: number; h: number; len: number; beam: number }[] | undefined)[] = new Array(nodes.length);
+    const cellNodes = new Map<number, number[]>();
+    const looseNodes: number[] = [];
+    const allNodes: number[] = [];
+    for (let nid = 0; nid < nodes.length; nid += 1) {
+      const cn = nodes[nid];
       if (!cn) continue;
       const bucket: { x: number; y: number; h: number; len: number; beam: number }[] = [];
-      for (const smp of allSamples) {
-        if (Math.abs(smp.x - cn.x) > 96 || Math.abs(smp.y - cn.y) > 96) continue;
-        bucket.push({ x: smp.x, y: smp.y, h: smp.h, len: smp.len, beam: smp.beam });
-      }
       this.nearbyLaneSamples.set(nid, bucket);
+      buckets[nid] = bucket;
+      allNodes.push(nid);
+      const gx = Math.floor(cn.x / NODE_CELL);
+      const gy = Math.floor(cn.y / NODE_CELL);
+      if (!(Math.abs(gx) < 4096 && Math.abs(gy) < 4096)) {
+        looseNodes.push(nid);
+        continue;
+      }
+      const key = ((gx + 4096) << 13) | (gy + 4096);
+      const list = cellNodes.get(key);
+      if (list) list.push(nid);
+      else cellNodes.set(key, [nid]);
+    }
+    const offer = (smp: { x: number; y: number; h: number; len: number; beam: number }, nid: number): void => {
+      const cn = nodes[nid];
+      if (Math.abs(smp.x - cn.x) > 96 || Math.abs(smp.y - cn.y) > 96) return;
+      buckets[nid]!.push(smp);
+    };
+    for (let i = 0; i < smpX.length; i += 1) {
+      // The bucket entries are read-only, so the nodes near a sample share one object for it.
+      const smp = { x: smpX[i], y: smpY[i], h: smpH[i], len: smpLen[i], beam: smpBeam[i] };
+      const gx0 = Math.floor((smp.x - 96 - 1e-6) / NODE_CELL);
+      const gx1 = Math.floor((smp.x + 96 + 1e-6) / NODE_CELL);
+      const gy0 = Math.floor((smp.y - 96 - 1e-6) / NODE_CELL);
+      const gy1 = Math.floor((smp.y + 96 + 1e-6) / NODE_CELL);
+      if (!(gx0 > -4096 && gx1 < 4096 && gy0 > -4096 && gy1 < 4096)) {
+        for (let k = 0; k < allNodes.length; k += 1) offer(smp, allNodes[k]);
+        continue;
+      }
+      for (let gx = gx0; gx <= gx1; gx += 1) {
+        for (let gy = gy0; gy <= gy1; gy += 1) {
+          const list = cellNodes.get(((gx + 4096) << 13) | (gy + 4096));
+          if (!list) continue;
+          for (let k = 0; k < list.length; k += 1) offer(smp, list[k]);
+        }
+      }
+      for (let k = 0; k < looseNodes.length; k += 1) offer(smp, looseNodes[k]);
     }
   }
 
@@ -2632,7 +2746,18 @@ export class MarineSim {
     //   1. Full 23.8 m x 4.6 m starboard lanes on BOTH sides (`sampleDirected(de, s, ±st)`) so curved-canal miter
     //      offsets and vaporetto bow/stern chord swing are captured identically to runtime motion!
     //   2. Central median band (`beam = 2 * st`) so NO berth slot can sit between opposing lanes (Rialto n22, F31/F37)!
-    const globalFairwaySamples: { x: number; y: number; h: number; len: number; beam: number }[] = [];
+    const fairX: number[] = [];
+    const fairY: number[] = [];
+    const fairH: number[] = [];
+    const fairLen: number[] = [];
+    const fairBeam: number[] = [];
+    const pushFairway = (p: { x: number; y: number; heading: number }, len: number, beam: number): void => {
+      fairX.push(p.x);
+      fairY.push(p.y);
+      fairH.push(p.heading);
+      fairLen.push(len);
+      fairBeam.push(beam);
+    };
     for (const e of this.net.canals.edges) {
       const deFwd: DirectedEdge = { edgeId: e.id, from: e.a, to: e.b, reversed: false, edge: e };
       const st = this.starboardOf(deFwd);
@@ -2642,16 +2767,80 @@ export class MarineSim {
         const cp = this.net.sampleDirected(deFwd, s, 0);
         const rp = this.net.sampleDirected(deFwd, s, st);
         const lp = this.net.sampleDirected(deRev, Math.max(0, e.length - s), st);
-        globalFairwaySamples.push({ x: cp.x, y: cp.y, h: cp.heading, len: 8.0, beam: 2 * st });
-        globalFairwaySamples.push({ x: rp.x, y: rp.y, h: rp.heading, len: 23.8, beam: 4.6 });
-        globalFairwaySamples.push({ x: lp.x, y: lp.y, h: lp.heading, len: 23.8, beam: 4.6 });
+        pushFairway(cp, 8.0, 2 * st);
+        pushFairway(rp, 23.8, 4.6);
+        pushFairway(lp, 23.8, 4.6);
       }
       const endC = this.net.sampleDirected(deFwd, e.length, 0);
       const endR = this.net.sampleDirected(deFwd, e.length, st);
       const endL = this.net.sampleDirected(deRev, 0, st);
-      globalFairwaySamples.push({ x: endC.x, y: endC.y, h: endC.heading, len: 8.0, beam: 2 * st });
-      globalFairwaySamples.push({ x: endR.x, y: endR.y, h: endR.heading, len: 23.8, beam: 4.6 });
-      globalFairwaySamples.push({ x: endL.x, y: endL.y, h: endL.heading, len: 23.8, beam: 4.6 });
+      pushFairway(endC, 8.0, 2 * st);
+      pushFairway(endR, 23.8, 4.6);
+      pushFairway(endL, 23.8, 4.6);
+    }
+    const fairway = hullSampleTable(fairX, fairY, fairH, fairLen, fairBeam);
+
+    // One spatial grid over every lane sample (kind 0) and fairway sample (kind 1), columns in cell order, so a
+    // candidate pose asks only the samples in reach. Which samples belong to a node, and which of those block a
+    // pose, is decided by the same tests as the plain scans; the grid only skips samples those tests reject.
+    // It is built only when every sample can be placed; otherwise the plain scans run.
+    const lane = this.laneSampleTable;
+    const LANE_GRID_CELL = 12;
+    let lgMinX = Infinity;
+    let lgMinY = Infinity;
+    let lgMaxX = -Infinity;
+    let lgMaxY = -Infinity;
+    let lgMaxLen = 0;
+    let lgPlaceable = lane !== null;
+    const spanTable = (t: HullSampleTable): void => {
+      for (let i = 0; i < t.n; i += 1) {
+        if (!Number.isFinite(t.x[i] + t.y[i] + t.len[i])) lgPlaceable = false;
+        if (t.x[i] < lgMinX) lgMinX = t.x[i];
+        if (t.x[i] > lgMaxX) lgMaxX = t.x[i];
+        if (t.y[i] < lgMinY) lgMinY = t.y[i];
+        if (t.y[i] > lgMaxY) lgMaxY = t.y[i];
+        if (t.len[i] > lgMaxLen) lgMaxLen = t.len[i];
+      }
+    };
+    if (lane) spanTable(lane);
+    spanTable(fairway);
+    const lgCount = (lane ? lane.n : 0) + fairway.n;
+    const lgNx = lgPlaceable && lgCount > 0 ? Math.floor((lgMaxX - lgMinX) / LANE_GRID_CELL) + 1 : 0;
+    const lgNy = lgPlaceable && lgCount > 0 ? Math.floor((lgMaxY - lgMinY) / LANE_GRID_CELL) + 1 : 0;
+    const laneGridOk = lgPlaceable && lgCount > 0 && lgNx * lgNy <= 4_000_000;
+    const lgStart = new Int32Array(laneGridOk ? lgNx * lgNy + 1 : 1);
+    const lgX = new Float64Array(laneGridOk ? lgCount : 0);
+    const lgY = new Float64Array(lgX.length);
+    const lgCos = new Float64Array(lgX.length);
+    const lgSin = new Float64Array(lgX.length);
+    const lgLen = new Float64Array(lgX.length);
+    const lgBeam = new Float64Array(lgX.length);
+    const lgKind = new Uint8Array(lgX.length);
+    if (laneGridOk) {
+      const tables: HullSampleTable[] = lane ? [lane, fairway] : [fairway];
+      const kinds = lane ? [0, 1] : [1];
+      const cellOf = (t: HullSampleTable, i: number): number =>
+        Math.floor((t.y[i] - lgMinY) / LANE_GRID_CELL) * lgNx + Math.floor((t.x[i] - lgMinX) / LANE_GRID_CELL);
+      for (const t of tables) {
+        for (let i = 0; i < t.n; i += 1) lgStart[cellOf(t, i) + 1] += 1;
+      }
+      for (let c = 0; c < lgNx * lgNy; c += 1) lgStart[c + 1] += lgStart[c];
+      const cursor = lgStart.slice(0, lgNx * lgNy);
+      for (let ti = 0; ti < tables.length; ti += 1) {
+        const t = tables[ti];
+        for (let i = 0; i < t.n; i += 1) {
+          const c = cellOf(t, i);
+          const k = cursor[c];
+          cursor[c] = k + 1;
+          lgX[k] = t.x[i];
+          lgY[k] = t.y[i];
+          lgCos[k] = t.cos[i];
+          lgSin[k] = t.sin[i];
+          lgLen[k] = t.len[i];
+          lgBeam[k] = t.beam[i];
+          lgKind[k] = kinds[ti];
+        }
+      }
     }
 
     const genFrontRowCandidates = (nid: number, role: BerthSlotRole): SlotCand[] => {
@@ -2677,16 +2866,18 @@ export class MarineSim {
       const anchorY = anchorObj ? anchorObj.y : cn.y;
 
       const bandR = maxCnD + 26;
-      const fairwayBands: { x: number; y: number; h: number; len: number; beam: number }[] = [];
-      for (let i = 0; i < globalFairwaySamples.length; i += 1) {
-        const gs = globalFairwaySamples[i];
-        if (Math.abs(gs.x - cn.x) <= bandR && Math.abs(gs.y - cn.y) <= bandR) {
-          fairwayBands.push(gs);
+      const lMargin = role === 'aux' || role === 'stazio' || role === 'trag' ? 0.85 : 0.45;
+      // The plain scans: this node's lane samples, then the fairway samples within bandR of the node.
+      let fairwayBands: { x: number; y: number; h: number; len: number; beam: number }[] | null = null;
+      const clearOfLanesScan = (x: number, y: number, h: number): boolean => {
+        if (!fairwayBands) {
+          fairwayBands = [];
+          for (let i = 0; i < fairway.n; i += 1) {
+            if (Math.abs(fairway.x[i] - cn.x) <= bandR && Math.abs(fairway.y[i] - cn.y) <= bandR) {
+              fairwayBands.push({ x: fairway.x[i], y: fairway.y[i], h: fairway.h[i], len: fairway.len[i], beam: fairway.beam[i] });
+            }
+          }
         }
-      }
-
-      const clearOfLanes = (x: number, y: number, h: number): boolean => {
-        const lMargin = role === 'aux' || role === 'stazio' || role === 'trag' ? 0.85 : 0.45;
         for (let i = 0; i < laneSamples.length; i += 1) {
           const ls = laneSamples[i];
           if (Math.abs(x - ls.x) > 34 || Math.abs(y - ls.y) > 34) continue;
@@ -2699,6 +2890,61 @@ export class MarineSim {
         }
         return true;
       };
+      // The same answer from the grid: a sample can overlap the hull only within `(len + its len) / 2 + margin + 1`
+      // of the hull's centre, so the cells within that reach hold every sample the scans could stop at.
+      const laneHaL = env.len * 0.5 + lMargin;
+      const laneHaW = env.beam * 0.5 + lMargin;
+      const laneReach = (env.len + lgMaxLen) * 0.5 + lMargin + 1 + 1e-6;
+      const clearOfLanes = (x: number, y: number, h: number): boolean => {
+        if (!laneGridOk || !(x - x === 0 && y - y === 0)) return clearOfLanesScan(x, y, h);
+        let cx0 = Math.floor((x - laneReach - lgMinX) / LANE_GRID_CELL);
+        let cx1 = Math.floor((x + laneReach - lgMinX) / LANE_GRID_CELL);
+        let cy0 = Math.floor((y - laneReach - lgMinY) / LANE_GRID_CELL);
+        let cy1 = Math.floor((y + laneReach - lgMinY) / LANE_GRID_CELL);
+        if (!(cx1 >= 0 && cy1 >= 0 && cx0 < lgNx && cy0 < lgNy)) return true;
+        if (cx0 < 0) cx0 = 0;
+        if (cy0 < 0) cy0 = 0;
+        if (cx1 >= lgNx) cx1 = lgNx - 1;
+        if (cy1 >= lgNy) cy1 = lgNy - 1;
+        const ca = Math.cos(h);
+        const sa = Math.sin(h);
+        for (let cy = cy0; cy <= cy1; cy += 1) {
+          const row = cy * lgNx;
+          const kEnd = lgStart[row + cx1 + 1];
+          for (let k = lgStart[row + cx0]; k < kEnd; k += 1) {
+            const sx = lgX[k];
+            const sy = lgY[k];
+            if (lgKind[k] === 0) {
+              // In this node's lane bucket (within 96 m of the node), then the scan's own 34 m window.
+              if (Math.abs(sx - cn.x) > 96 || Math.abs(sy - cn.y) > 96) continue;
+              if (Math.abs(x - sx) > 34 || Math.abs(y - sy) > 34) continue;
+            } else {
+              // In this node's fairway band, then the scan's own 38 m window.
+              if (!(Math.abs(sx - cn.x) <= bandR && Math.abs(sy - cn.y) <= bandR)) continue;
+              if (Math.abs(x - sx) > 38 || Math.abs(y - sy) > 38) continue;
+            }
+            const bLen = lgLen[k];
+            if (
+              hullsOverlapTrig(
+                sx - x,
+                sy - y,
+                (env.len + bLen) * 0.5 + lMargin + 1,
+                ca,
+                sa,
+                laneHaL,
+                laneHaW,
+                lgCos[k],
+                lgSin[k],
+                bLen * 0.5 + lMargin,
+                lgBeam[k] * 0.5 + lMargin,
+              )
+            ) {
+              return false;
+            }
+          }
+        }
+        return true;
+      };
 
       const anchorCnDist = Math.hypot(anchorX - cn.x, anchorY - cn.y);
       const effMaxCnD = role === 'pier' && anchorPontoon ? Math.max(maxCnD, anchorCnDist + 42) : maxCnD;
@@ -2707,17 +2953,21 @@ export class MarineSim {
         if (role === 'pier' && anchorPontoon) {
           // F0: EVERY ACTV vaporetto pier berth MUST lie directly beside its rendered floating pontoon
           // measured against the ACTUAL tapered 3D vaporetto hull (<= 8.35 m, strictly < 8.50 m).
-          const hullGap = vaporettoHullPontoonDistance(
-            x,
-            y,
-            h,
-            anchorPontoon.x,
-            anchorPontoon.y,
-            anchorPontoon.heading,
-            anchorPontoon.lengthM,
-            anchorPontoon.widthM,
-          );
-          if (hullGap > 8.35) return false;
+          if (
+            vaporettoHullPontoonGapExceeds(
+              x,
+              y,
+              h,
+              anchorPontoon.x,
+              anchorPontoon.y,
+              anchorPontoon.heading,
+              anchorPontoon.lengthM,
+              anchorPontoon.widthM,
+              8.35,
+            )
+          ) {
+            return false;
+          }
         } else if (anchorObj) {
           if (Math.hypot(x - anchorX, y - anchorY) > env.maxAnchorD) return false;
         }
