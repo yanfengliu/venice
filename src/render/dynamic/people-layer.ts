@@ -3,7 +3,7 @@
 // 8 CC0 skeletal motion clips plus loaded handcarts (carrelli) across alleys and arched bridges.
 
 import * as THREE from 'three';
-import { bridgeArchOffset, pointInFlatRing } from '../../shared/geo.ts';
+import { bridgeArchOffset, pointInFlatRing, project } from '../../shared/geo.ts';
 import type { Layout } from '../../shared/layout.ts';
 import {
   buildPasserellaCorners,
@@ -14,7 +14,7 @@ import {
   type PasserellaCorner,
   type PasserellaRamp,
 } from '../../shared/passerelle.ts';
-import { elevationAt } from '../../shared/sestieri.ts';
+import { elevationAt, PIAZZA_SAN_MARCO_RING } from '../../shared/sestieri.ts';
 import type { Person } from '../../sim/people/people.ts';
 import { CHARACTER_MODEL_IDS, flatModelMaterial, skinnedCrowdMaterial, type Models } from '../models/library.ts';
 import {
@@ -132,6 +132,224 @@ interface CachedPose {
   /** Role the preferred crowd bucket was chosen for. */
   role: string | null;
   prefBucket: number;
+}
+
+// ---- Ground elevation -------------------------------------------------------------------------------------------
+// `groundZ` returns exactly what `elevationAt` (src/shared/sestieri.ts) returns: the same operations in the same
+// order on the same constants. It differs only in how it finds the distance to the Piazza San Marco ring, which is
+// where `elevationAt` spends its time for anyone within 214 m of the square: a lazily classified 4 m cell says "all
+// basin", "too far to matter" or names the few edges that can be nearest, and the sestiere test is done without
+// strings. `groundFast` is cleared at load if a sample of points disagrees with `elevationAt`, and every call then
+// goes straight to `elevationAt`, so a later change to that function cannot leave the crowd at stale heights.
+const RIALTO_XY = project(45.4380, 12.3359);
+const ACCADEMIA_XY = project(45.4317, 12.3289);
+const SANTA_LUCIA_XY = project(45.4411, 12.3210);
+const TRONCHETTO_X = project(45.440, 12.3128)[0];
+const GIUDECCA_CUT_Y = project(45.4292, 12.330)[1];
+const SAN_GIORGIO_XY = project(45.4292, 12.3435);
+const PIAZZA_MIN_X = 363.1;
+const PIAZZA_MAX_X = 574.2;
+const PIAZZA_MIN_Y = -451.9;
+const PIAZZA_MAX_Y = -268.4;
+const PIAZZA_EDGES = ((): Float64Array => {
+  const r = PIAZZA_SAN_MARCO_RING;
+  const n = r.length / 2;
+  const out = new Float64Array(n * 5);
+  for (let idx = 0; idx < n; idx += 1) {
+    const i = idx * 2;
+    const j = i + 2 < r.length ? i + 2 : 0;
+    const ax = r[i];
+    const ay = r[i + 1];
+    const dx = r[j] - ax;
+    const dy = r[j + 1] - ay;
+    const l2 = dx * dx + dy * dy;
+    out[idx * 5] = ax;
+    out[idx * 5 + 1] = ay;
+    out[idx * 5 + 2] = dx;
+    out[idx * 5 + 3] = dy;
+    out[idx * 5 + 4] = l2 > 0 ? 1 / l2 : 0;
+  }
+  return out;
+})();
+/** 4 m cells over the box in which `elevationAt` consults the Piazza ring: x in (140, 790), y in (-680, -60). */
+const PZ_CELL = 4;
+const PZ_COLS = Math.ceil(650 / PZ_CELL);
+const PZ_ROWS = Math.ceil(620 / PZ_CELL);
+/** 0 = not classified yet, 1 = every point at least 214 m from the ring, 2 = every point within 24 m of it or
+ *  inside it, 3 = decided per point from the possibly-nearest edges packed five bits each in `pzEdges`. */
+const pzClass = new Uint8Array(PZ_COLS * PZ_ROWS);
+const pzEdges = new Uint32Array(PZ_COLS * PZ_ROWS);
+const pzEdgeCount = new Uint8Array(PZ_COLS * PZ_ROWS);
+const pzScratch = new Float64Array(PIAZZA_EDGES.length / 5);
+let groundFast = PIAZZA_EDGES.length / 5 <= 32;
+
+function piazzaEdgeDistSq(x: number, y: number, i: number): number {
+  const e = PIAZZA_EDGES;
+  const ax = e[i];
+  const ay = e[i + 1];
+  const dx = e[i + 2];
+  const dy = e[i + 3];
+  const invL2 = e[i + 4];
+  let t = invL2 > 0 ? ((x - ax) * dx + (y - ay) * dy) * invL2 : 0;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const px = x - (ax + dx * t);
+  const py = y - (ay + dy * t);
+  return px * px + py * py;
+}
+
+function classifyPiazzaCell(ci: number): number {
+  const gx = ci % PZ_COLS;
+  const gy = (ci - gx) / PZ_COLS;
+  const cx = 140 + (gx + 0.5) * PZ_CELL;
+  const cy = -680 + (gy + 0.5) * PZ_CELL;
+  // Any point of the cell is within `h` of its centre; the slack keeps rounding in these bounds from mattering.
+  const h = PZ_CELL * Math.SQRT1_2 + 1e-6;
+  const n = pzScratch.length;
+  let minD = Infinity;
+  for (let k = 0; k < n; k += 1) {
+    const d = Math.sqrt(piazzaEdgeDistSq(cx, cy, k * 5));
+    pzScratch[k] = d;
+    if (d < minD) minD = d;
+  }
+  let cls: number;
+  if (minD + h <= 24 - 1e-6) {
+    cls = 2;
+  } else if (minD - h >= 214 + 1e-6) {
+    cls = 1;
+  } else if (pointInFlatRing(cx, cy, PIAZZA_SAN_MARCO_RING)) {
+    // More than 21 m from every edge with its centre inside: the whole cell is inside the ring.
+    cls = 2;
+  } else {
+    // Centre outside the ring. A point of this cell that lies inside the ring is within h of the edge it crossed,
+    // so the distance test alone gives it the basin height and the inside test is not needed. An edge can be the
+    // nearest one for some point of the cell only if its distance from the centre is within 2h of the smallest.
+    let packed = 0;
+    let count = 0;
+    for (let k = 0; k < n; k += 1) {
+      if (pzScratch[k] - h <= minD + h) {
+        if (count < 6) packed |= k << (count * 5);
+        count += 1;
+      }
+    }
+    if (count > 6) {
+      // Too many to pack: keep them all (count 0 means "every edge").
+      packed = 0;
+      count = 0;
+    }
+    pzEdges[ci] = packed;
+    pzEdgeCount[ci] = count;
+    cls = 3;
+  }
+  pzClass[ci] = cls;
+  return cls;
+}
+
+function groundZ(x: number, y: number): number {
+  if (!groundFast) return elevationAt(x, y);
+  let dPiazza = Infinity;
+  if (x > 140 && x < 790 && y > -680 && y < -60) {
+    const ci = Math.floor((y + 680) / PZ_CELL) * PZ_COLS + Math.floor((x - 140) / PZ_CELL);
+    let cls = pzClass[ci];
+    if (cls === 0) cls = classifyPiazzaCell(ci);
+    if (cls === 2) return 0.82;
+    if (cls === 3) {
+      // distToPiazzaRing without its inside test (see classifyPiazzaCell): the bounding-box cut-off, then the nearest edge.
+      let far = false;
+      if (!(x >= PIAZZA_MIN_X && x <= PIAZZA_MAX_X && y >= PIAZZA_MIN_Y && y <= PIAZZA_MAX_Y)) {
+        const bx = x < PIAZZA_MIN_X ? PIAZZA_MIN_X - x : x > PIAZZA_MAX_X ? x - PIAZZA_MAX_X : 0;
+        const by = y < PIAZZA_MIN_Y ? PIAZZA_MIN_Y - y : y > PIAZZA_MAX_Y ? y - PIAZZA_MAX_Y : 0;
+        if (bx * bx + by * by >= 214 * 214) far = true;
+      }
+      if (far) {
+        dPiazza = 215;
+      } else {
+        let bestSq = Infinity;
+        const count = pzEdgeCount[ci];
+        if (count === 0) {
+          for (let i = 0; i < PIAZZA_EDGES.length; i += 5) {
+            const d2 = piazzaEdgeDistSq(x, y, i);
+            if (d2 < bestSq) bestSq = d2;
+          }
+        } else {
+          let packed = pzEdges[ci];
+          for (let k = 0; k < count; k += 1) {
+            const d2 = piazzaEdgeDistSq(x, y, (packed & 31) * 5);
+            if (d2 < bestSq) bestSq = d2;
+            packed >>>= 5;
+          }
+        }
+        dPiazza = Math.sqrt(bestSq);
+      }
+      if (dPiazza <= 24) return 0.82;
+    }
+  }
+
+  let elev = 1.22;
+  const dxR = x - RIALTO_XY[0];
+  const dyR = y - RIALTO_XY[1];
+  const dR2 = dxR * dxR + dyR * dyR;
+  if (dR2 < 180 * 180) {
+    const t = 1 - Math.sqrt(dR2) / 180;
+    elev -= 0.22 * t * t;
+  }
+  const dxA = x - ACCADEMIA_XY[0];
+  const dyA = y - ACCADEMIA_XY[1];
+  const dA2 = dxA * dxA + dyA * dyA;
+  if (dA2 < 150 * 150) {
+    const t = 1 - Math.sqrt(dA2) / 150;
+    elev -= 0.14 * t * t;
+  }
+  const dxS = x - SANTA_LUCIA_XY[0];
+  const dyS = y - SANTA_LUCIA_XY[1];
+  const dS2 = dxS * dxS + dyS * dyS;
+  if (dS2 < 420 * 420) {
+    const t = 1 - Math.sqrt(dS2) / 420;
+    elev += 0.18 * t;
+  }
+  // sestiereAt, reduced to the raise it stands for: Tronchetto, Giudecca and Castello +0.12 m, San Giorgio +0.16 m.
+  // (A point 361 m or more from San Giorgio on one axis cannot be within 360 m of it, so the hypot is skipped there.)
+  if (x < TRONCHETTO_X && y > GIUDECCA_CUT_Y) {
+    elev += 0.12;
+  } else {
+    const dxG = x - SAN_GIORGIO_XY[0];
+    const dyG = y - SAN_GIORGIO_XY[1];
+    if (dxG > -361 && dxG < 361 && dyG > -361 && dyG < 361 && Math.hypot(dxG, dyG) < 360) {
+      elev += 0.16;
+    } else if (y < GIUDECCA_CUT_Y - 0.14 * (x + 200) || x > 690 || (x > 520 && y < -420)) {
+      elev += 0.12;
+    }
+  }
+  if (dPiazza < 214) {
+    const u = (dPiazza - 24) / 190;
+    const blend = u * u * (3 - 2 * u);
+    elev = 0.82 + (elev - 0.82) * blend;
+  }
+  return Math.round(Math.max(0.80, Math.min(1.55, elev)) * 100) / 100;
+}
+
+// Load-time agreement check against `elevationAt` (about a millisecond): a spread over the whole lagoon frame and a
+// dense set around the Piazza box, from a fixed linear congruential sequence.
+{
+  let seed = 0x9e3779b9;
+  const next = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let k = 0; k < 1600 && groundFast; k += 1) {
+    const wide = k % 2 === 0;
+    const x = wide ? -4200 + next() * 8400 : 100 + next() * 730;
+    const y = wide ? -3200 + next() * 6400 : -720 + next() * 700;
+    if (groundZ(x, y) !== elevationAt(x, y)) groundFast = false;
+  }
+}
+
+/** Test hooks: the crowd's ground elevation and whether it is the indexed evaluation (false = it fell back). */
+export function crowdGroundElevation(x: number, y: number): number {
+  return groundZ(x, y);
+}
+export function crowdGroundElevationIsIndexed(): boolean {
+  return groundFast;
 }
 
 const SHADOW_MULTS = [1.0, 0.72, 0.50, 0.34, 0.22, 0.12] as const;
@@ -1717,7 +1935,7 @@ export class PeopleLayer {
     }
     if (d > -Infinity) return d;
     if (pz > -Infinity) return pz;
-    return elevationAt(x, y);
+    return groundZ(x, y);
   }
 
   /** Verify center AND every single decoded low shoe/wheel vertex sits strictly on solid stone or a rendered bridge deck
@@ -1939,7 +2157,7 @@ export class PeopleLayer {
         const z1 = br.segZ[i0 + 1];
         const z = z0 + (z1 - z0) * (segF - i0);
         if (groundOnly) {
-          const gErr = Math.abs(z - elevationAt(x, y));
+          const gErr = Math.abs(z - groundZ(x, y));
           if (gErr <= 0.35 && gErr < bestFallbackScore) {
             bestFallbackScore = gErr;
             bestFallback = makeInfo(br, z, z0, z1);
@@ -1989,7 +2207,7 @@ export class PeopleLayer {
         const z0 = br.segZ[i0];
         const z = z0 + (br.segZ[i0 + 1] - z0) * (segF - i0);
         if (groundOnly) {
-          const gErr = Math.abs(z - elevationAt(x, y));
+          const gErr = Math.abs(z - groundZ(x, y));
           if (gErr <= 0.35 && gErr < bestFallbackScore) {
             bestFallbackScore = gErr;
             bestFallback = z;
@@ -2275,17 +2493,17 @@ export class PeopleLayer {
   private isNearGroundStep(x: number, y: number, z: number): boolean {
     const r = 0.65;
     return (
-      Math.abs(elevationAt(x + r, y + r) - z) > 0.005 ||
-      Math.abs(elevationAt(x - r, y + r) - z) > 0.005 ||
-      Math.abs(elevationAt(x + r, y - r) - z) > 0.005 ||
-      Math.abs(elevationAt(x - r, y - r) - z) > 0.005
+      Math.abs(groundZ(x + r, y + r) - z) > 0.005 ||
+      Math.abs(groundZ(x - r, y + r) - z) > 0.005 ||
+      Math.abs(groundZ(x + r, y - r) - z) > 0.005 ||
+      Math.abs(groundZ(x - r, y - r) - z) > 0.005
     );
   }
 
   /** Map a person's simulation height `simZ` to a `deckInfoAt` target: ground walkers get `-1e9` (ground-only,
    *  never grabbing overhead bridges), while bridge walkers pass `simZ` to lock onto their exact bridge deck. */
   private bridgeTargetFor(x: number, y: number, simZ: number, passerelleDeployed: boolean): number {
-    const g = elevationAt(x, y);
+    const g = groundZ(x, y);
     if (simZ <= g + 0.08) return -1e9;
     if (passerelleDeployed && Math.abs(simZ - 1.48) < 0.04 && this.isOnPasserella(x, y) && !this.isNearBridge(x, y, 0.5)) {
       return -1e9;
@@ -2503,7 +2721,7 @@ export class PeopleLayer {
     const nearComplex = baseDeck !== null || elevatedOnTimber || nearBridge || nearPass;
     // On timber passerelle, check a dense 17-step phase sweep + 30 mm cross margin so V-wedge polyline joints
     // and open plank ends NEVER allow any intermediate gait phase to overhang by even 1 mm (Round 12)!
-    const allowBridgeLift = !nearPass && (baseDeck !== null || (nearBridge && baseZ >= elevationAt(rx, ry) + 0.18));
+    const allowBridgeLift = !nearPass && (baseDeck !== null || (nearBridge && baseZ >= groundZ(rx, ry) + 0.18));
     const restBridgeZ = allowBridgeLift ? this.bridgeDeckFloorZ(rx, ry, baseZ, heading, s, 0) : baseZ;
     if (nearBridge && this.hitsBridgeParapet(rx, ry, restBridgeZ, heading, s, true, 0, 0.015)) {
       return 0.0;
@@ -2540,7 +2758,7 @@ export class PeopleLayer {
           const wy = ry + (sn * vx - cs * tz) * s;
           if (!nearComplex) {
             if (!this.isOnSolidLand(wx, wy)) return false;
-            if (Math.abs(elevationAt(wx, wy) - baseZ) > 0.16) return false;
+            if (Math.abs(groundZ(wx, wy) - baseZ) > 0.16) return false;
             continue;
           }
           const rawBrZ = nearBridge ? this.deckZAt(wx, wy, Infinity) : -Infinity;
@@ -2561,18 +2779,18 @@ export class PeopleLayer {
           if (nearBridge) {
             if (maxDeckZ < -1e6) {
               const pz = nearPass ? this.passerellaZAt(wx, wy) : -Infinity;
-              fz = pz > -Infinity ? pz : elevationAt(wx, wy);
+              fz = pz > -Infinity ? pz : groundZ(wx, wy);
             } else if (!Number.isFinite(maxDeckZ)) {
               const pz = nearPass ? this.passerellaZAt(wx, wy) : -Infinity;
-              fz = rawBrZ > pz ? rawBrZ : pz > -Infinity ? pz : elevationAt(wx, wy);
+              fz = rawBrZ > pz ? rawBrZ : pz > -Infinity ? pz : groundZ(wx, wy);
             } else {
               fz = this.surfaceAt(wx, wy, nearPass, maxDeckZ);
             }
           } else if (nearPass) {
             const pz = this.passerellaZAt(wx, wy);
-            fz = pz > -Infinity ? pz : elevationAt(wx, wy);
+            fz = pz > -Infinity ? pz : groundZ(wx, wy);
           } else {
-            fz = elevationAt(wx, wy);
+            fz = groundZ(wx, wy);
           }
           if (nearBridge && checkZ + ty * s < fz - (allowBridgeLift ? 0.016 : 0.002)) return false;
           if (nearPass && baseZ + ty * s - fz > 0.135) return false;
@@ -2616,7 +2834,7 @@ export class PeopleLayer {
     if (!this.hasSupportIndex) return fallbackZ;
     const flatStone = !this.isNearBridge(wx, wy, 0.9) && !(passerelleDeployed && this.isNearPasserella(wx, wy, 0.9));
     if (flatStone && pitch === 0 && verts === this.soleVerts) {
-      const z0 = elevationAt(wx, wy);
+      const z0 = groundZ(wx, wy);
       if (!this.isNearGroundStep(wx, wy, z0)) return z0 - this.minSoleY * s;
     }
     let bestBase = -Infinity;
@@ -2633,10 +2851,10 @@ export class PeopleLayer {
       const lz = ly0 * sP + lz0 * cP;
       const vx = wx + lx0 * cT + lz * sT;
       const vy = wy + lx0 * sT - lz * cT;
-      const reqBase = (flatStone ? elevationAt(vx, vy) : this.surfaceAt(vx, vy, passerelleDeployed, maxDeckZ)) - ly;
+      const reqBase = (flatStone ? groundZ(vx, vy) : this.surfaceAt(vx, vy, passerelleDeployed, maxDeckZ)) - ly;
       if (reqBase > bestBase) bestBase = reqBase;
     }
-    return bestBase > -Infinity ? bestBase : flatStone ? elevationAt(wx, wy) : this.surfaceAt(wx, wy, passerelleDeployed, maxDeckZ);
+    return bestBase > -Infinity ? bestBase : flatStone ? groundZ(wx, wy) : this.surfaceAt(wx, wy, passerelleDeployed, maxDeckZ);
   }
 
   /** Estimate longitudinal slope pitch (rad) so a pushed handcart hugs sloped Venetian bridge decks cleanly (F32). */
@@ -2700,7 +2918,7 @@ export class PeopleLayer {
     if (this.soleVerts.length === 0 || !this.isOpenPaving(px, py, passerelleDeployed)) return null;
     const heading = p.heading;
     // bridgeTargetFor, deckInfoAt and surfaceAt at the simulation position: no deck, no plank, bare paving.
-    const g = elevationAt(px, py);
+    const g = groundZ(px, py);
     const maxDeckZ = p.z <= g + 0.08 ? -1e9 : p.z;
     let rx = px;
     let ry = py;
@@ -2710,7 +2928,7 @@ export class PeopleLayer {
       const laneOff = ((p.id % 5) - 2) * 0.34;
       const candX = px + Math.sin(heading) * laneOff;
       const candY = py - Math.cos(heading) * laneOff;
-      const candZ = elevationAt(candX, candY);
+      const candZ = groundZ(candX, candY);
       if (
         Math.abs(candZ - g) <= 0.25 &&
         this.isModelSupported(candX, candY, heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)
@@ -2739,13 +2957,13 @@ export class PeopleLayer {
       }
     }
     // isNearGroundStep: level paving within 0.65 m, so soles, shadow and stride need no fitting.
-    const e1 = elevationAt(rx + 0.65, ry + 0.65);
+    const e1 = groundZ(rx + 0.65, ry + 0.65);
     if (Math.abs(e1 - z0) > 0.005) return null;
-    const e2 = elevationAt(rx - 0.65, ry + 0.65);
+    const e2 = groundZ(rx - 0.65, ry + 0.65);
     if (Math.abs(e2 - z0) > 0.005) return null;
-    const e3 = elevationAt(rx + 0.65, ry - 0.65);
+    const e3 = groundZ(rx + 0.65, ry - 0.65);
     if (Math.abs(e3 - z0) > 0.005) return null;
-    const e4 = elevationAt(rx - 0.65, ry - 0.65);
+    const e4 = groundZ(rx - 0.65, ry - 0.65);
     if (Math.abs(e4 - z0) > 0.005) return null;
     const rz = z0 - this.minSoleY * s;
     let gaitScale = 1.0;
@@ -3684,15 +3902,15 @@ export class PeopleLayer {
                   const fNoRamp = (u: number): number => {
                     const [qx, qy, qh] = sampleXYH(u);
                     const linRef = prevE.prevRz + (rz - prevE.prevRz) * u;
-                    return this.bridgeDeckFloorZ(qx, qy, elevationAt(qx, qy), qh, s, 0, undefined, false, linRef);
+                    return this.bridgeDeckFloorZ(qx, qy, groundZ(qx, qy), qh, s, 0, undefined, false, linRef);
                   };
                   const onAnyU = (u: number): boolean => {
                     const [qx, qy] = sampleXYH(u);
-                    return fNoRamp(u) > elevationAt(qx, qy) + 0.01;
+                    return fNoRamp(u) > groundZ(qx, qy) + 0.01;
                   };
                   const onShoeU = (u: number): boolean => {
                     const [qx, qy] = sampleXYH(u);
-                    return fNoRamp(u) > elevationAt(qx, qy) + 0.20;
+                    return fNoRamp(u) > groundZ(qx, qy) + 0.20;
                   };
                   const f0 = fNoRamp(0);
                   const f1 = fNoRamp(1);
@@ -4017,7 +4235,7 @@ export class PeopleLayer {
             if (bridgeStep === 2 || bridgeStep === -2) {
               const linRef = prevE.prevRz + (rz - prevE.prevRz) * uX;
               const onBridgeSide = bridgeStep === 2 ? (bsTimes !== null && t >= bsTimes[1]) : (bsTimes !== null && t <= bsTimes[15]);
-              let fNow = bsStepZ !== null ? bsStepZ : this.bridgeDeckFloorZ(qx, qy, elevationAt(qx, qy), qh, s, 0, undefined, false, linRef);
+              let fNow = bsStepZ !== null ? bsStepZ : this.bridgeDeckFloorZ(qx, qy, groundZ(qx, qy), qh, s, 0, undefined, false, linRef);
               if (onBridgeSide && fNow < bsZHi) fNow = bsZHi;
               qz = fNow + zK1 * (1 - t) + zK2 * t;
             }
@@ -4379,7 +4597,7 @@ export class PeopleLayer {
               entry.bridgeStep === 2
                 ? entry.bsTimes !== null && clampedAlpha >= entry.bsTimes[1]
                 : entry.bsTimes !== null && clampedAlpha <= entry.bsTimes[15];
-            let fNow = bsStepZNow !== null ? bsStepZNow : this.bridgeDeckFloorZ(drawX, drawY, elevationAt(drawX, drawY), drawH, s, 0, undefined, false, linRefZ);
+            let fNow = bsStepZNow !== null ? bsStepZNow : this.bridgeDeckFloorZ(drawX, drawY, groundZ(drawX, drawY), drawH, s, 0, undefined, false, linRefZ);
             if (onBridgeSide && fNow < entry.bsZHi) fNow = entry.bsZHi;
             // Decay any sub-millimeter endpoint offset (zK1/zK2) to 0 well before the abutment step boundary so a
             // negative zK1/zK2 never pulls drawZ 1 mm below bsZHi right as shoes cross proj = 0 / len (R21).
