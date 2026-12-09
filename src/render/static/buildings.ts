@@ -37,6 +37,7 @@ const VENICE_TONES: readonly RGB[] = [
   rgb(0x968978), // Weathered Arsenale brick
 ];
 
+/** Coppi roofs seen from above are a patchwork: new tile, sun-bleached tile, and tile gone brown or grey with age. */
 const ROOF_TONES: readonly RGB[] = [
   rgb(0xc6714d), // Warm sunlit Venetian terracotta
   rgb(0xb86143), // Weathered clay pantile
@@ -44,6 +45,11 @@ const ROOF_TONES: readonly RGB[] = [
   rgb(0xae5c41), // Aged terracotta sienna
   rgb(0xc4855a), // Sun-bleached Venetian ochre-tile
   rgb(0xb56d4e), // Dusty lagoon rose-terracotta
+  rgb(0x9c5a44), // Old tile darkened by soot and lichen
+  rgb(0xbd7a5c), // Faded rose tile
+  rgb(0xa8694f), // Brown-red tile
+  rgb(0xcf9069), // Pale re-laid tile
+  rgb(0x8f6650), // Lichen-grey old tile
 ];
 
 export interface BuildingsWorld {
@@ -198,7 +204,7 @@ function addLandmarkDetail(
     stone.box(cx, cy, baseZ + 48.0, baseZ + 48.2, shaftW, shaftW, rot, brickRib, marble);
     // Iconic tapered pyramid spire (strictly inside footprint inscribed radius)
     const spireR = Math.min(5.6, inscribedRadius(cx, cy, b.poly) * 0.92);
-    stone.cylinder(cx, cy, baseZ + 68.8, baseZ + 95.0, spireR, 0.02, 4, rgb(0xc48b52), gold);
+    stone.cylinder(cx, cy, baseZ + 68.8, baseZ + 95.0, spireR, 0.02, 4, rgb(0x7e9c86), gold);
     // Golden Archangel Gabriel finial
     stone.cylinder(cx, cy, baseZ + 95.0, baseZ + 99.6, 0.72, 0.06, 8, gold, gold);
     return true;
@@ -612,8 +618,10 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
 
     // Roof silhouette with building-aligned UVs (ZERO diagonal world-axis graph paper!)
     const hasHoles = Boolean(b.holes && b.holes.length > 0);
-    const roofBase = b.kind === 'warehouse' ? rgb(0x888076) : ROOF_TONES[idx % ROOF_TONES.length];
-    const roofCol = tint(roofBase, 0.90 + ((idx * 1597334677) >>> 24) / 255 * 0.20);
+    // The tone comes from a hash of the building's index, so neighbours built in a row do not share one
+    const roofPick = (Math.imul(idx + 1, 2246822519) >>> 16) % ROOF_TONES.length;
+    const roofBase = b.kind === 'warehouse' ? rgb(0x888076) : ROOF_TONES[roofPick];
+    const roofCol = tint(roofBase, 0.84 + ((idx * 1597334677) >>> 24) / 255 * 0.28);
     const uvOffU = ((idx * 0.371) % 1);
     const uvOffV = ((idx * 0.619) % 1);
 
@@ -837,11 +845,12 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
           normalScale: new THREE.Vector2(0.85, 0.85),
           roughnessMap: domePbr.roughnessMap,
           roughness: 1.0,
-          metalness: 0.48,
+          metalness: 0.0,
         }),
         { macroStrength: 0.16, hueDrift: 0.03, key: 'buildings-domes-pbr' },
       ),
     );
+    (domeMesh.material as THREE.MeshStandardMaterial).userData.skipEnvMap = true;
     domeMesh.castShadow = true;
     domeMesh.receiveShadow = true;
     domeMesh.renderOrder = 6;

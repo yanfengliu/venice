@@ -245,8 +245,13 @@ export class MeshBuilder {
     segments: number,
     sideColor: RGB,
     capColor: RGB = sideColor,
+    uvScale = 0.12,
   ): void {
     const step = (Math.PI * 2) / segments;
+    // Texture repeats per metre, as on boxes: one stretch of texture wrapped once round a 26 m spire
+    // showed its stone courses as blocks the size of doors
+    const around = Math.PI * 2 * Math.max(rBottom, rTop) * uvScale;
+    const up = Math.hypot(z1 - z0, rBottom - rTop) * uvScale;
     for (let i = 0; i < segments; i += 1) {
       const a0 = i * step;
       const a1 = (i + 1) * step;
@@ -264,11 +269,13 @@ export class MeshBuilder {
       const ty1 = y + s1 * rTop;
       const shade = 0.88 + 0.14 * Math.sin(a0 + 0.7);
       const col = tint(sideColor, shade);
+      const u0 = (i / segments) * around;
+      const u1 = ((i + 1) / segments) * around;
       if (rTop > 0.001) {
-        this.quad(bx0, by0, z0, bx1, by1, z0, tx1, ty1, z1, tx0, ty0, z1, col, i / segments, 0, (i + 1) / segments, 1);
+        this.quad(bx0, by0, z0, bx1, by1, z0, tx1, ty1, z1, tx0, ty0, z1, col, u0, 0, u1, up);
         this.tri(x, y, z1, tx0, ty0, z1, tx1, ty1, z1, capColor);
       } else {
-        this.tri(bx0, by0, z0, bx1, by1, z0, x, y, z1, col);
+        this.tri(bx0, by0, z0, bx1, by1, z0, x, y, z1, col, u0, 0, u1, 0, (u0 + u1) * 0.5, up);
       }
     }
   }
