@@ -1,6 +1,6 @@
 # Venice load time, frame rate at Retina resolution, and visual realism
 
-Status: active
+Status: blocked
 Owner: Claude Code session (main agent)
 Created: 2026-12-09
 Updated: 2026-12-09
@@ -33,7 +33,7 @@ Measure first, fix the largest measured cost, and gate each claim at the owner's
 
 - [ ] **Load.** On the production bundle at 2560×1440 CSS pixels and device pixel ratio 2, the first frame of living Venice is drawn within 3.0 s of navigation (baseline 9.2–10.2 s), no main-thread task exceeds 1.0 s (baseline 4.6 s), and no frame in the following five seconds takes longer than 250 ms. Checked by a load gate in `tools/visual/`.
 - [ ] **Frame rate.** At peak load on the same window, and on a 1470×956 window at device pixel ratio 2, the four performance views hold at least 55 fps at 1× with the camera still and while it orbits, and at least 30 fps at 60× (baseline 11.7–15.6 fps). Checked by the performance gate in `tools/visual/sweep.mjs`, which must run at device pixel ratio 2.
-- [ ] **Realism.** At least 90% of ordinary buildings carry a pitched roof whose faces rise from their eaves (structural test), and full-resolution day, dusk and night captures plus the street-level close-ups show pitched pantile roofs, lead-grey domes, believable lagoon water and sunlit masonry with no broken geometry. Checked by `test/geometry.test.ts` and by inspecting `npm run visual` and `npm run visual:closeups` output against the baseline captures.
+- [x] **Realism.** At least 90% of ordinary buildings carry a pitched roof whose faces rise from their eaves (structural test), and full-resolution day, dusk and night captures plus the street-level close-ups show pitched pantile roofs, lead-grey domes, believable lagoon water and sunlit masonry with no broken geometry. Checked by `test/roof-mesh.test.ts` (where the structural test landed; this line first named `test/geometry.test.ts`) and by inspecting `npm run visual` and `npm run visual:closeups` output against the baseline captures.
 - [ ] **Nothing else regresses.** `npm run typecheck`, `npm test` (soaks, conservation, determinism checksums unchanged), `npm run build`, `npm run audit`, `npm run visual` (all controls) pass on the merged tree.
 - [ ] **Records.** The three owner-reported defects are in `docs/learning/defect-register.md` with their class tests; the design document and README describe the new pipeline and the real measurement configuration; bounded independent review of the merged change is recorded under `reviews/`.
 
@@ -46,4 +46,26 @@ Measure first, fix the largest measured cost, and gate each claim at the owner's
 
 ## Outcome
 
-Pending.
+Blocked, not complete: everything is built and checked except the two timing gates, which wait for a quiet machine.
+
+Where the work is: branch `fast-real`, worktree `../../worktrees/venice-fast-real` beside the fleet root, 50 commits on top of `main` (`107b3ceabb53d218258738c2995fce51dcfb82755e11e4218fc91cb4f7db9bce`) when this was written. The code is as of `14c30d22c41fc38e9b17658f73de0445d59a3b0ff094c380492d758f83dbcac8`; later commits on the branch are records only. Nothing is merged to `main` or pushed, because a change to what is drawn may only reach `main` with `npm run visual` passing, and that includes the timing gates.
+
+Why it is blocked: on 2026-12-08 the owner said that another session (airport) was rendering heavily on this machine and that measurements taken beside it might not be accurate, so every load, frame and GPU timing was paused. The gates are built so that other load can only make their times worse: a pass is valid whatever the load, a failure on a busy machine is inconclusive. The owner decides whether to run them beside the other session or wait for it.
+
+What is done on the branch and how it was checked:
+
+- Start-up: staged build, sliced warm-up, asynchronous shader compilation, a simulation start-up made cheaper with bit-identical results (about 2.5 times, by a before-and-after timing taken on the shared machine), and a failure of any step said on the loading card. Checked by `test/startup-equivalence.test.ts`, `test/warm-up.test.ts`, `test/load-gate.test.ts` and the controls gate. Not measured on the final code.
+- Rendering: the 3D view's own governed pixel ratio, wave-tile water with a wake map, one sun with two fitted cascades, half-size static vertices, a crowd posed and drawn only in view. Checked by `test/resolution.test.ts`, `test/shadow.test.ts`, the two `test/people-layer-*.test.ts` and the controls gate. The last trusted timings were taken on a quiet machine early in the work, after the water rewrite alone: 21.5 to 26.8 ms a frame at the display's full density in three views, against 40.2 to 41.5 ms at baseline. Not measured on the final code.
+- Realism: straight-skeleton roofs on 94.5 % of buildings, shed bays, lead domes only where the map marks a cupola (22, down from 81), churches as halls of bare brick with tall windows, regraded water and light, greenery, the two columns on the Molo. Checked by `test/roof.test.ts`, `test/roof-mesh.test.ts`, `test/domes.test.ts`, `test/churches.test.ts`, `test/greenery.test.ts`, `test/columns.test.ts` and by inspecting the 39 day, dusk and night captures and the 13 close-ups of the final code.
+- On the final code: `npm run typecheck`, `npm test` (20 files, 230 tests), `npm run build` and `npm run audit` pass, and the controls gate passes 25 of 25.
+- Review: rounds 0 to 2 under `reviews/`. One reviewer (Codex) each time; the Claude lane could not run because that CLI is not logged in. Two material findings and one minor, all accepted, repaired and closed.
+- Records: the design document and the README describe the new pipeline; the defect register has the three defects, the realism one closed and the two timing ones open.
+
+What is left, in order:
+
+1. On a quiet machine: `npm run build`, then `node tools/visual/load.mjs` and `node tools/visual/sweep.mjs` (or `npm run visual` for both and the controls).
+2. If the frame-rate gate fails: settle the shadow rig's cost, the governor's thresholds and the sharpness floors from those measurements, and decide whether the static city needs to be split into tiles that cull. If the load gate fails: the largest stages left are the static geometry build and the berth slots; computing them ahead in `tools/` comes first, and building geometry in a worker is an architecture change that needs the owner's OK.
+3. Put the measured numbers in the design document, close the two open rows of the defect register, tick the remaining criteria, run every gate on the final tree, merge to `main` and push.
+4. Remove the worktrees and branches of this work: `venice-fast-real` (`fast-real`), `venice-fast-next` (`fast-next`), `venice-sim-startup` (`sim-startup`), `venice-people-cpu` (`people-cpu`), `venice-roof-skeleton` (`roof-skeleton`), all merged into `fast-real`, and the scratch worktree `venice-pin-check`.
+
+Known limits that this work does not change: Piazza San Marco holds only a handful of people at midday (a matter of the simulation's population, which is out of scope here), and `AGENTS.md`'s paragraph on gates does not yet name the load gate (that file is changed only through the fleet's own process).
