@@ -1,8 +1,12 @@
-// Living Venetian Lagoon water shader: half-resolution planar canal reflections mirroring real
-// palazzi, landmarks, bridges, lanterns and boats onto the tide plane with oblique near-plane
-// clipping, non-periodic domain-warped 7-octave FBM capillary ripples advected by real tidal
-// currents and Adriatic wind, turquoise-emerald lagoon turbidity & depth optics, dual-lobe GGX
-// sun sparkle, FBM-broken Kelvin V-wakes, and shimmering nocturnal window/lantern reflections.
+// Venetian lagoon water. One tileable wave tile sampled at five unrelated scales and headings
+// gives the ripple normals; a screen-space wake map, drawn from one small footprint per boat,
+// gives the Kelvin arms, propeller wash and wake waves; a planar mirror pass gives the reflections
+// of sky, palazzi, bridges and boats; and the sun's cascade shadows fall on the water as they do
+// on the city. The water body is lit like any other surface, so canals in shade read darker than
+// the open sunlit lagoon and the whole lagoon dims by itself at dusk.
+//
+// An earlier version computed seven octaves of procedural noise and looped over every wake for
+// every water pixel. That one shader took about half of the frame on a Retina display.
 
 import * as THREE from 'three';
 import type { TideSim } from '../../sim/water/tide.ts';
@@ -21,20 +25,46 @@ export interface WakeEmitter {
   intensity: number;
 }
 
+/** A wake is drawn from this far ahead of its emitter... */
+export const WAKE_LEAD_M = 2.2;
+/** ...to this many radii astern. */
+export const WAKE_TRAIL_PER_RADIUS = 3.6;
+
+// Kelvin arm geometry, shared by the wake shader and by the footprint that must enclose it.
+const ARM_OFFSET_M = 1.15;
+const ARM_SLOPE = 0.355; // tan of the 19.5 degree Kelvin half-angle
+const ARM_WOBBLE_M = 0.4;
+const ARM_WOBBLE_SLOPE = 0.04;
+const ARM_WIDTH_M = 1.05;
+const ARM_WIDTH_SLOPE = 0.05;
+const FOOTPRINT_HALF_WIDTH_M = 3.7;
+const FOOTPRINT_HALF_WIDTH_SLOPE = 0.485;
+
+/** Outer edge of a wake's visible foam `along` metres astern: arm centre, its widest wobble and 2.2 arm widths. */
+export function wakeArmReach(along: number): number {
+  const a = Math.max(0, along);
+  const width = Math.max(ARM_WIDTH_M, ARM_WIDTH_M - 0.2 + ARM_WIDTH_SLOPE * a);
+  return ARM_OFFSET_M + ARM_SLOPE * a + 0.5 * (ARM_WOBBLE_M + ARM_WOBBLE_SLOPE * a) + 2.2 * width;
+}
+
+/** Half-width of the footprint drawn for a wake `along` metres astern. */
+export function wakeFootprintHalfWidth(along: number): number {
+  return FOOTPRINT_HALF_WIDTH_M + FOOTPRINT_HALF_WIDTH_SLOPE * Math.max(0, along);
+}
+
 export interface WaterLayer {
   mesh: THREE.Mesh;
-  setLinearOutput(enabled: boolean): void;
+  /** One instanced footprint per active wake, drawn into the screen-space wake map. */
+  wakeMesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
   update(
     seconds: number,
     tide: TideSim,
-    sunDir: readonly [number, number, number],
     day: number,
     golden: number,
     haze: number,
     fogColor: THREE.Color,
     fogDensity: number,
     wakes?: readonly WakeEmitter[],
-    exposure?: number,
   ): void;
   renderReflection(
     renderer: THREE.WebGLRenderer,
@@ -43,400 +73,360 @@ export interface WaterLayer {
     hiddenObjects?: readonly THREE.Object3D[],
     stationaryStride?: number,
   ): { calls: number; triangles: number };
+  /** Draw this frame's wakes into the wake map the water samples. Call before the main scene render. */
+  renderWakes(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): { calls: number; triangles: number };
   resize(width: number, height: number): void;
   dispose(): void;
 }
 
-const VERT = /* glsl */ `
+const f = (n: number): string => n.toFixed(5);
+
+/**
+ * Five samples of the wave tile. `tile` is its size on the water in metres, `angle` its heading,
+ * `slope` its share of the surface slope, and the rest says how it drifts with wind and current.
+ * The two 13 m layers run against each other so the ripples shimmer instead of sliding.
+ */
+const WAVE_LAYERS = [
+  { tile: 131.0, angle: 0.31, slope: 0.05, driftAngle: 0.0, drift: 0.35, current: 0.75 },
+  { tile: 47.0, angle: 1.92, slope: 0.08, driftAngle: 0.44, drift: 0.5, current: 0.6 },
+  { tile: 13.0, angle: 3.77, slope: 0.2, driftAngle: -0.35, drift: 0.55, current: 0.5 },
+  { tile: 13.9, angle: 5.19, slope: 0.2, driftAngle: 2.8, drift: 0.3, current: 0.5 },
+  { tile: 4.7, angle: 0.94, slope: 0.17, driftAngle: 0.6, drift: 0.8, current: 0.4 },
+] as const;
+
+const WAVE_TILE = 256;
+let waveTileData: Uint8Array<ArrayBuffer> | null = null;
+
+/**
+ * The wave tile: slope in red and green, height in blue, an unrelated break-up noise in alpha.
+ * It is a sum of plane waves with whole wave numbers, so it repeats without a seam; some of the
+ * waves are ridged so that crests are sharper than troughs.
+ */
+function waveTile(): Uint8Array<ArrayBuffer> {
+  if (waveTileData) return waveTileData;
+  const n = WAVE_TILE;
+  const height = new Float32Array(n * n);
+  const breakup = new Float32Array(n * n);
+  let seed = 0x2f6e2b1;
+  const rand = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const sx = new Float32Array(n);
+  const cx = new Float32Array(n);
+  const sy = new Float32Array(n);
+  const cy = new Float32Array(n);
+  const tau = Math.PI * 2;
+  const addWaves = (field: Float32Array, count: number, kMin: number, kMax: number, falloff: number, ridgedShare: number): void => {
+    for (let w = 0; w < count; w += 1) {
+      const mag = kMin + (kMax - kMin) * rand();
+      const heading = rand() * tau;
+      let i = Math.round(Math.cos(heading) * mag);
+      const j = Math.round(Math.sin(heading) * mag);
+      if (i === 0 && j === 0) i = 1;
+      const amp = Math.pow(Math.hypot(i, j), -falloff);
+      const phase = rand() * tau;
+      const ridged = rand() < ridgedShare;
+      for (let x = 0; x < n; x += 1) {
+        const a = (tau * i * x) / n + phase;
+        sx[x] = Math.sin(a);
+        cx[x] = Math.cos(a);
+      }
+      for (let y = 0; y < n; y += 1) {
+        const b = (tau * j * y) / n;
+        sy[y] = Math.sin(b);
+        cy[y] = Math.cos(b);
+      }
+      for (let y = 0; y < n; y += 1) {
+        const sb = sy[y];
+        const cb = cy[y];
+        const row = y * n;
+        if (ridged) {
+          for (let x = 0; x < n; x += 1) {
+            const v = sx[x] * cb + cx[x] * sb;
+            field[row + x] += amp * (1 - 2 * (v < 0 ? -v : v));
+          }
+        } else {
+          for (let x = 0; x < n; x += 1) field[row + x] += amp * (sx[x] * cb + cx[x] * sb);
+        }
+      }
+    }
+  };
+  addWaves(height, 34, 2, 15, 1.1, 0.45);
+  addWaves(breakup, 14, 3, 13, 0.8, 0);
+
+  const range = (field: Float32Array): [number, number] => {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let k = 0; k < field.length; k += 1) {
+      if (field[k] < lo) lo = field[k];
+      if (field[k] > hi) hi = field[k];
+    }
+    return [lo, hi];
+  };
+  const [hLo, hHi] = range(height);
+  const [bLo, bHi] = range(breakup);
+  const gx = new Float32Array(n * n);
+  const gy = new Float32Array(n * n);
+  let sumSq = 0;
+  for (let y = 0; y < n; y += 1) {
+    const up = ((y + 1) % n) * n;
+    const down = ((y + n - 1) % n) * n;
+    for (let x = 0; x < n; x += 1) {
+      const k = y * n + x;
+      gx[k] = height[y * n + ((x + 1) % n)] - height[y * n + ((x + n - 1) % n)];
+      gy[k] = height[up + x] - height[down + x];
+      sumSq += gx[k] * gx[k] + gy[k] * gy[k];
+    }
+  }
+  // Three standard deviations of slope fill the byte range; the few steeper texels clamp.
+  const slopeScale = 1 / (3 * Math.sqrt(sumSq / (2 * n * n)));
+  const data = new Uint8Array(n * n * 4);
+  const byte = (v: number): number => (v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255));
+  for (let k = 0; k < n * n; k += 1) {
+    data[k * 4] = byte(gx[k] * slopeScale * 0.5 + 0.5);
+    data[k * 4 + 1] = byte(gy[k] * slopeScale * 0.5 + 0.5);
+    data[k * 4 + 2] = byte((height[k] - hLo) / (hHi - hLo));
+    data[k * 4 + 3] = byte((breakup[k] - bLo) / (bHi - bLo));
+  }
+  waveTileData = data;
+  return data;
+}
+
+const waveLayerGlsl = WAVE_LAYERS.map((l, i) => {
+  const c = Math.cos(l.angle);
+  const s = Math.sin(l.angle);
+  const rot = `mat2(${f(c)}, ${f(s)}, ${f(-s)}, ${f(c)})`;
+  const scroll = `uScroll[${i >> 1}].${i % 2 === 0 ? 'xy' : 'zw'}`;
+  // A slope read from a rotated tile turns back by the transpose, which is what `vector * matrix` does.
+  return `
+    vec4 w${i} = texture2D(uWaveTex, ${rot} * p * ${f(1 / l.tile)} + ${scroll});
+    grad += ((w${i}.rg - 0.5) * ${rot}) * ${f(l.slope * 2)};`;
+}).join('');
+
+const WATER_VERT = /* glsl */ `
+  #include <common>
+  #include <shadowmap_pars_vertex>
   uniform mat4 uTextureMatrix;
   varying vec3 vWorldPos;
   varying vec4 vMirrorCoord;
+  varying vec4 vClipPos;
   void main() {
-    vec4 wp = modelMatrix * vec4(position, 1.0);
-    vWorldPos = wp.xyz;
-    vMirrorCoord = uTextureMatrix * wp;
-    gl_Position = projectionMatrix * viewMatrix * wp;
+    vec3 transformedNormal = normalMatrix * normal;
+    vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+    vec4 mvPosition = viewMatrix * worldPosition;
+    vWorldPos = worldPosition.xyz;
+    vMirrorCoord = uTextureMatrix * worldPosition;
+    gl_Position = projectionMatrix * mvPosition;
+    vClipPos = gl_Position;
+    #include <shadowmap_vertex>
   }
 `;
 
-const FRAG = /* glsl */ `
+const WATER_FRAG = /* glsl */ `
   precision highp float;
+  #include <common>
+  #include <bsdfs>
+  #include <lights_pars_begin>
+  #include <shadowmap_pars_fragment>
+  #include <shadowmask_pars_fragment>
 
-  uniform float uTime;
-  uniform vec2 uCurrent;
-  uniform vec2 uWind;
+  uniform vec4 uScroll[3];
   uniform float uWaveHeight;
-  uniform vec3 uSunDir;
   uniform float uDay;
-  uniform float uGolden;
   uniform float uHaze;
   uniform vec3 uFogColor;
   uniform float uFogDensity;
+  uniform sampler2D uWaveTex;
+  uniform sampler2D uWakeMap;
   uniform sampler2D uReflectionMap;
   uniform float uHasReflection;
-  uniform float uExposure;
-  uniform float uLinearOutput;
-  uniform vec4 uWakes[${MAX_WAKES}];
-  uniform vec2 uWakeDirs[${MAX_WAKES}];
-  uniform vec4 uWakeBounds;
-  uniform vec4 uClusterBounds[4];
-  uniform vec2 uClusterRange[4];
 
   varying vec3 vWorldPos;
   varying vec4 vMirrorCoord;
-
-  // Fast scalar non-periodic Dave Hoskins hash — zero grid periodicity across tens of kilometres
-  float hash21(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-  }
-
-  // Smooth quintic 2D value noise returning vec3(height, d/dx, d/dy)
-  vec3 noise2D(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-
-    float a = hash21(i + vec2(0.0, 0.0));
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-
-    float k1 = b - a;
-    float k2 = c - a;
-    float k3 = a - b - c + d;
-    float val = a + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
-    vec2 grad = du * vec2(k1 + k3 * u.y, k2 + k3 * u.x);
-    return vec3(val, grad);
-  }
-
-  // Exact Three.js ACES Filmic tone mapping + sRGB conversion for linear HalfFloat reflection RT
-  vec3 acesFilmic(vec3 x) {
-    const mat3 m1 = mat3(
-      0.59719, 0.07600, 0.02840,
-      0.35458, 0.90834, 0.13383,
-      0.04823, 0.01566, 0.83777
-    );
-    const mat3 m2 = mat3(
-      1.60475, -0.10208, -0.00327,
-      -0.53108, 1.10813, -0.07276,
-      -0.07367, -0.00605, 1.07602
-    );
-    vec3 v = m1 * max(x, vec3(0.0));
-    vec3 a = v * (v + 0.0245786) - 0.000090537;
-    vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
-    return clamp(m2 * (a / b), 0.0, 1.0);
-  }
-
-  vec3 linearToSrgb(vec3 c) {
-    vec3 s = max(c, vec3(0.0));
-    return mix(s * 12.92, 1.055 * pow(s, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), s));
-  }
-
-  vec3 srgbToLinear(vec3 c) {
-    return pow(max(c, vec3(0.0)), vec3(2.2));
-  }
-
-  // Orthonormal golden-angle-like rotations so successive octaves never align or tile
-  const mat2 R1 = mat2( 0.8000, -0.6000,  0.6000,  0.8000);
-  const mat2 R2 = mat2(-0.3420, -0.9397,  0.9397, -0.3420);
-  const mat2 R3 = mat2( 0.5446,  0.8387, -0.8387,  0.5446);
-  const mat2 R4 = mat2(-0.8829,  0.4695, -0.4695, -0.8829);
-  const mat2 R5 = mat2( 0.2419, -0.9703,  0.9703,  0.2419);
-  const mat2 R6 = mat2(-0.6820, -0.7314,  0.7314, -0.6820);
-
-  // Domain-warped 7-octave Venetian lagoon wave height & analytical world-space gradient
-  void waterField(vec2 p, float t, vec2 cur, vec2 wind, float amp, float camDist, out vec3 normalOut, out float chopVal, out float siltVal, out float foamNoiseOut) {
-    float windLen = length(wind);
-    vec2 wDir = windLen > 0.05 ? wind / windLen : vec2(0.68, -0.73);
-    vec2 driftA = cur * 0.75 + wDir * (0.28 + windLen * 0.05);
-    vec2 driftB = -cur * 0.35 + vec2(-wDir.y, wDir.x) * (0.22 + windLen * 0.03);
-
-    vec2 grad = vec2(0.0);
-    float hSum = 0.0;
-
-    // Octave 1: broad ~42 m lagoon swell (also drives organic lagoon silt turbidity without extra taps)
-    float f1 = 0.024;
-    vec2 p1 = p * f1 - driftA * t * 0.085;
-    vec3 n1 = noise2D(p1);
-    float a1 = 0.28 / (1.0 + camDist * f1 * 0.0012);
-    grad += n1.yz * (f1 * a1);
-    hSum += n1.x * 0.30;
-
-    // Domain warp from octave 1 breaks any residual straight wave fronts
-    vec2 warp = (n1.yz - 0.15) * 2.1;
-
-    // Octave 2: ~16 m cross-swell advected obliquely
-    float f2 = 0.062;
-    vec2 p2 = (R1 * (p + warp * 1.4)) * f2 + driftB * t * 0.14;
-    vec3 n2 = noise2D(p2);
-    float a2 = 0.24 / (1.0 + camDist * f2 * 0.0018);
-    grad += (transpose(R1) * n2.yz) * (f2 * a2);
-    hSum += n2.x * 0.25;
-    siltVal = n1.x * 0.65 + n2.x * 0.35;
-
-    // Octave 3: ~6.5 m energetic canal chop
-    float f3 = 0.155;
-    vec2 p3 = (R2 * (p - warp * 1.1)) * f3 - driftA * t * 0.32 + vec2(t * 0.24, -t * 0.17);
-    vec3 n3 = noise2D(p3);
-    float a3 = 0.22 / (1.0 + camDist * f3 * 0.0026);
-    grad += (transpose(R2) * n3.yz) * (f3 * a3);
-    hSum += n3.x * 0.20;
-
-    // Octave 4: ~2.6 m wind ripples
-    float f4 = 0.385;
-    vec2 p4 = (R3 * (p + n2.yz * 1.8)) * f4 + driftB * t * 0.58 + vec2(-t * 0.42, t * 0.31);
-    vec3 n4 = noise2D(p4);
-    float a4 = 0.17 / (1.0 + camDist * f4 * 0.0038);
-    grad += (transpose(R3) * n4.yz) * (f4 * a4);
-    hSum += n4.x * 0.13;
-
-    // Distance-adaptive high-frequency capillary octaves: crisp micro-ripples up close,
-    // cleanly faded & skipped at mid/far lagoon distances where they are sub-pixel (zero seams!)
-    float foamBase = n4.x;
-    if (camDist < 900.0) {
-      float f5 = 0.96;
-      vec2 p5 = (R4 * p) * f5 - driftA * t * 1.15 + vec2(t * 0.78, t * 0.54);
-      vec3 n5 = noise2D(p5);
-      float w5 = 1.0 - smoothstep(620.0, 900.0, camDist);
-      float a5 = (0.11 * w5) / (1.0 + camDist * f5 * 0.0055);
-      grad += (transpose(R4) * n5.yz) * (f5 * a5);
-      hSum += n5.x * (0.08 * w5);
-      foamBase = mix(foamBase, n5.x, 0.65 * w5);
-
-      if (camDist < 320.0) {
-        float f6 = 2.35;
-        vec2 p6 = (R5 * p) * f6 + driftB * t * 1.85 + vec2(-t * 1.12, -t * 0.89);
-        vec3 n6 = noise2D(p6);
-        float w6 = 1.0 - smoothstep(210.0, 320.0, camDist);
-        float a6 = (0.068 * w6) / (1.0 + camDist * f6 * 0.0085);
-        grad += (transpose(R5) * n6.yz) * (f6 * a6);
-        foamBase = mix(foamBase, n6.x, 0.35 * w6);
-
-        if (camDist < 140.0) {
-          // Octave 7: ~1.1 m close-up Venetian canal capillary wavelet sheen
-          float f7 = 5.40;
-          vec2 p7 = (R6 * p) * f7 - driftA * t * 2.55 + vec2(t * 1.45, -t * 1.28);
-          vec3 n7 = noise2D(p7);
-          float w7 = 1.0 - smoothstep(85.0, 140.0, camDist);
-          float a7 = (0.036 * w7) / (1.0 + camDist * f7 * 0.012);
-          grad += (transpose(R6) * n7.yz) * (f7 * a7);
-        }
-      }
-    }
-
-    float slopeScale = (0.72 + amp * 2.45);
-    // Map (x east, y north) gradient -> Three world (x, up, -y) normal
-    normalOut = normalize(vec3(-grad.x * slopeScale, 1.0, grad.y * slopeScale));
-    chopVal = hSum;
-    foamNoiseOut = foamBase;
-  }
+  varying vec4 vClipPos;
 
   void main() {
-    // Map world xz (note map y = -world.z)
-    vec2 mapPos = vec2(vWorldPos.x, -vWorldPos.z);
-    float camDist = length(cameraPosition - vWorldPos);
+    // Map coordinates: x east, y north (map y = -world z)
+    vec2 p = vec2(vWorldPos.x, -vWorldPos.z);
+    vec3 toCam = cameraPosition - vWorldPos;
+    float camDist = length(toCam);
+    vec3 V = toCam / max(camDist, 0.001);
 
-    vec3 N;
-    float chopVal;
-    float siltVal;
-    float foamNoise;
-    waterField(mapPos, uTime, uCurrent, uWind, uWaveHeight, camDist, N, chopVal, siltVal, foamNoise);
+    // Ripple slope from the wave tile; mip-mapping fades each layer out as it shrinks below a pixel.
+    // The broad layers never shrink that far, and from high above they would show as a weave
+    // that no lagoon has, so the whole slope eases off with distance.
+    float far = smoothstep(90.0, 900.0, camDist);
+    vec2 grad = vec2(0.0);
+    ${waveLayerGlsl}
+    float slopeScale = (0.72 + uWaveHeight * 2.45) * mix(1.0, 0.45, far);
 
-    // Dynamic directional Kelvin V-wakes accelerated by 4 tight spatial cluster AABBs:
-    // skips empty Adriatic pixels AND distant city quadrants while NEVER clipping any active wake (F45).
-    float foam = 0.0;
-    if (mapPos.x >= uWakeBounds.x && mapPos.x <= uWakeBounds.z && mapPos.y >= uWakeBounds.y && mapPos.y <= uWakeBounds.w) {
-      for (int c = 0; c < 4; c += 1) {
-        vec4 cb = uClusterBounds[c];
-        if (mapPos.x < cb.x || mapPos.x > cb.z || mapPos.y < cb.y || mapPos.y > cb.w) continue;
-        int startIdx = int(uClusterRange[c].x + 0.5);
-        int endIdx = int(uClusterRange[c].y + 0.5);
-        for (int i = 0; i < ${MAX_WAKES}; i += 1) {
-          if (i < startIdx) continue;
-          if (i >= endIdx) break;
-          vec4 wk = uWakes[i];
-          if (wk.w <= 0.001) continue;
-          vec2 d = mapPos - wk.xy;
-          float trailLen = wk.z * 3.6;
-          if (dot(d, d) > trailLen * trailLen) continue;
-          vec2 fwd = uWakeDirs[i];
-          vec2 side = vec2(fwd.y, -fwd.x);
-          float along = -dot(d, fwd); // positive astern behind vessel
-          if (along < -2.2 || along > trailLen) continue;
-          float across = abs(dot(d, side));
-          float decay = exp(-max(0.0, along) / max(5.5, wk.z * 1.55)) * smoothstep(-2.2, 2.2, along);
-          // Diverging Kelvin V-arms at half-angle arctan(0.355) ~= 19.5 deg, perturbed organically
-          float armWobble = (foamNoise - 0.5) * (0.4 + along * 0.04);
-          float armOffset = 1.15 + max(0.0, along) * 0.355 + armWobble;
-          float dArm = (across - armOffset) / max(1.05, 0.85 + along * 0.05);
-          float armBand = exp(-dArm * dArm);
-          // Turbulent frothy propeller wash astern broken into lacy bubbles
-          float dWash = across / max(1.3, wk.z * 0.15);
-          float sternWash = exp(-dWash * dWash) * exp(-max(0.0, along) / max(4.2, wk.z * 0.95));
-          float lacyBreak = smoothstep(0.22, 0.78, foamNoise * 0.78 + decay * 0.45);
-          float pattern = (armBand * 0.82 + sternWash * 0.74) * decay * wk.w;
-          foam += pattern * (0.38 + 0.52 * lacyBreak);
-          if (pattern > 0.01) {
-            float wave = sin(along * 1.15 - across * 1.75 - uTime * 5.0 + foamNoise * 1.8) * pattern;
-            vec2 outDir = side * sign(dot(d, side));
-            N = normalize(N + vec3(outDir.x * wave * 0.44, 0.0, -outDir.y * wave * 0.44));
-          }
-        }
-      }
-    }
+    // Wakes: foam in red, the push each wake wave gives the normal in green and blue
+    vec4 wake = texture2D(uWakeMap, vClipPos.xy / vClipPos.w * 0.5 + 0.5);
+    vec3 N = normalize(vec3(-grad.x * slopeScale + wake.g, 1.0, grad.y * slopeScale + wake.b));
 
-    vec3 V = normalize(cameraPosition - vWorldPos);
+    float chop = w2.b * 0.35 + w3.b * 0.3 + w4.b * 0.35;
+    float foamNoise = w3.a;
+    // Silt drifts through the lagoon in plumes a kilometre or two across
+    float silt = 0.5 + 0.2 * sin(dot(p, vec2(0.0031, 0.0017)) + 1.3) + 0.17 * sin(dot(p, vec2(-0.0013, 0.0041)) + 4.1) + 0.13 * sin(dot(p, vec2(0.0057, -0.0029)) + 2.2);
+    silt = clamp(silt + (w2.a - 0.5) * 0.14 * (1.0 - far), 0.0, 1.0);
+
+    // The sun (or moon) and sky exactly as the stage lights the city with them
+    vec3 sunColor = vec3(0.0);
+    vec3 L = vec3(0.0, 1.0, 0.0);
+    #if NUM_SUN_LIGHTS > 0
+      sunColor = sunLights[0].color;
+      L = transformDirectionByInverseViewMatrix(sunLights[0].direction, viewMatrix);
+    #elif NUM_DIR_LIGHTS > 0
+      sunColor = directionalLights[0].color;
+      L = transformDirectionByInverseViewMatrix(directionalLights[0].direction, viewMatrix);
+    #endif
+    vec3 skyColor = vec3(0.45, 0.6, 0.8) * uDay;
+    #if NUM_HEMI_LIGHTS > 0
+      skyColor = hemisphereLights[0].skyColor;
+    #endif
+    float lit = getShadowMask();
+    vec3 irradiance = sunColor * (max(L.y, 0.0) * lit) + skyColor;
+
+    // Turbid lagoon water scatters jade green: darker and greener in the sheltered canals,
+    // paler and bluer over the open shoals, brighter through thin wave crests
+    float open = smoothstep(0.15, 0.92, clamp(length(p) / 2500.0, 0.0, 1.0));
+    vec3 canal = mix(vec3(0.024, 0.070, 0.050), vec3(0.040, 0.100, 0.070), silt);
+    vec3 lagoon = mix(vec3(0.030, 0.108, 0.094), vec3(0.056, 0.150, 0.124), silt);
+    vec3 albedo = mix(canal, lagoon, open) * (1.0 + 0.35 * smoothstep(0.55, 0.9, chop) * (1.0 - far));
+    vec3 body = albedo * irradiance * RECIPROCAL_PI;
+
     float ndv = clamp(dot(N, V), 0.0, 1.0);
-    // Physical water Schlick Fresnel (F0 = 0.025, smooth grazing sky reflectivity)
-    float fresnel = 0.028 + 0.92 * pow(1.0 - ndv, 4.3);
+    float fresnel = 0.03 + 0.97 * pow(1.0 - ndv, 5.0);
 
-    // Authentic Venetian Lagoon optical palette:
-    // Sheltered emerald-olive-teal canals with organic silt scatter -> deeper Adriatic turquoise-blue outside
-    float distCenter = clamp(length(mapPos) / 2500.0, 0.0, 1.0);
-    vec3 canalDeep = vec3(0.036, 0.132, 0.138);
-    vec3 canalSilt = vec3(0.068, 0.205, 0.186);
-    vec3 canalCol = mix(canalDeep, canalSilt, clamp(siltVal * 0.85 + chopVal * 0.22, 0.0, 1.0));
-    vec3 lagoonDeep = vec3(0.032, 0.145, 0.218);
-    vec3 lagoonShoal = vec3(0.064, 0.238, 0.268);
-    vec3 lagoonCol = mix(lagoonDeep, lagoonShoal, clamp(siltVal * 0.75 + 0.12, 0.0, 1.0));
-    vec3 dayBase = mix(canalCol, lagoonCol, smoothstep(0.15, 0.92, distCenter));
-    // Subtle sunlit subsurface scattering through wave crests
-    float crestSSS = smoothstep(0.45, 0.88, chopVal) * uDay * (1.0 - uHaze * 0.6);
-    dayBase += vec3(0.018, 0.062, 0.058) * crestSSS;
-    vec3 nightBase = mix(vec3(0.013, 0.030, 0.056), vec3(0.022, 0.048, 0.082), clamp(siltVal * 0.7 + chopVal * 0.3, 0.0, 1.0));
-    vec3 baseCol = mix(nightBase, dayBase, smoothstep(0.0, 1.0, uDay));
-
-    // Sky reflection gradient using reflected ray elevation (zenith blue -> hazy horizon -> warm gold dusk)
+    // Mirror pass: the real sky, palazzi, bridges, boats and night lanterns, bent by the ripples.
+    // Its alpha is 1 on architecture and 0 on sky.
     vec3 R = reflect(-V, N);
-    float reflElev = clamp(R.y, 0.0, 1.0);
-    vec3 dayZenith = vec3(0.24, 0.48, 0.76);
-    vec3 dayHorizon = mix(vec3(0.68, 0.79, 0.87), vec3(0.78, 0.82, 0.85), uHaze * 0.8);
-    vec3 daySky = mix(dayHorizon, dayZenith, pow(reflElev, 0.55));
-    vec3 goldenZenith = vec3(0.42, 0.45, 0.62);
-    vec3 goldenHorizon = vec3(0.98, 0.62, 0.34);
-    vec3 goldenSky = mix(goldenHorizon, goldenZenith, pow(reflElev, 0.48));
-    vec3 nightSky = mix(vec3(0.068, 0.105, 0.175), vec3(0.022, 0.040, 0.078), pow(reflElev, 0.55));
-    vec3 skyRefl = mix(nightSky, daySky, uDay);
-    skyRefl = mix(skyRefl, goldenSky, uGolden * 0.78);
-
-    // Subtle warm terracotta/ochre ambient city bounce fallback when reflection pass is unavailable (headless tests)
-    float cityProximity = exp(-distCenter * 2.1);
-    vec3 palazzoBounce = mix(vec3(0.32, 0.24, 0.18), vec3(0.54, 0.34, 0.18), uGolden) * uDay;
-    skyRefl = mix(skyRefl, palazzoBounce, cityProximity * (1.0 - reflElev) * (0.28 - 0.18 * uHasReflection));
-
-    // Real half-resolution planar reflection of Venice architecture, bridges, domes, boats & night lanterns
-    float nightFactor = clamp(1.0 - uDay * 1.1, 0.0, 1.0);
-    float rippleSlope = smoothstep(0.035, 0.22, length(N.xz));
-    vec3 reflScene = skyRefl;
-    float reflMask = 0.0;
-    vec3 nightReflShimmer = vec3(0.0);
+    vec3 refl = skyColor * mix(0.6, 0.35, clamp(R.y, 0.0, 1.0));
+    float arch = 0.0;
     if (uHasReflection > 0.5 && vMirrorCoord.w > 0.001) {
       vec2 reflUv = vMirrorCoord.xy / vMirrorCoord.w;
       float edgeFade =
         smoothstep(0.0, 0.035, reflUv.x) * (1.0 - smoothstep(0.965, 1.0, reflUv.x)) *
         smoothstep(0.0, 0.035, reflUv.y) * (1.0 - smoothstep(0.965, 1.0, reflUv.y));
-      // Anisotropic vertical-biased canal wave distortion matching real Venetian lagoon water ripples
       float distScale = clamp(12.0 / max(camDist, 16.0), 0.015, 0.082);
       float chopFactor = 0.72 + uWaveHeight * 2.2;
       vec2 perturb = vec2(N.x * 0.52, N.z * 1.08) * distScale * chopFactor * edgeFade;
       vec2 sampleUv = clamp(reflUv + perturb, vec2(0.002), vec2(0.998));
-      // 3-tap vertical ripple softener eliminates half-res aliasing on reflected palazzo windows
+      // Three taps stretch the reflection down the screen the way ripples smear it
       float blurY = (0.0020 + uWaveHeight * 0.0058) * edgeFade;
       vec4 tap0 = texture2D(uReflectionMap, sampleUv);
       vec4 tap1 = texture2D(uReflectionMap, clamp(sampleUv + vec2(0.0, blurY), vec2(0.002), vec2(0.998)));
       vec4 tap2 = texture2D(uReflectionMap, clamp(sampleUv - vec2(0.0, blurY), vec2(0.002), vec2(0.998)));
-      vec4 reflTex = tap0 * 0.50 + (tap1 + tap2) * 0.25;
-      reflMask = smoothstep(0.08, 0.62, reflTex.a) * edgeFade;
-      // Un-premultiply linear HDR radiance to eliminate dark silhouette halos on sky/building edges
-      vec3 reflLinear = reflTex.rgb / max(reflTex.a, 0.08);
-      if (uLinearOutput > 0.5) {
-        // Stay in true linear HDR so final AgX composite + nocturnal bloom apply identically to land & water reflections!
-        reflScene = mix(reflLinear, reflLinear * vec3(0.76, 0.90, 0.86), 0.24 * uDay);
-        float reflLum = dot(reflLinear, vec3(0.2126, 0.7152, 0.0722));
-        nightReflShimmer =
-          reflLinear * smoothstep(0.18, 0.75, reflLum) * nightFactor * (0.62 + 0.38 * rippleSlope) * reflMask * 1.18;
-      } else {
-        vec3 reflSrgb = linearToSrgb(acesFilmic(reflLinear * uExposure));
-        reflScene = mix(reflSrgb, reflSrgb * vec3(0.84, 0.93, 0.90), 0.26 * uDay);
-        float reflLum = dot(reflSrgb, vec3(0.299, 0.587, 0.114));
-        nightReflShimmer =
-          reflSrgb * smoothstep(0.20, 0.68, reflLum) * nightFactor * (0.62 + 0.38 * rippleSlope) * reflMask * 1.22;
-      }
+      vec4 mirror = tap0 * 0.5 + (tap1 + tap2) * 0.25;
+      arch = smoothstep(0.08, 0.62, mirror.a) * edgeFade;
+      // The stage draws its sky about three times brighter than the fill light it gives the city.
+      // Seen steeply, the mirrored sky is brought down to that fill so shaded canals stay green
+      // and not sky blue; toward grazing angles it rises to the drawn sky so far water meets the horizon.
+      float skyMatch = mix(mix(0.4, 1.0, smoothstep(0.08, 0.55, fresnel)), 1.0, arch);
+      // The sun's own disc would mirror as blocky blobs at this resolution; the glitter below draws it instead.
+      // The ripples stop bending the mirror toward the screen edges (edgeFade), so no sample leaves it.
+      refl = min(mirror.rgb, vec3(6.0)) * skyMatch;
     }
+    // Calm canal water shows bright facades a little more readily than Fresnel alone would
+    float reflectance = mix(fresnel, clamp(mix(0.05, 0.9, pow(1.0 - ndv, 3.0)), 0.0, 0.9), arch);
+    vec3 color = mix(body, refl, reflectance);
 
-    // Blend sky + real planar architecture reflections with calm-canal Fresnel response:
-    // preserves deep emerald canals looking steeply down while clearly mirroring palazzi, bridges & boats at Canaletto angles
-    float calmFactor = 1.0 - clamp(uWaveHeight * 1.05, 0.0, 0.34);
-    float archFresnel = clamp(mix(0.24, 0.88, pow(1.0 - ndv, 1.85)) * calmFactor, 0.20, 0.88);
-    float envBlend = mix(clamp(fresnel * 0.86, 0.0, 0.88), archFresnel, reflMask);
+    // Lit windows and lanterns shimmer on the night canals
+    float nightFactor = clamp(1.0 - uDay * 1.1, 0.0, 1.0);
+    float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
+    color += refl * (smoothstep(0.18, 0.75, reflLum) * nightFactor * arch * 1.2);
 
-    // Organic moonlight glint + subtle nocturnal ambient canal warmth (real reflected lanterns dominate when enabled)
-    float nightGlow = exp(-distCenter * 1.35) * nightFactor;
-    vec3 Lmoon = normalize(vec3(-0.55, 0.72, 0.42));
-    vec3 Hmoon = normalize(Lmoon + V);
-    float moonSpec = (pow(max(dot(N, Hmoon), 0.0), 140.0) * 0.48 + pow(max(dot(N, Hmoon), 0.0), 18.0) * 0.06) * nightFactor * (1.0 - uHaze * 0.6);
-    float lanternBand = smoothstep(0.42, 0.86, foamNoise) * (0.35 + 0.65 * rippleSlope);
-    float fallbackGlow = 1.0 - 0.72 * uHasReflection;
-
-    // Dual-lobe GGX-like sun specular: crisp dancing micro-sparkles + soft broad solar sheen (NEVER a grid!)
-    vec3 L = normalize(vec3(uSunDir.x, max(0.03, uSunDir.z), -uSunDir.y));
+    // Sun and moon glitter. Close by, single ripples flash as they tilt through the mirror angle.
+    // Far away those ripples are smaller than a pixel and what is left is their average: a smooth
+    // bright path under the light, as wide as the ripples are steep (a Beckmann lobe on flat water).
     vec3 H = normalize(L + V);
     float ndh = max(dot(N, H), 0.0);
-    float sunVis = smoothstep(-0.02, 0.15, uSunDir.z) * (1.0 - uHaze * 0.72);
-    float tightPow = mix(420.0, 160.0, clamp(uWaveHeight * 2.4, 0.0, 0.85));
-    float sparkle = pow(ndh, tightPow) * 1.45;
-    float broadSheen = pow(ndh, 24.0) * 0.14;
-    vec3 sunTint = mix(vec3(1.0, 0.96, 0.86), vec3(1.0, 0.64, 0.28), uGolden);
+    float sparkle = pow(ndh, mix(420.0, 160.0, clamp(uWaveHeight * 2.4, 0.0, 0.85))) * 0.72 * (1.0 - far);
+    float hy2 = max(H.y * H.y, 0.0001);
+    float rough2 = 0.012 + uWaveHeight * 0.09;
+    float lobe = exp(-(1.0 - hy2) / (hy2 * rough2)) / (PI * rough2 * hy2 * hy2);
+    float facetFresnel = 0.03 + 0.97 * pow(1.0 - clamp(dot(V, H), 0.0, 1.0), 5.0);
+    float path = lobe * facetFresnel * far / (4.0 * max(V.y, 0.1));
+    color += sunColor * ((sparkle + path) * lit * (1.0 - uHaze * 0.72) * smoothstep(0.0, 0.08, L.y));
 
-    // White aerated foam crests from wakes and brisk Bora chop
-    float windChop = smoothstep(0.16, 0.34, uWaveHeight) * smoothstep(0.62, 0.92, chopVal) * smoothstep(0.45, 0.82, foamNoise) * 0.42;
-    vec3 foamCol = mix(vec3(0.28, 0.34, 0.40), vec3(0.93, 0.96, 0.96), uDay);
-    foamCol = mix(foamCol, vec3(0.98, 0.82, 0.64), uGolden * 0.45);
-    float foamAmt = clamp(foam + windChop, 0.0, 0.86);
+    // White aerated foam from wakes and from brisk Bora chop, lit like the water around it
+    float windChop = smoothstep(0.16, 0.34, uWaveHeight) * smoothstep(0.62, 0.92, chop) * smoothstep(0.45, 0.82, foamNoise) * 0.42;
+    float foam = clamp(wake.r + windChop, 0.0, 0.86);
+    color = mix(color, vec3(0.80, 0.84, 0.84) * irradiance * RECIPROCAL_PI, foam);
 
-    vec3 color;
-    if (uLinearOutput > 0.5) {
-      // Keep deep midnight-sapphire lagoon water at night (linear space needs gentle night lift & zero heavy orange fallback!)
-      vec3 nightBaseLin = mix(vec3(0.0022, 0.0065, 0.0155), vec3(0.0042, 0.0110, 0.0240), clamp(siltVal * 0.7 + chopVal * 0.3, 0.0, 1.0));
-      vec3 baseLin = mix(nightBaseLin, srgbToLinear(dayBase), smoothstep(0.0, 1.0, uDay));
-      vec3 skyLin = srgbToLinear(skyRefl);
-      vec3 envReflLin = mix(skyLin, reflScene, reflMask);
-      vec3 specLin = srgbToLinear(sunTint) * (sparkle * 1.85 + broadSheen * 0.95) * sunVis;
-      vec3 lantLin =
-        srgbToLinear(vec3(1.0, 0.64, 0.28)) * nightGlow * (0.003 + 0.010 * lanternBand) * (0.35 + fresnel) * fallbackGlow +
-        nightReflShimmer * 1.15 +
-        srgbToLinear(vec3(0.68, 0.82, 1.0)) * moonSpec * 1.15;
-      color = mix(baseLin, envReflLin, envBlend) + specLin + lantLin;
-      color = mix(color, srgbToLinear(foamCol), foamAmt);
-      // Exponential scene fog matching Stage FogExp2 directly in linear space
-      float fogFactor = 1.0 - exp(-pow(camDist * uFogDensity, 2.0));
-      color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
-      gl_FragColor = vec4(max(color, vec3(0.0)), 1.0);
-    } else {
-      vec3 envRefl = mix(skyRefl, reflScene, reflMask);
-      vec3 specular = sunTint * (sparkle + broadSheen) * sunVis;
-      vec3 lanternTint =
-        vec3(1.0, 0.64, 0.28) * nightGlow * (0.04 + 0.16 * lanternBand) * (0.35 + fresnel) * fallbackGlow +
-        nightReflShimmer +
-        vec3(0.68, 0.82, 1.0) * moonSpec;
-      color = mix(baseCol, envRefl, envBlend) + specular + lanternTint;
-      color = mix(color, foamCol, foamAmt);
-      float fogFactor = 1.0 - exp(-pow(camDist * uFogDensity, 2.0));
-      color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
-      gl_FragColor = vec4(color, 0.98);
-    }
+    // Same exponential-squared haze as the scene fog
+    float fogFactor = 1.0 - exp(-pow(camDist * uFogDensity, 2.0));
+    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
+    gl_FragColor = vec4(max(color, vec3(0.0)), 1.0);
+  }
+`;
+
+const WAKE_VERT = /* glsl */ `
+  attribute vec4 aWake; // map x, map y, radius, intensity
+  attribute vec2 aDir; // unit heading, map coords
+  uniform float uWaterY;
+  varying vec2 vLocal;
+  varying vec3 vWake;
+  varying vec2 vSide;
+  varying vec2 vMapPos;
+  void main() {
+    float trailLen = aWake.z * ${f(WAKE_TRAIL_PER_RADIUS)};
+    float along = mix(-${f(WAKE_LEAD_M)}, trailLen, position.x);
+    float across = position.y * (${f(FOOTPRINT_HALF_WIDTH_M)} + ${f(FOOTPRINT_HALF_WIDTH_SLOPE)} * max(along, 0.0));
+    vec2 side = vec2(aDir.y, -aDir.x);
+    vec2 mapPos = aWake.xy - aDir * along + side * across;
+    vLocal = vec2(along, across);
+    vWake = vec3(aWake.z, aWake.w, trailLen);
+    vSide = side;
+    vMapPos = mapPos;
+    gl_Position = projectionMatrix * viewMatrix * vec4(mapPos.x, uWaterY, -mapPos.y, 1.0);
+  }
+`;
+
+const WAKE_FRAG = /* glsl */ `
+  precision highp float;
+  uniform sampler2D uWaveTex;
+  uniform float uTime;
+  varying vec2 vLocal;
+  varying vec3 vWake;
+  varying vec2 vSide;
+  varying vec2 vMapPos;
+  void main() {
+    float along = vLocal.x; // metres astern of the emitter
+    float across = abs(vLocal.y);
+    float radius = vWake.x;
+    float trailLen = vWake.z;
+    float foamNoise = texture2D(uWaveTex, vMapPos * 0.11 + vec2(uTime * 0.021, -uTime * 0.017)).a;
+    float decay = exp(-max(0.0, along) / max(5.5, radius * 1.55)) * smoothstep(-${f(WAKE_LEAD_M)}, ${f(WAKE_LEAD_M)}, along);
+    decay *= 1.0 - smoothstep(trailLen * 0.82, trailLen, along);
+    // Diverging Kelvin arms at the 19.5 degree half-angle, wandering a little with the chop
+    float armWobble = (foamNoise - 0.5) * (${f(ARM_WOBBLE_M)} + along * ${f(ARM_WOBBLE_SLOPE)});
+    float armOffset = ${f(ARM_OFFSET_M)} + max(0.0, along) * ${f(ARM_SLOPE)} + armWobble;
+    float dArm = (across - armOffset) / max(${f(ARM_WIDTH_M)}, ${f(ARM_WIDTH_M - 0.2)} + along * ${f(ARM_WIDTH_SLOPE)});
+    float armBand = exp(-dArm * dArm);
+    // Frothy propeller wash straight astern, broken into lace
+    float dWash = across / max(1.3, radius * 0.15);
+    float sternWash = exp(-dWash * dWash) * exp(-max(0.0, along) / max(4.2, radius * 0.95));
+    float lacyBreak = smoothstep(0.22, 0.78, foamNoise * 0.78 + decay * 0.45);
+    float pattern = (armBand * 0.82 + sternWash * 0.74) * decay * vWake.y;
+    float foam = pattern * (0.38 + 0.52 * lacyBreak);
+    float wave = sin(along * 1.15 - across * 1.75 - uTime * 5.0 + foamNoise * 1.8) * pattern;
+    vec2 outward = vSide * sign(vLocal.y);
+    gl_FragColor = vec4(foam, outward.x * wave * 0.44, -outward.y * wave * 0.44, pattern);
   }
 `;
 
 export function createWaterLayer(): WaterLayer {
-  const wakesData: THREE.Vector4[] = Array.from({ length: MAX_WAKES }, () => new THREE.Vector4(0, 0, 1, 0));
-  const wakeDirsData: THREE.Vector2[] = Array.from({ length: MAX_WAKES }, () => new THREE.Vector2(1, 0));
-  const clusterBounds: THREE.Vector4[] = Array.from({ length: 4 }, () => new THREE.Vector4(1, 1, -1, -1));
-  const clusterRange: THREE.Vector2[] = Array.from({ length: 4 }, () => new THREE.Vector2(0, 0));
-  const buckets: WakeEmitter[][] = [[], [], [], []];
+  const waveTex = new THREE.DataTexture(waveTile(), WAVE_TILE, WAVE_TILE, THREE.RGBAFormat, THREE.UnsignedByteType);
+  waveTex.wrapS = THREE.RepeatWrapping;
+  waveTex.wrapT = THREE.RepeatWrapping;
+  waveTex.minFilter = THREE.LinearMipmapLinearFilter;
+  waveTex.magFilter = THREE.LinearFilter;
+  waveTex.generateMipmaps = true;
+  waveTex.anisotropy = 8;
+  waveTex.colorSpace = THREE.NoColorSpace;
+  waveTex.needsUpdate = true;
 
   // Half-resolution linear HDR planar reflection target (flat ground/stencil slabs hidden in reflection pass)
   let rtWidth = 640;
@@ -449,6 +439,19 @@ export function createWaterLayer(): WaterLayer {
     stencilBuffer: false,
     generateMipmaps: false,
   });
+
+  // Screen-space wake map: additive, signed, so it needs a float target
+  let wakeWidth = 640;
+  let wakeHeight = 360;
+  const wakeRT = new THREE.WebGLRenderTarget(wakeWidth, wakeHeight, {
+    type: THREE.HalfFloatType,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    depthBuffer: false,
+    stencilBuffer: false,
+    generateMipmaps: false,
+  });
+  let wakeMapEmpty = false;
 
   const textureMatrix = new THREE.Matrix4();
   const mirrorCamera = new THREE.PerspectiveCamera();
@@ -465,40 +468,39 @@ export function createWaterLayer(): WaterLayer {
   const prevClearColor = new THREE.Color();
   const drawingSize = new THREE.Vector2();
   const savedVis: boolean[] = [];
+  const scroll: THREE.Vector4[] = [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()];
+  const scrollUv = new Float64Array(WAVE_LAYERS.length * 2);
+  let lastSeconds = Number.NaN;
   let reflFrameCount = 0;
   let lastReflKey = '';
   let lastWaterY = Number.NaN;
   let lastDay = Number.NaN;
   let lastGolden = Number.NaN;
   let lastHaze = Number.NaN;
+  let curGolden = 0;
 
+  const sharedTime = { value: 0 };
   const material = new THREE.ShaderMaterial({
-    vertexShader: VERT,
-    fragmentShader: FRAG,
+    vertexShader: WATER_VERT,
+    fragmentShader: WATER_FRAG,
     transparent: false,
     depthWrite: true,
     polygonOffset: false,
+    lights: true,
     uniforms: {
-      uTime: { value: 0 },
-      uCurrent: { value: new THREE.Vector2(0, 0) },
-      uWind: { value: new THREE.Vector2(0, 0) },
+      ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights),
+      uTime: sharedTime,
+      uScroll: { value: scroll },
       uWaveHeight: { value: 0.08 },
-      uSunDir: { value: new THREE.Vector3(0.4, 0.5, 0.6) },
       uDay: { value: 1 },
-      uGolden: { value: 0 },
       uHaze: { value: 0 },
       uFogColor: { value: new THREE.Color(0xb8cde0) },
       uFogDensity: { value: 0.00005 },
+      uWaveTex: { value: waveTex },
+      uWakeMap: { value: wakeRT.texture },
       uReflectionMap: { value: reflectionRT.texture },
       uTextureMatrix: { value: textureMatrix },
       uHasReflection: { value: 0 },
-      uExposure: { value: 0.84 },
-      uLinearOutput: { value: 0 },
-      uWakes: { value: wakesData },
-      uWakeDirs: { value: wakeDirsData },
-      uWakeBounds: { value: new THREE.Vector4(1, 1, -1, -1) },
-      uClusterBounds: { value: clusterBounds },
-      uClusterRange: { value: clusterRange },
     },
   });
 
@@ -506,7 +508,43 @@ export function createWaterLayer(): WaterLayer {
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = 0.35;
   mesh.renderOrder = 5;
+  mesh.receiveShadow = true;
   mesh.name = 'venice-lagoon-water';
+
+  // One footprint per wake: x runs 0..1 from the lead to the end of the trail, y runs -1..1 across it
+  const wakeGeometry = new THREE.InstancedBufferGeometry();
+  wakeGeometry.setAttribute('position', new THREE.Float32BufferAttribute([0, -1, 0, 1, -1, 0, 1, 1, 0, 0, 1, 0], 3));
+  wakeGeometry.setIndex([0, 1, 2, 0, 2, 3]);
+  const wakeAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_WAKES * 4), 4);
+  const wakeDirAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_WAKES * 2), 2);
+  wakeAttr.setUsage(THREE.DynamicDrawUsage);
+  wakeDirAttr.setUsage(THREE.DynamicDrawUsage);
+  wakeGeometry.setAttribute('aWake', wakeAttr);
+  wakeGeometry.setAttribute('aDir', wakeDirAttr);
+  wakeGeometry.instanceCount = 0;
+  const wakeMaterial = new THREE.ShaderMaterial({
+    vertexShader: WAKE_VERT,
+    fragmentShader: WAKE_FRAG,
+    side: THREE.DoubleSide,
+    depthTest: false,
+    depthWrite: false,
+    transparent: true,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneFactor,
+    uniforms: {
+      uWaveTex: { value: waveTex },
+      uTime: sharedTime,
+      uWaterY: { value: 0.35 },
+    },
+  });
+  const wakeMesh = new THREE.Mesh(wakeGeometry, wakeMaterial);
+  // Never culled and never bounded: every active wake is drawn wherever it is on the lagoon
+  wakeMesh.frustumCulled = false;
+  wakeMesh.name = 'venice-wake-footprints';
+  const wakeScene = new THREE.Scene();
+  wakeScene.add(wakeMesh);
 
   const syncTargetSize = (w: number, h: number): void => {
     const nextW = Math.max(256, Math.min(640, Math.round(w * 0.36)));
@@ -517,15 +555,49 @@ export function createWaterLayer(): WaterLayer {
       reflectionRT.setSize(rtWidth, rtHeight);
       lastReflKey = '';
     }
+    const scale = Math.min(0.5, 1600 / Math.max(1, w));
+    const nextWakeW = Math.max(256, Math.round(w * scale));
+    const nextWakeH = Math.max(144, Math.round(h * scale));
+    if (nextWakeW !== wakeWidth || nextWakeH !== wakeHeight) {
+      wakeWidth = nextWakeW;
+      wakeHeight = nextWakeH;
+      wakeRT.setSize(wakeWidth, wakeHeight);
+      wakeMapEmpty = false;
+    }
   };
 
   return {
     mesh,
-    setLinearOutput(enabled): void {
-      material.uniforms.uLinearOutput.value = enabled ? 1 : 0;
-    },
+    wakeMesh,
     resize(width, height): void {
       syncTargetSize(width, height);
+    },
+    renderWakes(renderer, camera): { calls: number; triangles: number } {
+      renderer.getDrawingBufferSize(drawingSize);
+      if (drawingSize.x > 0 && drawingSize.y > 0) syncTargetSize(drawingSize.x, drawingSize.y);
+      const count = wakeGeometry.instanceCount;
+      if (count === 0 && wakeMapEmpty) return { calls: 0, triangles: 0 };
+
+      const prevRT = renderer.getRenderTarget();
+      const prevAutoClear = renderer.autoClear;
+      renderer.getClearColor(prevClearColor);
+      const prevClearAlpha = renderer.getClearAlpha();
+      // A render with no shadow lights would still clear the pending shadow refresh; keep it for the main pass
+      const shadowDue = renderer.shadowMap.needsUpdate;
+
+      renderer.autoClear = true;
+      renderer.setRenderTarget(wakeRT);
+      renderer.setClearColor(0x000000, 0);
+      renderer.render(wakeScene, camera);
+      const calls = renderer.info.render.calls;
+      const triangles = renderer.info.render.triangles;
+
+      renderer.shadowMap.needsUpdate = shadowDue;
+      renderer.setRenderTarget(prevRT);
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
+      renderer.autoClear = prevAutoClear;
+      wakeMapEmpty = count === 0;
+      return { calls, triangles };
     },
     renderReflection(renderer, scene, camera, hiddenObjects = [], stationaryStride = 2): { calls: number; triangles: number } {
       renderer.getDrawingBufferSize(drawingSize);
@@ -541,12 +613,11 @@ export function createWaterLayer(): WaterLayer {
         return { calls: 0, triangles: 0 };
       }
 
-      // Immediate 1:1 refresh whenever camera, tide, or lighting changes; adaptive 30 Hz cadence when stationary
-      // (wave normals, wakes, and reflection ripple distortion still animate every frame at 60 FPS!)
+      // Immediate 1:1 refresh whenever camera, tide, or lighting changes; adaptive cadence when stationary
+      // (wave normals, wakes, and reflection ripple distortion still animate every frame!)
       const m = camera.matrixWorld.elements;
       const camKey = `${Math.round(m[12] * 20)},${Math.round(m[13] * 20)},${Math.round(m[14] * 20)},${Math.round(m[8] * 2000)},${Math.round(m[9] * 2000)},${Math.round(m[10] * 2000)}`;
       const curDay = material.uniforms.uDay.value as number;
-      const curGolden = material.uniforms.uGolden.value as number;
       const curHaze = material.uniforms.uHaze.value as number;
       const dirty =
         camKey !== lastReflKey ||
@@ -623,6 +694,12 @@ export function createWaterLayer(): WaterLayer {
       const prevAutoClear = renderer.autoClear;
       renderer.getClearColor(prevClearColor);
       const prevClearAlpha = renderer.getClearAlpha();
+      // The sun's shadow cascades are fitted to whichever camera renders them. Leave the refresh to
+      // the main pass, so they fit the real view and not this mirrored one.
+      const shadowDue = renderer.shadowMap.needsUpdate;
+      const shadowAuto = renderer.shadowMap.autoUpdate;
+      renderer.shadowMap.needsUpdate = false;
+      renderer.shadowMap.autoUpdate = false;
 
       renderer.xr.enabled = false;
       renderer.autoClear = true;
@@ -634,6 +711,8 @@ export function createWaterLayer(): WaterLayer {
       const calls = renderer.info.render.calls;
       const triangles = renderer.info.render.triangles;
 
+      renderer.shadowMap.needsUpdate = shadowDue;
+      renderer.shadowMap.autoUpdate = shadowAuto;
       renderer.setRenderTarget(prevRT);
       renderer.setClearColor(prevClearColor, prevClearAlpha);
       renderer.autoClear = prevAutoClear;
@@ -646,103 +725,72 @@ export function createWaterLayer(): WaterLayer {
       material.uniforms.uHasReflection.value = 1;
       return { calls, triangles };
     },
-    update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes, exposure): void {
+    update(seconds, tide, day, golden, haze, fogColor, fogDensity, wakes): void {
       mesh.position.y = tide.lagoonLevelM;
       mesh.updateMatrixWorld();
-      material.uniforms.uTime.value = seconds;
-      if (exposure !== undefined) material.uniforms.uExposure.value = exposure;
-      const [cx, cy] = tide.currentVector();
-      material.uniforms.uCurrent.value.set(cx, cy);
-      material.uniforms.uWind.value.set(
-        Math.sin(tide.weather.windFromRad) * tide.weather.windSpeedMs,
-        Math.cos(tide.weather.windFromRad) * tide.weather.windSpeedMs,
-      );
+      wakeMaterial.uniforms.uWaterY.value = tide.lagoonLevelM;
+      sharedTime.value = seconds;
       material.uniforms.uWaveHeight.value = tide.waveHeightM;
-      material.uniforms.uSunDir.value.set(sunDir[0], sunDir[1], sunDir[2]);
       material.uniforms.uDay.value = day;
-      material.uniforms.uGolden.value = golden;
       material.uniforms.uHaze.value = haze;
       material.uniforms.uFogColor.value.copy(fogColor);
       material.uniforms.uFogDensity.value = fogDensity;
+      curGolden = golden;
 
-      const count = wakes ? Math.min(MAX_WAKES, wakes.length) : 0;
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      let sumX = 0;
-      let sumY = 0;
-      let activeN = 0;
-      for (let i = 0; i < count; i += 1) {
-        const w = wakes![i];
-        if (w.intensity <= 0.001) continue;
-        sumX += w.x;
-        sumY += w.y;
-        activeN += 1;
-        const pad = w.radius * 3.7 + 2.5;
-        if (w.x - pad < minX) minX = w.x - pad;
-        if (w.y - pad < minY) minY = w.y - pad;
-        if (w.x + pad > maxX) maxX = w.x + pad;
-        if (w.y + pad > maxY) maxY = w.y + pad;
+      // Each wave layer drifts with the tidal current and the wind. The drift is integrated, so a
+      // wind shift turns the ripples gradually and a pause freezes them.
+      const elapsed = seconds - lastSeconds;
+      lastSeconds = seconds;
+      const dt = elapsed > 0 && elapsed < 2 ? elapsed : 0;
+      if (dt > 0) {
+        const [cx, cy] = tide.currentVector();
+        const windX = Math.sin(tide.weather.windFromRad) * tide.weather.windSpeedMs;
+        const windY = Math.cos(tide.weather.windFromRad) * tide.weather.windSpeedMs;
+        const windLen = Math.hypot(windX, windY);
+        const wdx = windLen > 0.05 ? windX / windLen : 0.68;
+        const wdy = windLen > 0.05 ? windY / windLen : -0.73;
+        const gust = 0.6 + Math.min(windLen, 14) * 0.08;
+        for (let i = 0; i < WAVE_LAYERS.length; i += 1) {
+          const l = WAVE_LAYERS[i];
+          const ca = Math.cos(l.driftAngle);
+          const sa = Math.sin(l.driftAngle);
+          const vx = cx * l.current + (wdx * ca - wdy * sa) * l.drift * gust;
+          const vy = cy * l.current + (wdx * sa + wdy * ca) * l.drift * gust;
+          const c = Math.cos(l.angle);
+          const s = Math.sin(l.angle);
+          const u = scrollUv[i * 2] - ((c * vx - s * vy) / l.tile) * dt;
+          const v = scrollUv[i * 2 + 1] - ((s * vx + c * vy) / l.tile) * dt;
+          scrollUv[i * 2] = u - Math.floor(u);
+          scrollUv[i * 2 + 1] = v - Math.floor(v);
+        }
+        scroll[0].set(scrollUv[0], scrollUv[1], scrollUv[2], scrollUv[3]);
+        scroll[1].set(scrollUv[4], scrollUv[5], scrollUv[6], scrollUv[7]);
+        scroll[2].set(scrollUv[8], scrollUv[9], 0, 0);
       }
 
-      if (activeN > 0) {
-        material.uniforms.uWakeBounds.value.set(minX, minY, maxX, maxY);
-        const midX = sumX / activeN;
-        const midY = sumY / activeN;
-        buckets[0].length = 0;
-        buckets[1].length = 0;
-        buckets[2].length = 0;
-        buckets[3].length = 0;
-        for (let i = 0; i < count; i += 1) {
-          const w = wakes![i];
+      // Every active wake gets a footprint; nothing is clustered, bounded or dropped by position
+      let active = 0;
+      if (wakes) {
+        for (let i = 0; i < wakes.length && active < MAX_WAKES; i += 1) {
+          const w = wakes[i];
           if (w.intensity <= 0.001) continue;
-          const q = (w.x >= midX ? 1 : 0) + (w.y >= midY ? 2 : 0);
-          buckets[q].push(w);
-        }
-        let cursor = 0;
-        for (let c = 0; c < 4; c += 1) {
-          const list = buckets[c];
-          const start = cursor;
-          let cMinX = Infinity;
-          let cMinY = Infinity;
-          let cMaxX = -Infinity;
-          let cMaxY = -Infinity;
-          for (let j = 0; j < list.length; j += 1) {
-            const w = list[j];
-            wakesData[cursor].set(w.x, w.y, w.radius, w.intensity);
-            wakeDirsData[cursor].set(w.dx, w.dy);
-            const pad = w.radius * 3.7 + 2.5;
-            if (w.x - pad < cMinX) cMinX = w.x - pad;
-            if (w.y - pad < cMinY) cMinY = w.y - pad;
-            if (w.x + pad > cMaxX) cMaxX = w.x + pad;
-            if (w.y + pad > cMaxY) cMaxY = w.y + pad;
-            cursor += 1;
-          }
-          clusterRange[c].set(start, cursor);
-          if (list.length > 0) clusterBounds[c].set(cMinX, cMinY, cMaxX, cMaxY);
-          else clusterBounds[c].set(1, 1, -1, -1);
-        }
-        for (let i = cursor; i < MAX_WAKES; i += 1) {
-          wakesData[i].set(0, 0, 1, 0);
-          wakeDirsData[i].set(1, 0);
-        }
-      } else {
-        material.uniforms.uWakeBounds.value.set(1, 1, -1, -1);
-        for (let c = 0; c < 4; c += 1) {
-          clusterBounds[c].set(1, 1, -1, -1);
-          clusterRange[c].set(0, 0);
-        }
-        for (let i = 0; i < MAX_WAKES; i += 1) {
-          wakesData[i].set(0, 0, 1, 0);
-          wakeDirsData[i].set(1, 0);
+          wakeAttr.setXYZW(active, w.x, w.y, w.radius, w.intensity);
+          wakeDirAttr.setXY(active, w.dx, w.dy);
+          active += 1;
         }
       }
+      wakeGeometry.instanceCount = active;
+      wakeAttr.needsUpdate = true;
+      wakeDirAttr.needsUpdate = true;
     },
     dispose(): void {
       reflectionRT.dispose();
+      wakeRT.dispose();
+      waveTex.dispose();
       mesh.geometry.dispose();
       material.dispose();
+      wakeGeometry.dispose();
+      wakeMaterial.dispose();
     },
   };
 }

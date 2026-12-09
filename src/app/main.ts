@@ -99,7 +99,6 @@ async function start(): Promise<void> {
   const birdsLayer = new BirdsLayer();
   stage.scene.add(world.group, streetLife.group, vesselLayer.group, peopleLayer.group, birdsLayer.group);
   stage.bindReflectiveMaterials(stage.scene);
-  world.setLinearWater(true);
   stage.onResize((w, h) => world.resize(w, h));
   mark('layers');
   const reflectionHidden: THREE.Object3D[] = [
@@ -501,26 +500,16 @@ async function start(): Promise<void> {
     peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha, lastStepDt);
     streetLife.update(sim.tide.lagoonLevelM);
     birdsLayer.update(animSeconds, stage.day);
-    world.update(
-      animSeconds,
-      sim.tide,
-      stage.sunDir,
-      stage.day,
-      stage.golden,
-      stage.haze,
-      stage.fog.color,
-      stage.fog.density,
-      wakes,
-      stage.renderer.toneMappingExposure,
-    );
+    world.update(animSeconds, sim.tide, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
     const reflStride = 4;
     const reflStats = world.renderReflection(stage.renderer, stage.scene, stage.camera, reflectionHidden, reflStride);
+    const wakeStats = world.renderWakes(stage.renderer, stage.camera);
     const nightBloom = Math.max(0, Math.min(1, (1 - stage.day * 1.15) + stage.golden * 0.25));
     const mainStats = stage.render(nightBloom);
     renderedFrames += 1;
     if (renderedFrames <= 3) mark(`frame-${renderedFrames}`);
-    lastFrameCalls = reflStats.calls + mainStats.calls;
-    lastFrameTriangles = reflStats.triangles + mainStats.triangles;
+    lastFrameCalls = reflStats.calls + wakeStats.calls + mainStats.calls;
+    lastFrameTriangles = reflStats.triangles + wakeStats.triangles + mainStats.triangles;
 
     const underway = sim.marine.vessels.filter((b) => b.state === 'underway').length;
     const gdpK = (sim.economy.totalCityGdpEur() / 1000).toFixed(1);

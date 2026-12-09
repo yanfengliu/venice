@@ -19,14 +19,12 @@ export interface StaticWorld {
   update(
     seconds: number,
     tide: TideSim,
-    sunDir: readonly [number, number, number],
     day: number,
     golden: number,
     haze: number,
     fogColor: THREE.Color,
     fogDensity: number,
     wakes?: readonly WakeEmitter[],
-    exposure?: number,
   ): void;
   renderReflection(
     renderer: THREE.WebGLRenderer,
@@ -35,7 +33,8 @@ export interface StaticWorld {
     hiddenObjects?: readonly THREE.Object3D[],
     stationaryStride?: number,
   ): { calls: number; triangles: number };
-  setLinearWater(enabled: boolean): void;
+  /** Draw this frame's boat wakes into the map the water samples. Call before the main scene render. */
+  renderWakes(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): { calls: number; triangles: number };
   resize(width: number, height: number): void;
   dispose(): void;
 }
@@ -76,20 +75,20 @@ export function buildStaticWorld(layout: Layout, models?: Models): StaticWorld {
     group,
     occluders: [...ground.opaqueOccluders, buildings.group, bridges, props.pontoons, props.treesMesh, props.lanternsMesh, props.moseGates, water.mesh],
     reflectionHidden,
-    update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes, exposure): void {
+    update(seconds, tide, day, golden, haze, fogColor, fogDensity, wakes): void {
       const nightStrength = Math.max(0, Math.min(1, 1 - day * 1.15 + golden * 0.35));
       // Warm Venetian palazzo window lights & gentle Palazzo Ducale floodlight fade in at night
       buildings.wallMaterial.emissiveIntensity = nightStrength * 1.45;
       if (buildings.ducaleMaterial) buildings.ducaleMaterial.emissiveIntensity = nightStrength * 0.11;
       ground.passerelleMesh.visible = tide.passerelleDeployed;
       props.update(tide, nightStrength);
-      water.update(seconds, tide, sunDir, day, golden, haze, fogColor, fogDensity, wakes, exposure);
+      water.update(seconds, tide, day, golden, haze, fogColor, fogDensity, wakes);
     },
     renderReflection(renderer, scene, camera, hiddenObjects, stationaryStride): { calls: number; triangles: number } {
       return water.renderReflection(renderer, scene, camera, hiddenObjects, stationaryStride);
     },
-    setLinearWater(enabled): void {
-      water.setLinearOutput(enabled);
+    renderWakes(renderer, camera): { calls: number; triangles: number } {
+      return water.renderWakes(renderer, camera);
     },
     resize(width, height): void {
       water.resize(width, height);

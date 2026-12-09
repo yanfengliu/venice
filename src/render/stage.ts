@@ -166,7 +166,8 @@ export class Stage {
     this.sky.material.uniforms.skyAdd = { value: new THREE.Vector3() };
     this.sky.material.fragmentShader = this.sky.material.fragmentShader
       .replace('void main() {', 'uniform float skyGain;\nuniform vec3 skyAdd;\nvoid main() {')
-      .replace('gl_FragColor = vec4( texColor, 1.0 );', 'gl_FragColor = vec4( texColor * skyGain + skyAdd, 1.0 );');
+      // Alpha 0 marks sky in the water's mirror pass, where everything built writes alpha 1
+      .replace('gl_FragColor = vec4( texColor, 1.0 );', 'gl_FragColor = vec4( texColor * skyGain + skyAdd, 0.0 );');
     this.sky.material.needsUpdate = true;
     this.scene.add(this.sky);
 
@@ -221,8 +222,9 @@ export class Stage {
     return dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER));
   }
 
+  /** Hidden from the water's mirror pass. The sky is not: the water mirrors the real sky. */
   get reflectionHidden(): readonly THREE.Object3D[] {
-    return [this.sky, this.stars, this.rainPoints];
+    return [this.stars, this.rainPoints];
   }
 
   onResize(cb: (w: number, h: number) => void): void {
