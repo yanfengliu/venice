@@ -19,6 +19,10 @@
 //      between an outgoing end and the next incoming end becomes one new wavefront vertex.
 // A loop that is down to two vertices has no area left and is closed on the spot.
 //
+// An outline may touch itself where it was given the very same point twice: a courtyard that meets the outer
+// wall at a corner, or a slit walked both ways that joins a courtyard to the outside. Those corners are opened
+// into separate wedges by the same rebuild at time zero; a slit has no width, carries no face and is not a wall.
+//
 // Tolerances scale with the footprint size. Nothing here trusts itself: the finished faces are checked
 // (simple, counter-clockwise, tiling the footprint, planar, meeting without steps, inside the footprint and
 // no higher than the clearance to the walls allows) and any footprint that fails returns null.
@@ -307,13 +311,38 @@ function passesTwice(pts: readonly number[], i: number, self: readonly number[],
   return false;
 }
 
-/** Copy of a ring without its repeated closing vertex, near-duplicate vertices and collinear vertices; null when fewer than three vertices remain. A vertex stays if dropping it would cost more area than the budget has left, or if the outline passes through it twice. */
+/** Whether the wall that would replace vertex i (from its predecessor straight to its successor) stays within reach of every given vertex it then stands for: vertex i itself and any dropped before it on either side. Without this, dropping one nearly collinear vertex after another could walk the wall away from where it was given. */
+function spans(ring: readonly number[], pts: readonly number[], from: readonly number[], i: number, n: number): boolean {
+  const p = i === 0 ? n - 1 : i - 1;
+  const q = i === n - 1 ? 0 : i + 1;
+  const ax = pts[2 * p];
+  const ay = pts[2 * p + 1];
+  const ex = pts[2 * q] - ax;
+  const ey = pts[2 * q + 1] - ay;
+  const l2 = ex * ex + ey * ey;
+  const count = ring.length >> 1;
+  for (let k = from[p] + 1 === count ? 0 : from[p] + 1; k !== from[q]; k = k + 1 === count ? 0 : k + 1) {
+    const dx = ring[2 * k] - ax;
+    const dy = ring[2 * k + 1] - ay;
+    let t = l2 > 0 ? (dx * ex + dy * ey) / l2 : 0;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const px = dx - t * ex;
+    const py = dy - t * ey;
+    if (px * px + py * py > GIVEN_REACH * GIVEN_REACH) return false;
+  }
+  return true;
+}
+
+/** Copy of a ring without its repeated closing vertex, near-duplicate vertices and collinear vertices; null when fewer than three vertices remain. A vertex stays if dropping it would cost more area than the budget has left, would leave a given vertex a centimetre or more from the outline, or if the outline passes through it twice. */
 function cleanRing(ring: readonly number[], given: readonly (readonly number[])[]): number[] | null {
   if (ring.length < 6 || ring.length % 2 !== 0) return null;
   const pts: number[] = [];
+  const from: number[] = []; // for each vertex still in pts, its index in the ring as given
   for (let i = 0; i < ring.length; i += 1) {
     if (!Number.isFinite(ring[i])) return null;
     pts.push(ring[i]);
+    if (i % 2 === 0) from.push(i >> 1);
   }
   for (;;) {
     const n = pts.length >> 1;
@@ -328,7 +357,7 @@ function cleanRing(ring: readonly number[], given: readonly (readonly number[])[
       if (la < DUPLICATE) {
         // Keep the earlier of two coincident vertices so the ring still starts where the input did.
         const later = i === 0 ? n - 1 : i;
-        if (la === 0 || earTwice(pts, later, n) <= 2 * cleanBudget) {
+        if (la === 0 || (earTwice(pts, later, n) <= 2 * cleanBudget && spans(ring, pts, from, later, n))) {
           drop = later;
           break;
         }
@@ -342,7 +371,7 @@ function cleanRing(ring: readonly number[], given: readonly (readonly number[])[
       const cross = Math.abs(ax * by - ay * bx);
       if (cross > COLLINEAR_SIN * la * lb || ax * bx + ay * by <= 0) continue;
       const chord = Math.sqrt((ax + bx) * (ax + bx) + (ay + by) * (ay + by));
-      if (cross < COLLINEAR_OFFSET * chord && cross <= 2 * cleanBudget && !passesTwice(pts, i, ring, given)) {
+      if (cross < COLLINEAR_OFFSET * chord && cross <= 2 * cleanBudget && spans(ring, pts, from, i, n) && !passesTwice(pts, i, ring, given)) {
         drop = i;
         break;
       }
@@ -350,6 +379,7 @@ function cleanRing(ring: readonly number[], given: readonly (readonly number[])[
     if (drop < 0) return pts;
     cleanBudget -= earTwice(pts, drop, n) / 2;
     pts.splice(2 * drop, 2);
+    from.splice(drop, 1);
   }
 }
 
@@ -1166,9 +1196,11 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   let givenArea = Math.abs(signedArea(outer));
   if (holes) {
     for (const hole of holes) {
-      if (hole.length < 6 || hole.length % 2 !== 0) continue;
+      if (hole.length % 2 !== 0) return fail('courtyard ring is malformed');
+      if (hole.length < 6) continue;
       const size = Math.abs(signedArea(hole));
-      if (!(size >= MIN_HOLE_AREA)) continue;
+      if (!Number.isFinite(size)) return fail('courtyard ring is malformed');
+      if (size < MIN_HOLE_AREA) continue;
       given.push(hole);
       givenArea -= size;
     }
