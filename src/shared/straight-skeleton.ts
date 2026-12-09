@@ -73,6 +73,10 @@ const SHARED_RADIUS = 1.5e-3;
 const SHARED_TOL = 5e-3;
 const AREA_TOL_ABS = 0.01;
 const AREA_TOL_REL = 2e-4;
+/** Against the rings exactly as given, when cleaning has moved the outline: the published tolerances (0.05 m2 or 0.1 % of area; 1 cm), less a margin for rounding. Cleaning may use half of the area tolerance. */
+const GIVEN_SHARE = 0.9;
+const GIVEN_REACH = 0.01 - 1e-6;
+const CLEAN_SHARE = 0.5;
 
 /** Every way out of the algorithm without a roof goes through here; the reason is for the reader and for diagnostics. */
 function fail(_reason: string): null {
@@ -271,7 +275,17 @@ function reserveVertices(n: number): void {
 // Input cleaning and validity
 // ---------------------------------------------------------------------------------------------------------
 
-/** Copy of a ring without its repeated closing vertex, near-duplicate vertices, collinear vertices and zero-width spikes; null when fewer than three vertices remain. */
+/** Area the cleaning may still take from (or add to) the footprint by dropping vertices; set per footprint so that cleaning alone can never use up the area tolerance of the contract. */
+let cleanBudget = 0;
+
+/** Twice the area of the triangle a ring vertex makes with its two neighbours: what dropping it changes. */
+function earTwice(pts: readonly number[], i: number, n: number): number {
+  const p = i === 0 ? n - 1 : i - 1;
+  const q = i === n - 1 ? 0 : i + 1;
+  return Math.abs((pts[2 * i] - pts[2 * p]) * (pts[2 * q + 1] - pts[2 * i + 1]) - (pts[2 * i + 1] - pts[2 * p + 1]) * (pts[2 * q] - pts[2 * i]));
+}
+
+/** Copy of a ring without its repeated closing vertex, near-duplicate vertices and collinear vertices; null when fewer than three vertices remain. A vertex stays if dropping it would cost more area than the budget has left. */
 function cleanRing(ring: readonly number[]): number[] | null {
   if (ring.length < 6 || ring.length % 2 !== 0) return null;
   const pts: number[] = [];
@@ -291,29 +305,28 @@ function cleanRing(ring: readonly number[]): number[] | null {
       const la = Math.sqrt(ax * ax + ay * ay);
       if (la < DUPLICATE) {
         // Keep the earlier of two coincident vertices so the ring still starts where the input did.
-        drop = i === 0 ? n - 1 : i;
-        break;
+        const later = i === 0 ? n - 1 : i;
+        if (la === 0 || earTwice(pts, later, n) <= 2 * cleanBudget) {
+          drop = later;
+          break;
+        }
+        continue;
       }
       const bx = pts[2 * q] - pts[2 * i];
       const by = pts[2 * q + 1] - pts[2 * i + 1];
       const lb = Math.sqrt(bx * bx + by * by);
       if (lb < DUPLICATE) continue; // handled when the loop reaches q
+      // Straight on (not doubling back), and within the offset of the chord between its neighbours.
       const cross = Math.abs(ax * by - ay * bx);
-      if (cross > COLLINEAR_SIN * la * lb) continue;
-      if (ax * bx + ay * by > 0) {
-        // Straight on: offset of the vertex from the chord between its neighbours.
-        const chord = Math.sqrt((ax + bx) * (ax + bx) + (ay + by) * (ay + by));
-        if (cross < COLLINEAR_OFFSET * chord) {
-          drop = i;
-          break;
-        }
-      } else if (cross < COLLINEAR_OFFSET * Math.max(la, lb)) {
-        // Doubling back on itself: a spike with no width.
+      if (cross > COLLINEAR_SIN * la * lb || ax * bx + ay * by <= 0) continue;
+      const chord = Math.sqrt((ax + bx) * (ax + bx) + (ay + by) * (ay + by));
+      if (cross < COLLINEAR_OFFSET * chord && cross <= 2 * cleanBudget) {
         drop = i;
         break;
       }
     }
     if (drop < 0) return pts;
+    cleanBudget -= earTwice(pts, drop, n) / 2;
     pts.splice(2 * drop, 2);
   }
 }
@@ -1024,6 +1037,33 @@ function simpleFaceArea(o: readonly number[], eps: number): number {
   return area;
 }
 
+/** The same inside-and-clearance test against the rings exactly as they were given, for footprints whose outline cleaning has moved (by up to a centimetre). */
+function fitsGiven(given: readonly (readonly number[])[], x: number, y: number, t: number): boolean {
+  let inside = false;
+  let best = Infinity;
+  for (const r of given) {
+    for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+      const ax = r[j];
+      const ay = r[j + 1];
+      const bx = r[i];
+      const by = r[i + 1];
+      if (ay > y !== by > y && x < ax + ((y - ay) / (by - ay)) * (bx - ax)) inside = !inside;
+      const ex = bx - ax;
+      const ey = by - ay;
+      const l2 = ex * ex + ey * ey;
+      let s = l2 > 0 ? ((x - ax) * ex + (y - ay) * ey) / l2 : 0;
+      if (s < 0) s = 0;
+      else if (s > 1) s = 1;
+      const px = x - ax - s * ex;
+      const py = y - ay - s * ey;
+      const d2 = px * px + py * py;
+      if (d2 < best) best = d2;
+    }
+  }
+  const clearance = Math.sqrt(best);
+  return (inside || clearance <= GIVEN_REACH) && clearance >= t - GIVEN_REACH;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The whole thing
 // ---------------------------------------------------------------------------------------------------------
@@ -1031,6 +1071,22 @@ function simpleFaceArea(o: readonly number[], eps: number): number {
 /** Straight skeleton of a simple polygon with optional holes, as hip-roof faces. Ring orientation of the inputs may be either way. Returns null when the footprint cannot be skeletonised reliably (it then gets a fallback roof), never a wrong or partial answer. */
 export function straightSkeleton(outer: readonly number[], holes?: readonly (readonly number[])[]): RoofSkeleton | null {
   // ---- clean the rings: outer counter-clockwise, courtyards clockwise ----
+  if (outer.length < 6 || outer.length % 2 !== 0) return fail('outer ring has fewer than three vertices');
+  // The footprint as given (courtyards of at least 1 m2 only): its area sets how much cleaning may change, and
+  // it is what the finished roof is checked against when cleaning has moved the outline.
+  const given: (readonly number[])[] = [outer];
+  let givenArea = Math.abs(signedArea(outer));
+  if (holes) {
+    for (const hole of holes) {
+      if (hole.length < 6 || hole.length % 2 !== 0) continue;
+      const size = Math.abs(signedArea(hole));
+      if (!(size >= MIN_HOLE_AREA)) continue;
+      given.push(hole);
+      givenArea -= size;
+    }
+  }
+  if (!(givenArea > MIN_AREA)) return fail('footprint encloses no area');
+  cleanBudget = CLEAN_SHARE * Math.max(0.05, 0.001 * givenArea);
   const first = cleanRing(outer);
   if (first === null) return fail('outer ring has fewer than three distinct vertices');
   let area = signedArea(first);
@@ -1040,16 +1096,15 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   }
   if (!(area > MIN_AREA)) return fail('outer ring encloses no area');
   const rings: number[][] = [first];
-  if (holes) {
-    for (const hole of holes) {
-      const ring = cleanRing(hole);
-      if (ring === null) continue;
-      const a = signedArea(ring);
-      if (!(Math.abs(a) >= MIN_HOLE_AREA)) continue;
-      if (a > 0) reverseRing(ring);
-      rings.push(ring);
-      area -= Math.abs(a);
-    }
+  let altered = first.length !== outer.length;
+  for (let h = 1; h < given.length; h += 1) {
+    const ring = cleanRing(given[h]);
+    if (ring === null) return fail('courtyard ring is degenerate');
+    const a = signedArea(ring);
+    if (a > 0) reverseRing(ring);
+    rings.push(ring);
+    area -= Math.abs(a);
+    if (ring.length !== given[h].length) altered = true;
   }
   if (!(area > MIN_AREA)) return fail('courtyards leave no area');
 
@@ -1222,6 +1277,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     faces.push({ outline, dist });
   }
   if (Math.abs(sum - area) > Math.max(AREA_TOL_ABS, AREA_TOL_REL * area)) return fail('faces do not tile the footprint');
+  if (altered && Math.abs(sum - givenArea) > GIVEN_SHARE * Math.max(0.05, 0.001 * givenArea)) return fail('cleaning changed the footprint area too much');
 
   // ---- every node lies inside the footprint, no higher than its clearance to the walls allows ----
   let m = 0;
@@ -1251,6 +1307,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     const clearance = Math.sqrt(best);
     if (!inside && clearance > CLEARANCE_TOL) return fail('skeleton node lies outside the footprint');
     if (clearance < nT[n] - CLEARANCE_TOL) return fail('skeleton node is higher than its clearance allows');
+    if (altered && !fitsGiven(given, x + ox, y + oy, nT[n])) return fail('cleaning moved the outline too far from a skeleton node');
     nodeOrder[m] = n;
     m += 1;
   }
