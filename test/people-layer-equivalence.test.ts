@@ -45,6 +45,7 @@ describe('PeopleLayer instance buffers match the pinned seed-7 digests when no v
         expect({ frames: r.frames, instances: r.instances }, `${p.name}: frame or instance count`).toEqual({ frames: p.frames, instances: p.instances });
         expect(r.digest, `${p.name}: PeopleLayer wrote different instance buffers for an unchanged simulation`).toBe(p.digest);
       }
-    });
+      // The peak group simulates five hours first: about a minute alone, several on a busy machine.
+    }, 900_000);
   }
 });
