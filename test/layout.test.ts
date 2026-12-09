@@ -9,6 +9,7 @@ import { WalkNet } from '../src/sim/city/walk-net.ts';
 import { CONFIG } from '../src/sim/config.ts';
 import { MeshBuilder, ribbonPolyline, rgb } from '../src/render/builder.ts';
 import { loadDiskLayout, loadProvenance } from './helpers/layout.ts';
+import { asEmitted } from './helpers/emitted.ts';
 
 describe('Venice OSM layout', async () => {
   const layout = await loadDiskLayout();
@@ -714,7 +715,7 @@ describe('Venice OSM layout', async () => {
     const b = new MeshBuilder();
     ribbonPolyline(b, [0, 0, 12, 0, 12, 8], 2.0, () => 1.5, rgb(0xffffff));
     const geom = b.build();
-    const nor = geom.getAttribute('normal');
+    const nor = asEmitted(geom).getAttribute('normal');
     expect(nor.count).toBeGreaterThanOrEqual(12);
     for (let i = 0; i < nor.count; i += 1) {
       expect(nor.getY(i)).toBeGreaterThan(0.99);

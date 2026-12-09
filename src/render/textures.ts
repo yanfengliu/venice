@@ -70,17 +70,21 @@ function makeDataTexture(data: Uint8Array, size: number, srgb: boolean): THREE.D
 function heightToNormal(height: Float32Array, size: number, strength: number): THREE.DataTexture {
   const out = new Uint8Array(size * size * 4);
   const mask = size - 1;
-  const hAt = (x: number, y: number): number => height[((y & mask) * size) + (x & mask)];
   for (let y = 0; y < size; y += 1) {
+    const rowT = ((y - 1) & mask) * size;
+    const rowM = y * size;
+    const rowB = ((y + 1) & mask) * size;
     for (let x = 0; x < size; x += 1) {
-      const tl = hAt(x - 1, y - 1);
-      const t = hAt(x, y - 1);
-      const tr = hAt(x + 1, y - 1);
-      const l = hAt(x - 1, y);
-      const r = hAt(x + 1, y);
-      const bl = hAt(x - 1, y + 1);
-      const b = hAt(x, y + 1);
-      const br = hAt(x + 1, y + 1);
+      const xl = (x - 1) & mask;
+      const xr = (x + 1) & mask;
+      const tl = height[rowT + xl];
+      const t = height[rowT + x];
+      const tr = height[rowT + xr];
+      const l = height[rowM + xl];
+      const r = height[rowM + xr];
+      const bl = height[rowB + xl];
+      const b = height[rowB + x];
+      const br = height[rowB + xr];
       const dX = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
       const dY = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
       let nx = -dX;
@@ -90,7 +94,7 @@ function heightToNormal(height: Float32Array, size: number, strength: number): T
       nx *= inv;
       ny *= inv;
       nz *= inv;
-      const idx = (y * size + x) * 4;
+      const idx = (rowM + x) * 4;
       out[idx] = clampByte((nx * 0.5 + 0.5) * 255);
       out[idx + 1] = clampByte((ny * 0.5 + 0.5) * 255);
       out[idx + 2] = clampByte((nz * 0.5 + 0.5) * 255);
@@ -807,23 +811,28 @@ export function leadDomeTextures(): PbrTextureSet {
     for (let px = 0; px < S; px += 1) {
       const u = px / S;
       const pat = tileFbm(u, v, 6, 809);
-      const seamU = Math.min((u * 16) % 1, 1 - ((u * 16) % 1));
-      const seamV = Math.min((v * 8) % 1, 1 - ((v * 8) % 1));
-      const rib = seamU < 0.07 ? 1.0 : 0.0;
-      const lap = seamV < 0.06 ? 1.0 : 0.0;
-      const tone = 178 + (pat - 0.5) * 32 + rib * 24 - lap * 18;
+      // 32 rolled seams run up the sheet and 12 laps cross it. Each is a soft ridge about a texel wide,
+      // so from a distance the roof reads as one grey skin and the seams only show close up
+      const seamU = Math.min((u * 32) % 1, 1 - ((u * 32) % 1));
+      const seamV = Math.min((v * 12) % 1, 1 - ((v * 12) % 1));
+      const rib = Math.max(0, 1 - seamU / 0.16);
+      const lap = Math.max(0, 1 - seamV / 0.09);
+      // Old lead sheet is a dull, chalky grey: pale where rain has washed its oxide down the
+      // sheet, a little darker under each lap, and nowhere shiny
+      const streak = tileNoise(u, v * 0.25, 64, 4, 811);
+      const tone = 170 + (pat - 0.5) * 26 + (streak - 0.5) * 22 + rib * 7 - lap * 5;
       const idx = (py * S + px) * 4;
-      albedo[idx] = clampByte(tone - 4);
-      albedo[idx + 1] = clampByte(tone + 4);
-      albedo[idx + 2] = clampByte(tone + 6);
+      albedo[idx] = clampByte(tone - 2);
+      albedo[idx + 1] = clampByte(tone + 1);
+      albedo[idx + 2] = clampByte(tone + 2);
       albedo[idx + 3] = 255;
-      const rg = 0.36 + (pat - 0.5) * 0.16 + lap * 0.18;
+      const rg = 0.72 + (pat - 0.5) * 0.16 + lap * 0.1;
       const rByte = clampByte(rg * 255);
       rough[idx] = rByte;
       rough[idx + 1] = rByte;
       rough[idx + 2] = rByte;
       rough[idx + 3] = 255;
-      height[py * S + px] = 0.45 + rib * 0.42 - lap * 0.15 + pat * 0.12;
+      height[py * S + px] = 0.45 + rib * 0.24 - lap * 0.04 + pat * 0.1;
     }
   }
 

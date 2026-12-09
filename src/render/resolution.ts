@@ -1,0 +1,326 @@
+// How many pixels the 3D view is drawn with.
+//
+// A high-density display has four times the pixels of a plain one, and this scene's cost is mostly per
+// pixel. Drawing every one of them at 5120x2880 took the frame rate to a quarter of what the same GPU gives
+// at 2560x1440. So the 3D view has its own pixel ratio, between 1 (one drawn pixel per CSS pixel) and the
+// display's own, and the governor here moves it in steps to keep the GPU inside a 60 Hz frame. The page and
+// its controls always stay at the display's full density; only the canvas is scaled up by the compositor.
+//
+// The governor is pure: it is fed frame costs and answers with a ratio, so its behaviour is tested without
+// a GPU (test/resolution.test.ts).
+
+/** The ratios the governor moves between, in drawn pixels per CSS pixel. */
+export const RATIO_STEPS: readonly number[] = [1, 1.25, 1.5, 1.75, 2];
+
+/** Most pixels the view starts with, before the first measurements: a 4K frame. */
+const START_PIXELS = 3840 * 2160;
+
+export interface GovernorOptions {
+  /** The display's own pixel ratio, already capped: the view is never drawn with more pixels than it shows. */
+  displayRatio: number;
+  /** The view's size in CSS pixels, to choose where to start. */
+  cssWidth: number;
+  cssHeight: number;
+  /** GPU time per frame above which a 60 Hz frame is at risk (ms). */
+  ceilingMs?: number;
+  /** A step up is taken only when the frame is predicted to cost less than this afterwards (ms). */
+  headroomMs?: number;
+}
+
+/** Frames judged together. */
+export const GOVERNOR_WINDOW = 24;
+/**
+ * Frames left unjudged after every change of ratio. The change resizes the canvas and every target drawn
+ * into, and on the owner's GPU the first two to four frames at a new ratio cost up to twice what the rest
+ * do (over San Marco, 20.6, 17.3, 14.9 and 16.8 ms before settling at 9.7): judged with them, a step up that
+ * fits was taken for one that failed, stepped back down and barred from being tried again.
+ */
+export const SETTLE_FRAMES = 6;
+/** Windows in a row that must show headroom before a step up. */
+const UP_HOLD_WINDOWS = 3;
+/** Windows after a step up within which a step back down counts as that step having failed. */
+const UP_TRIAL_WINDOWS = 2;
+/** After a failed step up, the cost at the lower step must fall to this fraction before the next try. */
+const RETRY_BELOW = 0.9;
+/** Share of a frame's cost taken to follow the pixel count before any measurement, and the least it can be. */
+const PRIOR_SHARE = 0.7;
+const MIN_SHARE = 0.1;
+/**
+ * How far outside 0..1 a measured share may fall and still be taken for noise, and clamped. Beyond that the windows
+ * either side of a change did not see the same scene (a spike, a view that changed) and the measurement is dropped.
+ * Clamped instead, a spike just before a step down read as a share of 1: every step up was then predicted to cost
+ * the full pixel ratio more, and the view stayed a step softer for as long as it was open (San Marco at 60x,
+ * 2026-12-09: 18.2 ms at 1.25 then 7.8 at 1 gave 2.4).
+ */
+const SHARE_SLACK = 0.25;
+/**
+ * A frame whose CPU work took longer than this (ms) kept the GPU waiting long enough to clock down, so its GPU time
+ * says nothing about the ratio, and it is not judged. On the owner's GPU (2026-12-09), 100 ms of main-thread work
+ * before each frame took San Marco from 8.5 to 17.5-18.6 ms of GPU time at an unchanged ratio, back to 8.5 on
+ * the first frame after; 50 ms inflated the first such frame only, 30 ms none.
+ */
+export const CPU_STALL_MS = 40;
+/** Without GPU timing: calm windows before trying a step up, to begin with and at most. */
+const PROBE_WINDOWS = 25;
+const PROBE_WINDOWS_MAX = 1600;
+
+/** The steps available on a display of the given pixel ratio, lowest first. */
+export function ratioSteps(displayRatio: number): number[] {
+  const top = Math.min(2, displayRatio > 0 ? displayRatio : 1);
+  const steps = RATIO_STEPS.filter((r) => r < top - 1e-3);
+  steps.push(top);
+  return steps;
+}
+
+function percentile(samples: readonly number[], q: number): number {
+  const sorted = [...samples].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+}
+
+export class ResolutionGovernor {
+  readonly steps: readonly number[];
+  private index: number;
+  private readonly ceilingMs: number;
+  private readonly headroomMs: number;
+  private readonly samples: number[] = [];
+  private calmWindows = 0;
+  /**
+   * How much of a frame's cost, at the ratio in use, follows the pixel count; the rest (shadow maps, the
+   * mirror, vertex work) costs the same at any ratio. It starts as a guess and is measured at every change
+   * of ratio, from the cost just before and just after.
+   */
+  private share = PRIOR_SHARE;
+  private learned = false;
+  private moved: { ratio: number; cost: number } | null = null;
+  /** The last step up: where from, what a frame cost there, and how many windows ago. */
+  private up: { index: number; cost: number; windowsAgo: number } | null = null;
+  /** A step up that failed: not to be tried again from `index` until a frame there costs less than `cost`. */
+  private block: { index: number; cost: number } | null = null;
+  /** Frames at the ratio in use still to be left unjudged: the view's first frames, and those after a change. */
+  private settling = SETTLE_FRAMES;
+  // Fallback (no GPU timing) state
+  private probeWindows = PROBE_WINDOWS;
+  private windowsSinceProbe = Number.POSITIVE_INFINITY;
+
+  constructor(options: GovernorOptions) {
+    this.steps = ratioSteps(options.displayRatio);
+    this.ceilingMs = options.ceilingMs ?? 14.5;
+    this.headroomMs = options.headroomMs ?? 12;
+    // Start at the highest step that draws no more than a 4K frame; measurements take it from there
+    const cssPixels = Math.max(1, options.cssWidth * options.cssHeight);
+    let start = this.steps.length - 1;
+    while (start > 0 && cssPixels * this.steps[start] * this.steps[start] > START_PIXELS) start -= 1;
+    this.index = start;
+  }
+
+  /** The ratio to draw at now. */
+  get ratio(): number {
+    return this.steps[this.index];
+  }
+
+  /** What a frame that costs `cost` now is expected to cost at another ratio. */
+  private predict(cost: number, toRatio: number): number {
+    const k = (toRatio / this.ratio) ** 2;
+    return cost * (1 - this.share + this.share * k);
+  }
+
+  private moveTo(index: number, costBefore: number): void {
+    this.moved = { ratio: this.ratio, cost: costBefore };
+    // Carry the share over to the new ratio until the next window measures it
+    const k = (this.steps[index] / this.ratio) ** 2;
+    this.share = (this.share * k) / (1 - this.share + this.share * k);
+    this.index = index;
+    this.samples.length = 0;
+    this.calmWindows = 0;
+    this.settling = SETTLE_FRAMES;
+  }
+
+  /**
+   * Feed the GPU time of one frame, the ratio it was drawn at and the time its CPU work took; returns the ratio to
+   * draw at from now on. Results arrive a few frames late, so a frame drawn before the last change is ignored, and
+   * so are the first few frames drawn after it, which pay for the resize, and any frame the CPU stalled
+   * (`CPU_STALL_MS`).
+   */
+  frame(gpuMs: number, atRatio: number, cpuMs = 0): number {
+    if (atRatio !== this.ratio || !(gpuMs >= 0) || cpuMs > CPU_STALL_MS) return this.ratio;
+    if (this.settling > 0) {
+      this.settling -= 1;
+      return this.ratio;
+    }
+    this.samples.push(gpuMs);
+    if (this.samples.length < GOVERNOR_WINDOW) return this.ratio;
+    // The slow frames decide: a mirror or shadow refresh every few frames must fit in a frame too
+    const cost = percentile(this.samples, 0.9);
+    this.samples.length = 0;
+    this.judge(cost);
+    return this.ratio;
+  }
+
+  private judge(cost: number): void {
+    const ratio = this.ratio;
+    if (this.moved) {
+      // First window since a change: the two costs either side of it say how much follows the pixels
+      const before = this.moved;
+      this.moved = null;
+      const perRatio2 = (before.cost - cost) / (before.ratio * before.ratio - ratio * ratio);
+      const share = (perRatio2 * ratio * ratio) / cost;
+      if (Number.isFinite(share) && share > -SHARE_SLACK && share < 1 + SHARE_SLACK) {
+        this.share = Math.min(1, Math.max(MIN_SHARE, share));
+        this.learned = true;
+      }
+    }
+    if (this.up) {
+      this.up.windowsAgo += 1;
+      // A step up that has held for a while was right: forget the failure that came before it
+      if (this.up.windowsAgo > UP_TRIAL_WINDOWS && this.index > this.up.index) {
+        if (this.block && this.block.index === this.up.index) this.block = null;
+        this.up = null;
+      }
+    }
+
+    if (cost > this.ceilingMs) {
+      // Too slow: go straight to the highest step predicted to fit. If the prediction was too hopeful,
+      // the next window steps down again.
+      let next = this.index;
+      while (next > 0) {
+        next -= 1;
+        if (this.predict(cost, this.steps[next]) <= this.ceilingMs) break;
+      }
+      if (next === this.index) {
+        this.calmWindows = 0;
+        return;
+      }
+      if (this.up && this.up.windowsAgo <= UP_TRIAL_WINDOWS && next <= this.up.index) {
+        // The step up just taken did not hold. Do not try it again until the scene is clearly lighter.
+        this.block = { index: this.up.index, cost: this.up.cost * RETRY_BELOW };
+      }
+      this.up = null;
+      this.moveTo(next, cost);
+      return;
+    }
+    if (this.index >= this.steps.length - 1) return;
+    const predicted = this.predict(cost, this.steps[this.index + 1]);
+    const blocked = this.block !== null && this.block.index === this.index && cost >= this.block.cost;
+    // Until a change of ratio has measured the share, the guess is tried out against the ceiling itself:
+    // one try, right or wrong, replaces the guess with a measurement
+    if (!blocked && predicted < (this.learned ? this.headroomMs : this.ceilingMs)) {
+      this.calmWindows += 1;
+      if (this.calmWindows >= UP_HOLD_WINDOWS) {
+        this.up = { index: this.index, cost, windowsAgo: 0 };
+        this.moveTo(this.index + 1, cost);
+      }
+    } else {
+      this.calmWindows = 0;
+    }
+  }
+
+  /**
+   * For a GPU that cannot time itself: feed the time between two frames and how much of it the CPU spent
+   * preparing the frame. All this can see is whether frames arrive late, so it steps down when they do and
+   * now and then tries a step up, waiting twice as long after each try that failed.
+   */
+  interval(intervalMs: number, cpuMs: number): number {
+    return this.judgeInterval(intervalMs, cpuMs);
+  }
+
+  private stepTo(index: number): void {
+    this.index = index;
+    this.samples.length = 0;
+    this.calmWindows = 0;
+  }
+
+  private judgeInterval(intervalMs: number, cpuMs: number): number {
+    // A frame that is late because the CPU was busy is not helped by drawing fewer pixels
+    if (!(intervalMs > 0) || cpuMs > intervalMs * 0.55) return this.ratio;
+    this.samples.push(intervalMs);
+    if (this.samples.length < GOVERNOR_WINDOW) return this.ratio;
+    const typical = percentile(this.samples, 0.5);
+    this.samples.length = 0;
+    this.windowsSinceProbe += 1;
+    // A try that has held was right: the next one need not wait as long
+    if (this.windowsSinceProbe === 4) this.probeWindows = PROBE_WINDOWS;
+    if (typical > 20) {
+      if (this.index > 0) {
+        if (this.windowsSinceProbe <= 3) this.probeWindows = Math.min(PROBE_WINDOWS_MAX, this.probeWindows * 2);
+        this.windowsSinceProbe = Number.POSITIVE_INFINITY;
+        this.stepTo(this.index - 1);
+      }
+      this.calmWindows = 0;
+    } else if (typical <= 17.5 && this.index < this.steps.length - 1) {
+      this.calmWindows += 1;
+      if (this.calmWindows >= this.probeWindows) {
+        this.stepTo(this.index + 1);
+        this.windowsSinceProbe = 0;
+      }
+    } else {
+      this.calmWindows = 0;
+    }
+    return this.ratio;
+  }
+}
+
+/**
+ * Times whole frames on the GPU with timer queries. Results come back a few frames later, each with the
+ * tag it was started with and the CPU time it was ended with. `supported` is false where the browser does not
+ * offer the queries.
+ */
+export class GpuFrameTimer {
+  readonly supported: boolean;
+  private readonly gl: WebGL2RenderingContext;
+  private readonly ext: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null;
+  private readonly pending: { query: WebGLQuery; tag: number; cpuMs: number }[] = [];
+  private open: WebGLQuery | null = null;
+  private openTag = 0;
+
+  constructor(gl: WebGL2RenderingContext) {
+    this.gl = gl;
+    this.ext = typeof gl.createQuery === 'function' ? gl.getExtension('EXT_disjoint_timer_query_webgl2') : null;
+    this.supported = this.ext !== null;
+  }
+
+  /** Start timing a frame. Skipped while too many earlier results are still outstanding. */
+  begin(tag: number): void {
+    if (!this.ext || this.open || this.pending.length >= 8) return;
+    const query = this.gl.createQuery();
+    if (!query) return;
+    this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, query);
+    this.open = query;
+    this.openTag = tag;
+  }
+
+  /** Stop timing the frame, noting how long its CPU work took (ms). */
+  end(cpuMs = 0): void {
+    if (!this.ext || !this.open) return;
+    this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+    this.pending.push({ query: this.open, tag: this.openTag, cpuMs });
+    this.open = null;
+  }
+
+  /** Hands every finished measurement to `sink` as (GPU milliseconds, tag, CPU milliseconds). */
+  poll(sink: (gpuMs: number, tag: number, cpuMs: number) => void): void {
+    if (!this.ext || this.pending.length === 0) return;
+    const gl = this.gl;
+    // After a disjoint event (the GPU was reset or throttled) the outstanding times mean nothing
+    if (gl.getParameter(this.ext.GPU_DISJOINT_EXT)) {
+      for (const p of this.pending) gl.deleteQuery(p.query);
+      this.pending.length = 0;
+      return;
+    }
+    while (this.pending.length > 0) {
+      const first = this.pending[0];
+      if (!gl.getQueryParameter(first.query, gl.QUERY_RESULT_AVAILABLE)) break;
+      const ns = gl.getQueryParameter(first.query, gl.QUERY_RESULT) as number;
+      gl.deleteQuery(first.query);
+      this.pending.shift();
+      sink(ns / 1e6, first.tag, first.cpuMs);
+    }
+  }
+
+  dispose(): void {
+    if (this.open && this.ext) this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+    if (this.open) this.gl.deleteQuery(this.open);
+    for (const p of this.pending) this.gl.deleteQuery(p.query);
+    this.pending.length = 0;
+    this.open = null;
+  }
+}

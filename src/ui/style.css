@@ -73,6 +73,18 @@ html, body {
   color: #d6e0e6;
 }
 
+/* Start-up failed: the bar goes and the reason stands in its place, in the warning tone */
+#loading.is-failed .loading-bar {
+  display: none;
+}
+
+#loading.is-failed #loading-text {
+  margin-top: 14px;
+  color: #f0b48f;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .hud-top {
   position: fixed;
   top: 12px;

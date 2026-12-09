@@ -53,7 +53,9 @@ try {
   });
   const width = 1920;
   const height = 1080;
-  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  // Device pixel ratio 2, as on the owner's displays: clicks and picking are in CSS pixels while the 3D view
+  // is drawn at its own, changing, pixel ratio, and the two must not be confused
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push(`console: ${m.text()}`);
   });
@@ -101,8 +103,14 @@ try {
   );
   await check(
     'opens as living Venice with rendered boats and crowds moving on first frame',
-    motion.dt > 0.5 && motion.boatsMoved >= 15 && motion.peopleMoved >= 100 && motion.rendered.vessels >= 50 && motion.rendered.people >= 500,
-    `${motion.boatsMoved} boats (${motion.rendered.vessels} drawn) & ${motion.peopleMoved}/${motion.totalPeople} people (${motion.rendered.people} drawn) in ${motion.dt.toFixed(1)} s`,
+    // People are drawn only where the camera can see them: the opening view shows a few hundred of the crowd
+    motion.dt > 0.5 &&
+      motion.boatsMoved >= 15 &&
+      motion.peopleMoved >= 100 &&
+      motion.rendered.vessels >= 50 &&
+      motion.rendered.people >= 200 &&
+      motion.rendered.people + motion.rendered.crowd.culled >= 500,
+    `${motion.boatsMoved} boats (${motion.rendered.vessels} drawn) & ${motion.peopleMoved}/${motion.totalPeople} people (${motion.rendered.people} drawn, ${motion.rendered.crowd.culled} out of view) in ${motion.dt.toFixed(1)} s`,
   );
 
   // Speed, Pause, Keyboard [ and ]
@@ -176,6 +184,29 @@ try {
   const rialtoPresetActive = await page.isVisible('[data-preset="rialto"].is-active');
   await check('number key 3 moves to Rialto preset', rialtoPresetActive);
 
+  // The crowd is posed and drawn only where the camera can see it: a close view leaves most of it out, the
+  // overview nearly none, and between them everybody on foot is accounted for
+  await page.waitForTimeout(200);
+  const crowdNear = await page.evaluate(() => window.__venice.renderedInstances());
+  await page.keyboard.press('Digit1');
+  await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
+  await page.waitForTimeout(200);
+  const crowdWide = await page.evaluate(() => window.__venice.renderedInstances());
+  const onFootNear = crowdNear.people + crowdNear.crowd.culled;
+  const onFootWide = crowdWide.people + crowdWide.crowd.culled;
+  await check(
+    'draws only the people the camera can see',
+    crowdNear.people >= 20 &&
+      crowdNear.crowd.culled > crowdNear.people &&
+      crowdNear.crowd.solved > 0 &&
+      crowdWide.people > crowdNear.people * 2 &&
+      crowdWide.crowd.culled < crowdWide.people * 0.25 &&
+      crowdNear.crowd.solved + crowdNear.crowd.cheap === crowdNear.people &&
+      crowdWide.crowd.solved + crowdWide.crowd.cheap === crowdWide.people &&
+      Math.abs(onFootNear - onFootWide) <= 0.1 * onFootWide,
+    `Rialto: ${crowdNear.people} drawn (${crowdNear.crowd.solved} in full), ${crowdNear.crowd.culled} out of view; overview: ${crowdWide.people} drawn, ${crowdWide.crowd.culled} out of view`,
+  );
+
   // Operations interventions: Acqua Alta + Lower MOSE -> visibly floods Piazza San Marco & deploys passerelle (F14)!
   // First sample dry Piazza San Marco center paving color from actual rendered screenshot at 11:30 clear
   await page.click('[data-preset="san-marco"]');
@@ -213,7 +244,8 @@ try {
   };
   // Piazza San Marco open stone basin center (45.4342, 12.3385 -> local ~468.5, -367.2)
   const smDryScreen = await page.evaluate(() => window.__venice.screenOfPoint(468.5, -367.2, 0.85));
-  const dryBuf = await page.screenshot();
+  // One image pixel per CSS pixel, whatever the device pixel ratio: the patch is looked up in CSS pixels
+  const dryBuf = await page.screenshot({ scale: 'css' });
   const dryRgb = smDryScreen?.onScreen ? await samplePatchRgb(dryBuf, smDryScreen.sx, smDryScreen.sy) : null;
 
   // Jump to rising morning spring tide (06:45), set Acqua Alta + MOSE lowered, advance to 09:15 peak surge (> +120 cm)
@@ -226,7 +258,7 @@ try {
   await page.waitForTimeout(400);
   const floodState = await page.evaluate(() => JSON.parse(window.render_game_to_text()));
   const smFloodScreen = await page.evaluate((h) => window.__venice.screenOfPoint(468.5, -367.2, h), floodState.tideCm / 100);
-  const floodBuf = await page.screenshot();
+  const floodBuf = await page.screenshot({ scale: 'css' });
   const floodRgb = smFloodScreen?.onScreen ? await samplePatchRgb(floodBuf, smFloodScreen.sx, smFloodScreen.sy) : null;
   const floodPixelDelta =
     dryRgb && floodRgb ? Math.hypot(floodRgb.r - dryRgb.r, floodRgb.g - dryRgb.g, floodRgb.b - dryRgb.b) : 0;
@@ -366,6 +398,53 @@ try {
   const hiddenOk = !(await page.isVisible('#hud-top')) && !(await page.isVisible('.map-panel')) && (await page.isVisible('#hud-credit'));
   await check('H hides HUD panels while keeping ODbL credit visible', hiddenOk);
   await page.keyboard.press('KeyH');
+
+  // A start-up that fails must say so on the loading card, whichever step fails: a card left standing on its
+  // last progress line looks like a slow load. Each case opens the page afresh with one step made to fail from
+  // outside (a start-up mark that throws, or an asset that never arrives) and reads the card.
+  const FAILED_STARTS = [
+    { name: 'the staged world build', mark: 'venice:static-world', says: /^Venice could not start: .*injected start-up failure/ },
+    { name: 'the last step before the card lifts', mark: 'venice:warm', says: /^Venice could not start: .*injected start-up failure/ },
+    { name: 'the arrival of an asset', abort: '**/data/buildings-e.json', says: /^Failed to load Venice assets: \S/ },
+  ];
+  for (const failure of FAILED_STARTS) {
+    // Its own page: the errors it logs are the point of the case, not failures of the gate
+    const failing = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
+    if (failure.mark) {
+      await failing.addInitScript((name) => {
+        const real = performance.mark.bind(performance);
+        performance.mark = (markName, ...rest) => {
+          if (markName === name) throw new Error('injected start-up failure');
+          return real(markName, ...rest);
+        };
+      }, failure.mark);
+    }
+    if (failure.abort) await failing.route(failure.abort, (route) => route.abort());
+    await failing.goto(`http://127.0.0.1:${port}/?t=11:30&view=san-marco`);
+    const card = await failing
+      .waitForFunction(() => document.querySelector('#loading')?.classList.contains('is-failed') === true, null, { timeout: 120_000 })
+      .then(() =>
+        failing.evaluate(() => {
+          const text = document.querySelector('#loading-text');
+          const box = text.getBoundingClientRect();
+          return {
+            text: text.textContent ?? '',
+            // On screen and readable: the card is up, and the line with the reason has a size inside the window
+            shown: getComputedStyle(document.querySelector('#loading')).display !== 'none',
+            readable: box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= window.innerHeight,
+            ready: window.__venice?.ready === true,
+          };
+        }),
+      )
+      .catch(() => null);
+    await check(
+      `a start-up that fails at ${failure.name} says so on the loading card`,
+      card !== null && card.shown && card.readable && !card.ready && failure.says.test(card.text),
+      card ? `"${card.text.slice(0, 90)}"` : 'the card never said that start-up had failed',
+    );
+    await failing.screenshot({ path: join(outDir, `failed-start-${failure.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}.png`) });
+    await failing.close();
+  }
 
   writeFileSync(join(outDir, 'controls-report.json'), `${JSON.stringify({ gpu, passed: results.filter((r) => r.ok).length, total: results.length, errors, results }, null, 2)}\n`);
   console.log(`controls: ${results.filter((r) => r.ok).length}/${results.length} passed`);

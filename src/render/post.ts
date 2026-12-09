@@ -8,6 +8,7 @@
 // 4. Final composite pass with 5-tap subpixel FXAA, official Three.js AgXToneMapping and sRGB output.
 
 import * as THREE from 'three';
+import { compileAhead } from './compile.ts';
 
 const FULLSCREEN_VERT = /* glsl */ `
   varying vec2 vUv;
@@ -206,6 +207,9 @@ const COMPOSITE_FRAG = /* glsl */ `
     return dot(c, vec3(0.299, 0.587, 0.114));
   }
 
+  const float LOOK_CONTRAST = 0.32;
+  const float LOOK_SATURATION = 1.2;
+
   void main() {
     // Fast edge-directed FXAA luma smoothing (keeps mullions, bridge rails & cornices razor-clean without MSAA)
     vec3 rgbM = texture2D(uSceneTex, vUv).rgb;
@@ -252,6 +256,14 @@ const COMPOSITE_FRAG = /* glsl */ `
 
     gl_FragColor = vec4(max(color, vec3(0.0)), 1.0);
     #include <tonemapping_fragment>
+    // AgX keeps highlights from clipping but on its own renders midday flat and greyish. This is
+    // the usual companion look: an S-curve that steepens the mid tones and leaves black and white
+    // where they are, and fuller colour. Both are applied to display-encoded values.
+    vec3 graded = pow(clamp(gl_FragColor.rgb, 0.0, 1.0), vec3(1.0 / 2.2));
+    graded = mix(graded, graded * graded * (3.0 - 2.0 * graded), LOOK_CONTRAST);
+    float gradedLuma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
+    graded = clamp(gradedLuma + (graded - gradedLuma) * LOOK_SATURATION, 0.0, 1.0);
+    gl_FragColor.rgb = pow(graded, vec3(2.2));
     #include <colorspace_fragment>
   }
 `;
@@ -512,6 +524,40 @@ export class PostPipeline {
     triangles += renderer.info.render.triangles;
 
     return { calls, triangles };
+  }
+
+  /**
+   * Starts compiling every program a frame needs (the scene's, for the target the scene is drawn into, and this
+   * pipeline's own) and resolves when the GPU has them all. Nothing is drawn and nothing waits: the compiles run
+   * on the GPU's own threads, so the caller can carry on with other start-up work meanwhile.
+   * The water's mirror draws the scene with a clipping plane, which needs programs of its own: the water
+   * compiles those (water.ts), and the wait here covers only the programs built here (compile.ts says why).
+   */
+  compileAsync(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera): Promise<void> {
+    const prevTarget = renderer.getRenderTarget();
+    const prevMaterial = this.quadMesh.material;
+    return compileAhead(renderer, () => {
+      try {
+        // A program is built for the target it draws into: only the screen gets tone mapping and sRGB encoding
+        renderer.setRenderTarget(this.sceneRT);
+        renderer.compile(scene, camera);
+        const passes: [THREE.ShaderMaterial, THREE.WebGLRenderTarget | null][] = [
+          [this.aoMat, this.aoRT],
+          [this.aoBlurMat, this.aoBlurRT],
+          [this.bloomExtractMat, this.bloomA],
+          [this.bloomBlurMat, this.bloomB],
+          [this.compositeMat, null],
+        ];
+        for (const [material, target] of passes) {
+          this.quadMesh.material = material;
+          renderer.setRenderTarget(target);
+          renderer.compile(this.quadScene, this.quadCam);
+        }
+      } finally {
+        this.quadMesh.material = prevMaterial;
+        renderer.setRenderTarget(prevTarget);
+      }
+    });
   }
 
   dispose(): void {

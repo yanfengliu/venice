@@ -2,7 +2,7 @@
 // order-independent per-edge pedestrian density tracking, shared bridge/passerelle elevations
 // and Acqua Alta flooding speed/cost penalties.
 
-import { bridgeArchOffset } from '../../shared/geo.ts';
+import { bridgeArchOffset, hypot2 } from '../../shared/geo.ts';
 import type { StreetEdge, Streets } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import { crowdSpeedFactor } from '../behaviour/crowd.ts';
@@ -16,6 +16,9 @@ export interface WalkAdjEdge {
 
 /** Raised timber passerelle walkway elevation (must match src/render/static/ground.ts DECK_H). */
 export const PASSERELLE_DECK_M = 1.48;
+
+/** Returned by `WalkNet.findPathDeferred` for a route whose search has been put off (compare by identity). */
+export const DEFERRED_PATH = Object.freeze([]) as unknown as number[];
 
 export class WalkNet {
   readonly streets: Streets;
@@ -36,7 +39,23 @@ export class WalkNet {
   private readonly nodeSurfaceZ: Float32Array;
   /** Sorted unique street flood thresholds (`edge.elevation + 0.04`) for exact threshold-regime cache keying (F17). */
   private readonly floodThresholds: Float64Array;
-  private readonly routeCache = new Map<string, number[] | null>();
+  /** Lowest exact flood threshold (`edge.elevation + 0.04`) of any non-bridge edge; at or below it no edge is flooded
+   *  (-Infinity when a threshold is not a number, so nothing is ever assumed dry). */
+  readonly minFloodThresholdM: number;
+  /** Route cache keyed by `((tideRegime * 2 + passBit) * nodeCount + start) * nodeCount + end` (one key per query). */
+  private readonly routeCache = new Map<number, number[] | null>();
+  /** Flat copies of `adj` (same per-node order), node coordinates and per-edge flood data, so A* reads typed arrays only. */
+  private readonly adjStart: Int32Array;
+  private readonly adjTo: Int32Array;
+  private readonly adjEdge: Int32Array;
+  private readonly adjLen: Float64Array;
+  private readonly nodeX: Float64Array;
+  private readonly nodeY: Float64Array;
+  /** `edge.elevation + 0.04`, or +Infinity for bridges (which never flood). */
+  private readonly edgeFloodThr: Float64Array;
+  private readonly edgePasserella: Uint8Array;
+  /** True when every edge length is a number >= 0 and every node coordinate is finite, so no A* priority is NaN. */
+  private readonly orderedCosts: boolean;
   /** Zero-allocation stamped A* scratch buffers reused across findPath calls (R22). */
   private readonly aStarDist: Float64Array;
   private readonly aStarPrevNode: Int32Array;
@@ -59,6 +78,51 @@ export class WalkNet {
     });
     this.floodThresholds = Float64Array.from([...threshSet].sort((a, b) => a - b));
     this.adj = adj;
+    const edgeCount = streets.edges.length;
+    this.edgeFloodThr = new Float64Array(edgeCount);
+    this.edgePasserella = new Uint8Array(edgeCount);
+    let minThr = Infinity;
+    for (let ei = 0; ei < edgeCount; ei += 1) {
+      const edge = streets.edges[ei];
+      this.edgePasserella[ei] = edge.passerella ? 1 : 0;
+      if (edge.kind === 'bridge') {
+        this.edgeFloodThr[ei] = Infinity;
+        continue;
+      }
+      const thr = edge.elevation + 0.04;
+      this.edgeFloodThr[ei] = thr;
+      if (thr < minThr) minThr = thr;
+      else if (!(thr >= minThr)) minThr = -Infinity;
+    }
+    this.minFloodThresholdM = minThr;
+    this.adjStart = new Int32Array(this.nodeCount + 1);
+    this.adjTo = new Int32Array(edgeCount * 2);
+    this.adjEdge = new Int32Array(edgeCount * 2);
+    this.adjLen = new Float64Array(edgeCount * 2);
+    let adjCursor = 0;
+    for (let ni = 0; ni < this.nodeCount; ni += 1) {
+      this.adjStart[ni] = adjCursor;
+      const list = adj[ni];
+      for (let k = 0; k < list.length; k += 1) {
+        this.adjTo[adjCursor] = list[k].to;
+        this.adjEdge[adjCursor] = list[k].edgeIdx;
+        this.adjLen[adjCursor] = list[k].edge.length;
+        adjCursor += 1;
+      }
+    }
+    this.adjStart[this.nodeCount] = adjCursor;
+    this.nodeX = new Float64Array(this.nodeCount);
+    this.nodeY = new Float64Array(this.nodeCount);
+    let ordered = true;
+    for (let ni = 0; ni < this.nodeCount; ni += 1) {
+      this.nodeX[ni] = streets.nodes[ni * 3];
+      this.nodeY[ni] = streets.nodes[ni * 3 + 1];
+      if (!Number.isFinite(this.nodeX[ni]) || !Number.isFinite(this.nodeY[ni])) ordered = false;
+    }
+    for (let k = 0; k < adjCursor; k += 1) {
+      if (!(this.adjLen[k] >= 0)) ordered = false;
+    }
+    this.orderedCosts = ordered;
     this.edgeOccupancy = new Int32Array(streets.edges.length);
     this.aStarDist = new Float64Array(this.nodeCount);
     this.aStarPrevNode = new Int32Array(this.nodeCount);
@@ -324,7 +388,7 @@ export class WalkNet {
   }
 
   /** Fast complete A* path returning sequence of edge indices from startNode to endNode (or null if disconnected).
-   *  Cache key includes discretized 10 cm tide band and passerelle state so Acqua Alta costs never go stale. */
+   *  Cache key includes the exact flood-threshold regime and passerelle state so Acqua Alta costs never go stale. */
   findPath(
     startNode: number,
     endNode: number,
@@ -349,10 +413,58 @@ export class WalkNet {
       tideRegime = lo + 1;
     }
     const passBit = tideRegime > 0 && passerelleDeployed ? 1 : 0;
-    const cacheKey = `${tideRegime}:${passBit}:${startNode}:${endNode}`;
+    const cacheKey = ((tideRegime * 2 + passBit) * this.nodeCount + startNode) * this.nodeCount + endNode;
+    const cached = this.routeCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (cached !== DEFERRED_PATH) return cached;
+      // A slot reserved by `findPathDeferred`: run the search it stands for and keep the result in that slot.
+      const resolved = this.searchPath(startNode, endNode, false, lagoonLevelM, passerelleDeployed);
+      this.routeCache.set(cacheKey, resolved);
+      return resolved;
+    }
+
+    const path = this.searchPath(startNode, endNode, tideRegime > 0, lagoonLevelM, passerelleDeployed);
+    if (this.routeCache.size > 6000) this.routeCache.clear();
+    this.routeCache.set(cacheKey, path);
+    return path;
+  }
+
+  /** Same cache effect as `findPath(startNode, endNode)` without flood avoidance (tide regime 0), but when the route
+   *  is not cached the search is put off: the cache slot is reserved at the moment `findPath` would have stored its
+   *  result (same size, same clearing) and `DEFERRED_PATH` comes back. In that regime the search depends on nothing
+   *  but the two nodes, so running it later (`resolveDeferredPath`, or the next `findPath` for the pair) gives the
+   *  identical path; a caller that never needs the route never pays for the search. */
+  findPathDeferred(startNode: number, endNode: number): number[] | null {
+    if (startNode === endNode) return [];
+    if (!this.sameIsland(startNode, endNode)) return null;
+    const cacheKey = startNode * this.nodeCount + endNode;
     const cached = this.routeCache.get(cacheKey);
     if (cached !== undefined) return cached;
+    if (this.routeCache.size > 6000) this.routeCache.clear();
+    this.routeCache.set(cacheKey, DEFERRED_PATH);
+    return DEFERRED_PATH;
+  }
 
+  /** Run the search that a `DEFERRED_PATH` from `findPathDeferred(startNode, endNode)` stands for. The reserved slot
+   *  is filled only while it is still reserved: after a cache clear the entry must stay absent, as it would have. */
+  resolveDeferredPath(startNode: number, endNode: number): number[] | null {
+    const cacheKey = startNode * this.nodeCount + endNode;
+    const cached = this.routeCache.get(cacheKey);
+    if (cached !== undefined && cached !== DEFERRED_PATH) return cached;
+    const path = this.searchPath(startNode, endNode, false, 0, false);
+    if (cached === DEFERRED_PATH) this.routeCache.set(cacheKey, path);
+    return path;
+  }
+
+  /** The A* search itself. Pop order decides which of several equal-cost routes is returned, so the heap does the
+   *  same comparisons in the same order as a plain swap-based binary heap would; only the bookkeeping is cheaper. */
+  private searchPath(
+    startNode: number,
+    endNode: number,
+    floodCosts: boolean,
+    lagoonLevelM: number,
+    passerelleDeployed: boolean,
+  ): number[] | null {
     const n = this.nodeCount;
     this.aStarStamp += 1;
     if (this.aStarStamp >= 0x7fffffff) {
@@ -368,10 +480,18 @@ export class WalkNet {
     const closed = this.aStarClosedStamp;
     let heapN = this.aStarHeapN;
     let heapF = this.aStarHeapF;
+    const adjStart = this.adjStart;
+    const adjTo = this.adjTo;
+    const adjEdge = this.adjEdge;
+    const adjLen = this.adjLen;
+    const nodeX = this.nodeX;
+    const nodeY = this.nodeY;
+    const floodThr = this.edgeFloodThr;
+    const passerella = this.edgePasserella;
+    const ordered = this.orderedCosts;
 
-    const nodes = this.streets.nodes;
-    const endX = nodes[endNode * 3];
-    const endY = nodes[endNode * 3 + 1];
+    const endX = nodeX[endNode];
+    const endY = nodeY[endNode];
 
     seen[startNode] = stamp;
     dist[startNode] = 0;
@@ -387,37 +507,59 @@ export class WalkNet {
       const u = heapN[0];
       heapLen -= 1;
       if (heapLen > 0) {
-        heapN[0] = heapN[heapLen];
-        heapF[0] = heapF[heapLen];
+        // Sift the last entry down from the root, moving children up into the gap instead of swapping.
+        const moveN = heapN[heapLen];
+        const moveF = heapF[heapLen];
         let i = 0;
-        for (;;) {
-          let best = i;
-          const l = (i << 1) + 1;
-          const r = l + 1;
-          if (l < heapLen && heapF[l] < heapF[best]) best = l;
-          if (r < heapLen && heapF[r] < heapF[best]) best = r;
-          if (best === i) break;
-          const tn = heapN[i];
-          heapN[i] = heapN[best];
-          heapN[best] = tn;
-          const tf = heapF[i];
-          heapF[i] = heapF[best];
-          heapF[best] = tf;
-          i = best;
+        if (ordered) {
+          // No NaN priorities: "left if smaller than the moving entry, then right if smaller still" picks the same
+          // slot as "the smaller child (right only when strictly smaller), if it beats the moving entry". Choosing
+          // the child by arithmetic keeps the one coin-flip comparison per level out of the branch predictor.
+          let l = 1;
+          while (l < heapLen) {
+            const c = l + (+(l + 1 < heapLen) & +(heapF[l + 1] < heapF[l]));
+            const fc = heapF[c];
+            if (!(fc < moveF)) break;
+            heapN[i] = heapN[c];
+            heapF[i] = fc;
+            i = c;
+            l = (c << 1) + 1;
+          }
+        } else {
+          for (;;) {
+            const l = (i << 1) + 1;
+            if (l >= heapLen) break;
+            let best = i;
+            let bestF = moveF;
+            const fl = heapF[l];
+            if (fl < bestF) {
+              best = l;
+              bestF = fl;
+            }
+            const r = l + 1;
+            if (r < heapLen && heapF[r] < bestF) best = r;
+            if (best === i) break;
+            heapN[i] = heapN[best];
+            heapF[i] = heapF[best];
+            i = best;
+          }
         }
+        heapN[i] = moveN;
+        heapF[i] = moveF;
       }
       if (closed[u] === stamp) continue;
       closed[u] = stamp;
       expanded += 1;
       if (u === endNode) break;
       const du = dist[u];
-      const adjU = this.adj[u];
-      for (let ai = 0; ai < adjU.length; ai += 1) {
-        const a = adjU[ai];
-        const to = a.to;
+      const kEnd = adjStart[u + 1];
+      for (let k = adjStart[u]; k < kEnd; k += 1) {
+        const to = adjTo[k];
         if (closed[to] === stamp) continue;
-        let cost = a.edge.length;
-        if (tideRegime > 0 && this.isEdgeUnprotectedFlood(a.edgeIdx, lagoonLevelM, passerelleDeployed)) {
+        const edgeIdx = adjEdge[k];
+        let cost = adjLen[k];
+        // Unprotected standing water (see `isEdgeUnprotectedFlood`; bridges carry an infinite threshold).
+        if (floodCosts && !(lagoonLevelM <= floodThr[edgeIdx]) && !(passerelleDeployed && passerella[edgeIdx] === 1)) {
           cost *= 2.8;
         }
         const nd = du + cost;
@@ -425,8 +567,8 @@ export class WalkNet {
           seen[to] = stamp;
           dist[to] = nd;
           prevNode[to] = u;
-          prevEdge[to] = a.edgeIdx;
-          const h = Math.hypot(nodes[to * 3] - endX, nodes[to * 3 + 1] - endY);
+          prevEdge[to] = edgeIdx;
+          const f = nd + hypot2(nodeX[to] - endX, nodeY[to] - endY);
           if (heapLen >= heapN.length) {
             const nextN = new Int32Array(heapN.length * 2);
             nextN.set(heapN);
@@ -435,21 +577,19 @@ export class WalkNet {
             heapN = this.aStarHeapN = nextN;
             heapF = this.aStarHeapF = nextF;
           }
+          // Sift up, moving parents down into the gap instead of swapping.
           let i = heapLen;
           heapLen += 1;
-          heapN[i] = to;
-          heapF[i] = nd + h;
           while (i > 0) {
             const p = (i - 1) >> 1;
-            if (heapF[p] <= heapF[i]) break;
-            const tn = heapN[p];
-            heapN[p] = heapN[i];
-            heapN[i] = tn;
-            const tf = heapF[p];
-            heapF[p] = heapF[i];
-            heapF[i] = tf;
+            const fp = heapF[p];
+            if (fp <= f) break;
+            heapN[i] = heapN[p];
+            heapF[i] = fp;
             i = p;
           }
+          heapN[i] = to;
+          heapF[i] = f;
         }
       }
     }
@@ -464,9 +604,6 @@ export class WalkNet {
       }
       path.reverse();
     }
-
-    if (this.routeCache.size > 6000) this.routeCache.clear();
-    this.routeCache.set(cacheKey, path);
     return path;
   }
 

@@ -297,7 +297,7 @@ attribute float slot;${animatedGait ? '\nattribute vec2 aStride;' : ''}`,
 }
 
 /** Fast GPU-skinned instanced Lambert material driven by the 57x256 RGBAFloat CC0 humanoid motion atlas.
- *  Chains cleanly with 3-cascade CSM in stage.ts and falls back gracefully when motionTex is null. */
+ *  Falls back gracefully when motionTex is null. */
 export function skinnedCrowdMaterial(
   paintedSlot: number | undefined,
   motionTex: THREE.DataTexture | null,

@@ -22,6 +22,76 @@ const LANDMARK_ANCHORS: { id: LandmarkId; pos: Vec2; radius: number; match?: Reg
   { id: 'arsenale', pos: p(45.43480, 12.35020), radius: 60, match: /arsenale/i, height: 15, roof: 'pitched', kind: 'warehouse', name: 'Arsenale di Venezia' },
 ];
 
+/** Top of the capital of a monumental column, above the paving (m); the figure stands on it. */
+const COLUMN_HEIGHT_M = 14.5;
+
+/**
+ * Cupolas as the map marks them. Mappers draw a dome as a building part with `roof:shape=dome`. A part under
+ * this radius is a lantern, a chapel's cap or the crown of a bell tower, which does not make the church under
+ * it a domed church (the widest of those in the city is 3.7 m, the narrowest real dome 4.0 m).
+ */
+const CUPOLA_MIN_RADIUS_M = 3.8;
+/** A cupola is kept only where it stands at least this far inside the simplified footprint, and no wider than that. */
+const CUPOLA_MIN_CLEAR_M = 2.5;
+/** Domed churches whose dome nobody has drawn as a part on the map yet. */
+const DOMED_BY_NAME = /zitelle|san salvador|san zaccaria|santa maria assunta|miracoli/i;
+
+interface Cupola {
+  x: number;
+  y: number;
+  r: number;
+}
+
+function mappedCupolas(osm: OsmData): Cupola[] {
+  const out: Cupola[] = [];
+  for (const w of osm.ways.values()) {
+    const tags = w.tags;
+    if (!tags || tags['roof:shape'] !== 'dome' || !tags['building:part'] || tags['building:part'] === 'no') continue;
+    const ring = osm.wayRing(w);
+    if (!ring) continue;
+    const r = Math.sqrt(Math.abs(ringArea(ring)) / Math.PI);
+    if (r < CUPOLA_MIN_RADIUS_M) continue;
+    const [x, y] = ringCentroid(ring);
+    out.push({ x, y, r });
+  }
+  // A dome mapped as several parts (its drum, its shell) is one dome: the widest part stands for all that
+  // have their centre inside it. Sorted first, so the result does not depend on the order of the extract.
+  out.sort((a, b) => b.r - a.r || a.x - b.x || a.y - b.y);
+  const kept: Cupola[] = [];
+  for (const c of out) {
+    if (!kept.some((k) => Math.hypot(c.x - k.x, c.y - k.y) < k.r)) kept.push(c);
+  }
+  return kept.sort((a, b) => a.x - b.x || a.y - b.y);
+}
+
+/**
+ * The mapped cupolas standing on a footprint, as flat [x, y, radius, ...]: each where the map puts it, its
+ * radius held to its clearance from the nearest wall so that it is drawn wholly on the building.
+ */
+function cupolasOn(cupolas: readonly Cupola[], outer: readonly number[], holes: readonly number[][]): number[] {
+  const clearance = (x: number, y: number, ring: readonly number[]): number => {
+    let best = Infinity;
+    for (let i = 0; i < ring.length; i += 2) {
+      const j = (i + 2) % ring.length;
+      best = Math.min(best, pointToSegDist(x, y, ring[i], ring[i + 1], ring[j], ring[j + 1]));
+    }
+    return best;
+  };
+  const out: number[] = [];
+  for (const c of cupolas) {
+    if (!pointInFlatRing(c.x, c.y, outer) || holes.some((h) => pointInFlatRing(c.x, c.y, h))) continue;
+    const clear = Math.min(clearance(c.x, c.y, outer), ...holes.map((h) => clearance(c.x, c.y, h)));
+    if (clear < CUPOLA_MIN_CLEAR_M) continue;
+    out.push(round1(c.x), round1(c.y), round1(Math.min(c.r, clear)));
+  }
+  return out;
+}
+
+/** A free-standing monumental column mapped as a building (San Marco's and San Todaro's on the Molo). What is mapped is its stepped base. */
+function isMonumentalColumn(tags: Tags): boolean {
+  return tags.building === 'column' && tags.historic === 'column';
+}
+
 function hash2d(x: number, y: number): number {
   let h = (Math.imul(Math.round(x * 3), 374761393) ^ Math.imul(Math.round(y * 3), 668265263)) >>> 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
@@ -75,13 +145,17 @@ function classifyBuilding(tags: Tags, area: number, cx: number, cy: number): { k
     roof = 'spire';
   } else if (b === 'church' || b === 'cathedral' || b === 'chapel' || tags.amenity === 'place_of_worship') {
     kind = 'church';
-    roof = area > 500 ? 'dome' : 'pitched';
+    // Most Venetian churches are tiled halls. Which few carry a dome is settled where the footprint is known
+    // (`cupolasOn`), from the cupolas the map itself marks: a dome on every large church filled the city with them
+    roof = 'pitched';
   } else if (/palazzo|ca['’]/i.test(name ?? '') || b === 'palace' || (area > 420 && area < 3500 && tags.historic)) {
     kind = 'palazzo';
     roof = 'hip';
   } else if (b === 'warehouse' || b === 'industrial' || b === 'hangar' || b === 'garages' || b === 'parking') {
     kind = 'warehouse';
-    roof = 'flat';
+    // Sheds and halls (the Arsenale's tese and Corderie, the shipyards and works of Giudecca) carry pitched
+    // roofs; a car park (the Autorimessa at Piazzale Roma) or a row of garages carries a flat deck
+    roof = b === 'garages' || b === 'parking' || tags.amenity === 'parking' ? 'flat' : 'pitched';
   } else if (b === 'civic' || b === 'public' || b === 'hospital' || b === 'university' || b === 'school' || b === 'train_station' || b === 'museum') {
     kind = 'civic';
     roof = 'hip';
@@ -206,6 +280,7 @@ export function buildBuildings(
   const west: BuildingData[] = [];
   const east: BuildingData[] = [];
   const seenLandmarks = new Set<LandmarkId>();
+  const cupolas = mappedCupolas(osm);
 
   const rialtoCenter = p(45.43798, 12.33588);
 
@@ -283,17 +358,28 @@ export function buildBuildings(
       cleanHoles.push(flatExact(cwHole));
     }
 
-    const info =
-      area < 34 && !isExplicitTower
-        ? { kind: 'warehouse' as BuildingKind, roof: 'flat' as RoofKind, h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 }
+    const info: ReturnType<typeof classifyBuilding> = isMonumentalColumn(tags)
+      ? { kind: 'civic', roof: 'flat', h: COLUMN_HEIGHT_M, tone: 12, landmark: 'colonna', name: tags.name }
+      : area < 34 && !isExplicitTower
+        ? { kind: 'warehouse', roof: 'flat', h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 }
         : classifyBuilding(tags, area, cx, cy);
     if (info.landmark) seenLandmarks.add(info.landmark);
+
+    // A church carries a dome where the map marks a cupola on it, or where it is one the map has yet to model.
+    // Landmark churches keep the roof their anchor gives them: each is drawn by hand.
+    let roof = info.roof;
+    let domes: number[] = [];
+    if (info.kind === 'church' && !info.landmark) {
+      domes = cupolasOn(cupolas, flatOuter, cleanHoles);
+      roof = domes.length > 0 || DOMED_BY_NAME.test(info.name ?? '') ? 'dome' : 'pitched';
+    }
 
     const entry: BuildingData = {
       poly: flatOuter,
       ...(cleanHoles.length > 0 ? { holes: cleanHoles } : {}),
       h: info.h,
-      roof: info.roof,
+      roof,
+      ...(domes.length > 0 ? { domes } : {}),
       tone: info.tone,
       kind: info.kind,
       sestiere: sestiereAt(cx, cy),

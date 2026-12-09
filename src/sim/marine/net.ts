@@ -1,7 +1,7 @@
 // Navigable Venetian canal graph: indexed adjacency, polyline interpolation, dynamic bridge
 // clearance routing against live tide height, and canal-closure rerouting.
 
-import { alongFlatPolyline } from '../../shared/geo.ts';
+import { alongIndexedPolyline, indexFlatPolyline, POLYLINE_SAMPLE, type FlatPolylineIndex } from '../../shared/geo.ts';
 import type { CanalEdge, CanalNode, Canals } from '../../shared/layout.ts';
 import { CONFIG } from '../config.ts';
 
@@ -21,6 +21,20 @@ export class CanalNet {
   readonly pierById: ReadonlyMap<string, Canals['piers'][number]>;
   readonly wharfById: ReadonlyMap<string, Canals['wharves'][number]>;
   readonly stazioById: ReadonlyMap<string, Canals['stazi'][number]>;
+  /** Each edge's centreline with its segments measured once (looked up by the edge object). */
+  private readonly polylines = new Map<CanalEdge, FlatPolylineIndex>();
+  // The last centreline sample taken by `sampleDirected`: callers ask for the same place at several lane
+  // offsets, and everything but the final offset depends only on (edge, direction, distance).
+  private memoEdge: CanalEdge | null = null;
+  private memoPts: readonly number[] | null = null;
+  private memoReversed = false;
+  private memoS = Number.NaN;
+  private memoLen = Number.NaN;
+  private memoX = 0;
+  private memoY = 0;
+  private memoHeading = 0;
+  private memoSx = 0;
+  private memoSy = 0;
 
   constructor(canals: Canals) {
     this.canals = canals;
@@ -151,23 +165,44 @@ export class CanalNet {
   /** Sample position and smooth chord-averaged heading along a directed canal edge with starboard lane offset.
    *  Using a smooth chord tangent over ±10 m eliminates discontinuous lateral jumps at polyline corners. */
   sampleDirected(de: DirectedEdge, sAlong: number, starboardOffsetM: number): { x: number; y: number; heading: number } {
-    const pts = de.edge.pts;
-    const len = de.edge.length;
-    const rawS = de.reversed ? Math.max(0, len - sAlong) : Math.min(len, sAlong);
-    const sample = alongFlatPolyline(pts, rawS);
-    const pBack = alongFlatPolyline(pts, Math.max(0, rawS - 10));
-    const pFwd = alongFlatPolyline(pts, Math.min(len, rawS + 10));
-    const dx = pFwd.x - pBack.x;
-    const dy = pFwd.y - pBack.y;
-    const rawH = dx * dx + dy * dy > 1e-4 ? Math.atan2(dy, dx) : sample.heading;
-    const heading = de.reversed ? Math.atan2(-Math.sin(rawH), -Math.cos(rawH)) : rawH;
-    // Starboard (right-hand side of vessel travel) in map coordinates (+x east, +y north): (sin(h), -cos(h))
-    const sx = Math.sin(heading);
-    const sy = -Math.cos(heading);
+    const edge = de.edge;
+    const pts = edge.pts;
+    const len = edge.length;
+    if (edge !== this.memoEdge || pts !== this.memoPts || de.reversed !== this.memoReversed || sAlong !== this.memoS || len !== this.memoLen) {
+      let line = this.polylines.get(edge);
+      if (!line || line.pts !== pts) {
+        line = indexFlatPolyline(pts);
+        this.polylines.set(edge, line);
+      }
+      const rawS = de.reversed ? Math.max(0, len - sAlong) : Math.min(len, sAlong);
+      alongIndexedPolyline(line, rawS);
+      const sampleX = POLYLINE_SAMPLE.x;
+      const sampleY = POLYLINE_SAMPLE.y;
+      const sampleHeading = POLYLINE_SAMPLE.heading;
+      alongIndexedPolyline(line, Math.max(0, rawS - 10));
+      const backX = POLYLINE_SAMPLE.x;
+      const backY = POLYLINE_SAMPLE.y;
+      alongIndexedPolyline(line, Math.min(len, rawS + 10));
+      const dx = POLYLINE_SAMPLE.x - backX;
+      const dy = POLYLINE_SAMPLE.y - backY;
+      const rawH = dx * dx + dy * dy > 1e-4 ? Math.atan2(dy, dx) : sampleHeading;
+      const heading = de.reversed ? Math.atan2(-Math.sin(rawH), -Math.cos(rawH)) : rawH;
+      this.memoEdge = edge;
+      this.memoPts = pts;
+      this.memoReversed = de.reversed;
+      this.memoS = sAlong;
+      this.memoLen = len;
+      this.memoX = sampleX;
+      this.memoY = sampleY;
+      this.memoHeading = heading;
+      // Starboard (right-hand side of vessel travel) in map coordinates (+x east, +y north): (sin(h), -cos(h))
+      this.memoSx = Math.sin(heading);
+      this.memoSy = -Math.cos(heading);
+    }
     return {
-      x: sample.x + sx * starboardOffsetM,
-      y: sample.y + sy * starboardOffsetM,
-      heading,
+      x: this.memoX + this.memoSx * starboardOffsetM,
+      y: this.memoY + this.memoSy * starboardOffsetM,
+      heading: this.memoHeading,
     };
   }
 }

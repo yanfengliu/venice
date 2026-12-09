@@ -8,9 +8,11 @@ import type { BuildingData, Canals, Land, Places, Streets } from '../../shared/l
 import { resolvePontoons } from '../../shared/pontoons.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import type { TideSim } from '../../sim/water/tide.ts';
-import { MeshBuilder, rgb, tint } from '../builder.ts';
+import { MeshBuilder, rgb, tint, type RGB } from '../builder.ts';
+import { PolygonSet } from '../ring-index.ts';
 import { flatModelMaterial, glowingModelMaterial, type Models } from '../models/library.ts';
 import { istrianStoneTextures, parkGroundTextures } from '../textures.ts';
+import { scatterTreeSites, wildIslands, type TreeSites } from './greenery.ts';
 
 export interface PropsWorld {
   group: THREE.Group;
@@ -19,6 +21,8 @@ export interface PropsWorld {
   moseGates: THREE.Mesh;
   pontoons: THREE.Mesh;
   treesMesh: THREE.Mesh;
+  /** Where the trees stand, flat [x, y, ...]: the map's own (with the Giardinetti's rows), and those scattered through green ground and over open islands. */
+  trees: { standing: number[]; planted: number[]; wild: number[] };
   lanternsMesh: THREE.Object3D;
   update(tide: TideSim, nightStrength: number): void;
 }
@@ -29,52 +33,70 @@ function hash1(n: number): number {
   return ((h ^ (h >>> 13)) >>> 0) / 4294967296;
 }
 
-/** Add an organic multi-lobe Mediterranean tree (stone pine, broad plane tree or slender tiered cypress). */
-function addMediterraneanTree(treeBuilder: MeshBuilder, x: number, y: number, z: number, idx: number): void {
-  const trunk = rgb(0x5a4230);
-  const deepCypress = rgb(0x274525);
-  const pineMid = rgb(0x3a6131);
-  const oliveSun = rgb(0x527a3c);
-  const canopyWarm = rgb(0x638746);
+/** Bark, and the greens of the three trees Venice grows: cypress, stone pine, and the planes, limes and holm oaks of its gardens. */
+const TREE_TRUNK = rgb(0x4f3b2b);
+const CYPRESS_GREENS = [rgb(0x24392b), rgb(0x2c4630), rgb(0x34503a)] as const;
+const PINE_GREENS = [rgb(0x33502f), rgb(0x3d5b33), rgb(0x48683a)] as const;
+const BROADLEAF_GREENS = [rgb(0x41603a), rgb(0x4c6b3d), rgb(0x587544), rgb(0x4a6238)] as const;
+
+/** A rounded mass of foliage: a dome above and, on a tree seen from the ground, a shallow bowl beneath it, so the crown is not a flat-bottomed cap. */
+function foliage(b: MeshBuilder, x: number, y: number, z: number, r: number, h: number, top: RGB, bowl: boolean): void {
+  if (bowl) b.cylinder(x, y, z - h * 0.42, z, r * 0.4, r * 0.985, 6, tint(top, 0.62), tint(top, 0.62));
+  b.dome(x, y, z, r, h, 6, 3, top);
+}
+
+/**
+ * Adds one tree: a pencil cypress, an umbrella stone pine or a broad-crowned garden tree, its kind, size, lean
+ * and greens all taken from `idx`. `filler` trees (the ones scattered through gardens and on open ground, seen
+ * from above and from far) carry fewer masses of foliage than the single trees the map records.
+ */
+function addMediterraneanTree(treeBuilder: MeshBuilder, x: number, y: number, z: number, idx: number, filler = false): void {
   const r1 = hash1(idx * 13 + 7);
   const r2 = hash1(idx * 29 + 19);
-  const scaleVar = 0.85 + r1 * 0.42;
-  const kind = idx % 4;
+  const r3 = hash1(idx * 41 + 3);
+  const pick = hash1(idx * 53 + 11);
+  const scaleVar = 0.8 + r1 * 0.5;
+  const shade = 0.9 + 0.2 * r3;
+  const lobes = filler ? 1 : 3;
 
-  if (kind === 0) {
-    // Tall slender multi-tiered Venetian pencil cypress
+  if (pick < 0.12) {
+    // Pencil cypress: a narrow spindle, widest a third of the way up
     const h = 9.8 * scaleVar;
-    treeBuilder.cylinder(x, y, z, z + 1.8 * scaleVar, 0.22, 0.16, 5, trunk, trunk);
-    treeBuilder.cylinder(x, y, z + 1.5 * scaleVar, z + h * 0.58, 1.35 * scaleVar, 1.02 * scaleVar, 6, deepCypress, pineMid);
-    treeBuilder.cylinder(x, y, z + h * 0.50, z + h, 1.05 * scaleVar, 0.08, 6, pineMid, oliveSun);
-  } else if (kind === 1) {
-    // Iconic broad Venetian Mediterranean Umbrella Stone Pine (Pinus pinea)
-    const trunkH = 5.4 * scaleVar;
-    const crownR = 3.6 * scaleVar;
-    treeBuilder.cylinder(x, y, z, z + trunkH, 0.28, 0.19, 5, trunk, trunk);
-    treeBuilder.dome(x, y, z + trunkH - 0.5, crownR * 0.92, crownR * 0.58, 6, 2, pineMid);
-    for (let k = 0; k < 3; k += 1) {
+    const dark = tint(CYPRESS_GREENS[idx % 3], shade);
+    const mid = tint(CYPRESS_GREENS[(idx + 1) % 3], shade);
+    treeBuilder.cylinder(x, y, z, z + 1.4 * scaleVar, 0.2, 0.15, 5, TREE_TRUNK, TREE_TRUNK);
+    treeBuilder.cylinder(x, y, z + 1.1 * scaleVar, z + h * 0.34, 0.7 * scaleVar, 1.22 * scaleVar, 6, dark, dark);
+    treeBuilder.cylinder(x, y, z + h * 0.34, z + h * 0.72, 1.22 * scaleVar, 0.74 * scaleVar, 6, dark, mid);
+    treeBuilder.cylinder(x, y, z + h * 0.72, z + h, 0.74 * scaleVar, 0, 6, mid, mid);
+  } else if (pick < 0.4) {
+    // Stone pine: a tall bare trunk under a wide, shallow parasol of needles
+    const trunkH = 5.6 * scaleVar;
+    const crownR = 3.5 * scaleVar;
+    const green = tint(PINE_GREENS[idx % 3], shade);
+    treeBuilder.cylinder(x, y, z, z + trunkH, 0.27, 0.18, 5, TREE_TRUNK, TREE_TRUNK);
+    foliage(treeBuilder, x, y, z + trunkH - 0.2, crownR * 0.9, crownR * 0.42, green, !filler);
+    for (let k = 0; k < lobes; k += 1) {
       const a = r2 * Math.PI * 2 + (k * Math.PI * 2) / 3;
-      const ox = x + Math.cos(a) * crownR * 0.48;
-      const oy = y + Math.sin(a) * crownR * 0.48;
-      const cr = crownR * (0.58 + 0.10 * (k % 2));
-      const col = k === 0 ? oliveSun : k === 1 ? canopyWarm : pineMid;
-      treeBuilder.dome(ox, oy, z + trunkH - 0.55 + (k % 2) * 0.35, cr, cr * 0.64, 5, 2, col);
+      const ox = x + Math.cos(a) * crownR * 0.5;
+      const oy = y + Math.sin(a) * crownR * 0.5;
+      const cr = crownR * (0.52 + 0.14 * hash1(idx * 7 + k));
+      foliage(treeBuilder, ox, oy, z + trunkH - 0.35 + 0.3 * (k % 2), cr, cr * 0.5, tint(PINE_GREENS[(idx + k + 1) % 3], shade), false);
     }
   } else {
-    // Lush irregular Venetian park plane / oleander cluster tree (4 staggered foliage clouds!)
-    const trunkH = (kind === 2 ? 3.8 : 3.0) * scaleVar;
-    const crownR = (kind === 2 ? 3.2 : 2.6) * scaleVar;
-    treeBuilder.cylinder(x, y, z, z + trunkH, 0.26, 0.17, 5, trunk, trunk);
-    treeBuilder.dome(x, y, z + trunkH + 0.2, crownR * 0.82, crownR * 0.92, 6, 2, oliveSun);
-    for (let k = 0; k < 3; k += 1) {
+    // Garden tree (plane, lime, holm oak): a short trunk and a full crown of several rounded masses
+    const tall = pick > 0.75;
+    const trunkH = (tall ? 4.0 : 2.9) * scaleVar;
+    const crownR = (tall ? 3.3 : 2.7) * scaleVar;
+    const green = tint(BROADLEAF_GREENS[idx % 4], shade);
+    treeBuilder.cylinder(x, y, z, z + trunkH + 0.6, 0.25, 0.15, 5, TREE_TRUNK, TREE_TRUNK);
+    foliage(treeBuilder, x + (r2 - 0.5) * 0.5, y + (r3 - 0.5) * 0.5, z + trunkH + 0.5, crownR * 0.86, crownR * 0.98, green, !filler);
+    for (let k = 0; k < lobes; k += 1) {
       const a = r2 * Math.PI * 2 + (k * Math.PI * 2) / 3;
-      const ox = x + Math.cos(a) * crownR * 0.46;
-      const oy = y + Math.sin(a) * crownR * 0.46;
-      const oz = z + trunkH - 0.3 + (k % 2) * 0.55;
-      const lr = crownR * (0.62 + 0.12 * ((k + idx) % 2));
-      const col = k === 0 ? canopyWarm : k === 1 ? pineMid : deepCypress;
-      treeBuilder.dome(ox, oy, oz, lr, lr * 0.82, 5, 2, col);
+      const ox = x + Math.cos(a) * crownR * 0.5;
+      const oy = y + Math.sin(a) * crownR * 0.5;
+      const oz = z + trunkH + 0.1 + 0.5 * hash1(idx * 11 + k);
+      const lr = crownR * (0.56 + 0.16 * hash1(idx * 17 + k));
+      foliage(treeBuilder, ox, oy, oz, lr, lr * 0.86, tint(BROADLEAF_GREENS[(idx + k + 1) % 4], shade * (0.92 + 0.1 * (k % 2))), !filler);
     }
   }
 }
@@ -92,28 +114,10 @@ export function buildProps(
 
   // Fast bbox prefilters for buildings, islands, canal cutouts, and bridges so ZERO street lamps
   // or wellheads ever stand in open canal water, inside facades, or inside bridge parapets (R17)!
-  const makePolyBox = (outer: readonly number[], holes: readonly (readonly number[])[] = []) => {
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let k = 0; k < outer.length; k += 2) {
-      const bx = outer[k], by = outer[k + 1];
-      if (bx < x0) x0 = bx;
-      if (bx > x1) x1 = bx;
-      if (by < y0) y0 = by;
-      if (by > y1) y1 = by;
-    }
-    return { x0, y0, x1, y1, outer, holes };
-  };
-  const inPolyBox = (px: number, py: number, bb: { x0: number; y0: number; x1: number; y1: number; outer: readonly number[]; holes: readonly (readonly number[])[] }): boolean => {
-    if (px < bb.x0 || px > bb.x1 || py < bb.y0 || py > bb.y1) return false;
-    if (!pointInFlatRing(px, py, bb.outer)) return false;
-    for (let h = 0; h < bb.holes.length; h += 1) {
-      if (pointInFlatRing(px, py, bb.holes[h])) return false;
-    }
-    return true;
-  };
-  const bBoxes = (buildings ?? []).map((b) => makePolyBox(b.poly, b.holes ?? []));
-  const islBoxes = (land?.islands ?? []).map((isl) => makePolyBox(isl.poly.outer, isl.poly.holes ?? []));
-  const cutBoxes = (land?.canalCutouts ?? []).map((cut) => makePolyBox(cut.outer, cut.holes ?? []));
+  const buildingSet = new PolygonSet((buildings ?? []).map((b) => ({ outer: b.poly, holes: b.holes })));
+  const islandSet = new PolygonSet((land?.islands ?? []).map((isl) => ({ outer: isl.poly.outer, holes: isl.poly.holes })));
+  const cutoutSet = new PolygonSet(land?.canalCutouts ?? []);
+  const hasIslands = (land?.islands ?? []).length > 0;
   const brFootprints = (streets?.bridges ?? []).map((br) => {
     const dx = br.x1 - br.x0;
     const dy = br.y1 - br.y0;
@@ -134,27 +138,9 @@ export function buildProps(
       maxY: Math.max(br.y0, br.y1) + halfW + pad,
     };
   });
-  const inAnyBuilding = (px: number, py: number): boolean => {
-    for (let i = 0; i < bBoxes.length; i += 1) {
-      if (inPolyBox(px, py, bBoxes[i])) return true;
-    }
-    return false;
-  };
-  const onDryIslandPt = (px: number, py: number): boolean => {
-    if (islBoxes.length === 0) return true;
-    let onIsl = false;
-    for (let i = 0; i < islBoxes.length; i += 1) {
-      if (inPolyBox(px, py, islBoxes[i])) {
-        onIsl = true;
-        break;
-      }
-    }
-    if (!onIsl) return false;
-    for (let i = 0; i < cutBoxes.length; i += 1) {
-      if (inPolyBox(px, py, cutBoxes[i])) return false;
-    }
-    return true;
-  };
+  const inAnyBuilding = (px: number, py: number): boolean => buildingSet.contains(px, py);
+  const onDryIslandPt = (px: number, py: number): boolean =>
+    !hasIslands || (islandSet.contains(px, py) && !cutoutSet.contains(px, py));
   const onAnyBridge = (px: number, py: number): boolean => {
     for (let i = 0; i < brFootprints.length; i += 1) {
       const b = brFootprints[i];
@@ -326,6 +312,7 @@ export function buildProps(
     addMediterraneanTree(treeBuilder, x, y, elevationAt(x, y), treeIdx);
     treeIdx += 1;
   }
+  const giardinettiTrees: number[] = [];
   // Enrich Giardinetti Reali (exact park polygon [385..507, -533..-461] beside Piazza San Marco!) with lush shaded canopy
   if (land) {
     const giardinetti = land.surfaces.find(
@@ -340,8 +327,24 @@ export function buildProps(
           if (inAnyBuilding(jx, jy)) continue;
           if (land.canalCutouts.some((c) => pointInFlatRing(jx, jy, c.outer))) continue;
           addMediterraneanTree(treeBuilder, jx, jy, elevationAt(jx, jy), treeIdx);
+          giardinettiTrees.push(jx, jy);
           treeIdx += 1;
         }
+      }
+    }
+  }
+  // Gardens, parks and woods are full of trees the map does not list one by one, and the unbuilt islands of
+  // the lagoon carry clumps of them: without these a garden is a flat green rectangle
+  const standing: number[] = Array.from(places.trees);
+  for (let i = 0; i < giardinettiTrees.length; i += 1) standing.push(giardinettiTrees[i]);
+  let sites: TreeSites = { planted: [], wild: [] };
+  if (land) {
+    const wild = buildings && buildings.length > 0 && streets ? wildIslands(land, buildings, streets) : [];
+    sites = scatterTreeSites(land, wild, streets, standing, (px, py) => inAnyBuilding(px, py) || cutoutSet.contains(px, py) || onAnyBridge(px, py));
+    for (const list of [sites.planted, sites.wild]) {
+      for (let i = 0; i < list.length; i += 2) {
+        addMediterraneanTree(treeBuilder, list[i], list[i + 1], elevationAt(list[i], list[i + 1]), treeIdx, true);
+        treeIdx += 1;
       }
     }
   }
@@ -669,6 +672,7 @@ export function buildProps(
     moseGates,
     pontoons,
     treesMesh,
+    trees: { standing, planted: sites.planted, wild: sites.wild },
     lanternsMesh,
     update(tide, nightStrength): void {
       pontoons.position.y = tide.lagoonLevelM;

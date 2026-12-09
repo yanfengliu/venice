@@ -26,7 +26,14 @@ import { buildBuildings } from '../src/render/static/buildings.ts';
 import { buildGround } from '../src/render/static/ground.ts';
 import { buildProps } from '../src/render/static/props.ts';
 import { buildStreetLife } from '../src/render/static/street-life.ts';
-import { createWaterLayer, MAX_WAKES } from '../src/render/static/water.ts';
+import {
+  createWaterLayer,
+  MAX_WAKES,
+  WAKE_LEAD_M,
+  WAKE_TRAIL_PER_RADIUS,
+  wakeArmReach,
+  wakeFootprintHalfWidth,
+} from '../src/render/static/water.ts';
 import { buildStaticWorld } from '../src/render/world.ts';
 import { bridgeArchOffset, closestOnSegment, pointInFlatRing, project } from '../src/shared/geo.ts';
 import { resolvePontoons } from '../src/shared/pontoons.ts';
@@ -36,6 +43,7 @@ import { CONFIG } from '../src/sim/config.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { WEATHER_PRESETS } from '../src/sim/water/weather.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
+import { asEmitted } from './helpers/emitted.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -594,7 +602,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(down).toBe(0);
     expect(outside).toBe(0);
 
-    // Concave fallback roof on Palazzo Zane sits flush at topZ (0.000 m gap above walls, F36)
+    // The roof of Palazzo Zane meets the top of every one of its walls with no gap (F36). The defect was a roof
+    // floating half a metre above the walls; the roof is pitched now, so the check is made where the gap was,
+    // at the walls: a ray dropped 3 cm inside the middle of each wall must meet the roof within 2 cm of the wall top.
     const zane = layout.buildings.find((bl) => bl.name && /Zane/i.test(bl.name))!;
     expect(zane).toBeDefined();
     let zsx = 0;
@@ -607,7 +617,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const zcy = zsy / (zane.poly.length / 2);
     const zTop = elevationAt(zcx, zcy) + zane.h;
     allWorld.group.updateMatrixWorld(true);
-    const zRay = new THREE.Raycaster(new THREE.Vector3(zcx, zTop + 10, -zcy), new THREE.Vector3(0, -1, 0));
+    const zRay = new THREE.Raycaster();
     // F21: campanile base footprints are 100% roof-capped and spires stay strictly inside their own footprint
     const tallCamp = layout.buildings.find((b) => b.kind === 'campanile' && !b.landmark && b.h > 45)!;
     expect(tallCamp).toBeDefined();
@@ -627,9 +637,32 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(c4Hits.length).toBeGreaterThan(0);
     expect(c4Hits[0].point.y).toBeGreaterThan(45);
 
-    const zHits = zRay.intersectObject(allRoofs, true);
-    expect(zHits.length).toBeGreaterThan(0);
-    expect(Math.abs(zHits[0].point.y - zTop)).toBeLessThan(0.02);
+    let zaneWalls = 0;
+    const zaneRings = [zane.poly, ...(zane.holes ?? [])];
+    for (const ring of zaneRings) {
+      for (let i = 0; i < ring.length; i += 2) {
+        const j = (i + 2) % ring.length;
+        const ex = ring[j] - ring[i];
+        const ey = ring[j + 1] - ring[i + 1];
+        const len = Math.hypot(ex, ey);
+        if (len < 0.5) continue;
+        // The footprint's interior is to the left of every ring edge (outer counter-clockwise, courtyards clockwise)
+        const px = (ring[i] + ring[j]) / 2 - (ey / len) * 0.03;
+        const py = (ring[i + 1] + ring[j + 1]) / 2 + (ex / len) * 0.03;
+        expect(pointInFlatRing(px, py, zane.poly) && !(zane.holes ?? []).some((h) => pointInFlatRing(px, py, h))).toBe(true);
+        zRay.set(new THREE.Vector3(px, zTop + 30, -py), new THREE.Vector3(0, -1, 0));
+        const zHits = zRay.intersectObject(allRoofs, true);
+        expect(zHits.length, `roof above wall ${i / 2} of Palazzo Zane`).toBeGreaterThan(0);
+        expect(Math.abs(zHits[0].point.y - zTop), `roof height at wall ${i / 2} of Palazzo Zane`).toBeLessThan(0.02);
+        zaneWalls += 1;
+      }
+    }
+    expect(zaneWalls).toBeGreaterThanOrEqual(4);
+    // And the roof is a real one: it rises above the eave inside the footprint
+    zRay.set(new THREE.Vector3(zcx, zTop + 30, -zcy), new THREE.Vector3(0, -1, 0));
+    const zMid = zRay.intersectObject(allRoofs, true);
+    expect(zMid.length).toBeGreaterThan(0);
+    expect(zMid[0].point.y).toBeGreaterThan(zTop + 0.3);
   });
 
   it('rejects vessels occluded behind buildings during screen-space picking (F22)', () => {
@@ -698,17 +731,28 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     testVessel.y = origY;
   });
 
-  it('configures directional Kelvin V-wake uniforms and prioritizes 100% of in-frustum craft (F24)', () => {
+  it('draws a directional Kelvin V-wake footprint per craft and prioritizes 100% of in-frustum craft (F24)', () => {
     const water = createWaterLayer();
     const mat = water.mesh.material as THREE.ShaderMaterial;
-    expect(mat.uniforms.uWakes).toBeDefined();
-    expect(mat.uniforms.uWakeDirs).toBeDefined();
+    // The water samples the mirror pass and the screen-space wake map...
     expect(mat.uniforms.uReflectionMap).toBeDefined();
     expect(mat.uniforms.uTextureMatrix).toBeDefined();
     expect(mat.uniforms.uHasReflection).toBeDefined();
-    expect(mat.uniforms.uExposure).toBeDefined();
-    expect(mat.fragmentShader).toContain('uWakeDirs');
+    expect(mat.uniforms.uWakeMap).toBeDefined();
+    expect(mat.fragmentShader).toContain('uWakeMap');
     expect(mat.fragmentShader).toContain('uReflectionMap');
+    // ...and writes linear light into the scene target, so it gets the one tone mapping the city gets
+    expect(mat.fragmentShader).not.toMatch(/acesFilmic|linearToSrgb|tonemapping_fragment/);
+    // The wake map is drawn from one footprint per wake carrying position, size, intensity and heading
+    const wakeGeom = water.wakeMesh.geometry;
+    expect(wakeGeom.getAttribute('aWake').itemSize).toBe(4);
+    expect(wakeGeom.getAttribute('aDir').itemSize).toBe(2);
+    expect(wakeGeom.getAttribute('aWake').count).toBe(MAX_WAKES);
+    expect(wakeGeom.getAttribute('aDir').count).toBe(MAX_WAKES);
+    expect(water.wakeMesh.material.vertexShader).toContain('aDir');
+    expect(water.wakeMesh.material.vertexShader).toContain(WAKE_TRAIL_PER_RADIUS.toFixed(5));
+    expect(water.wakeMesh.material.vertexShader).toContain(WAKE_LEAD_M.toFixed(5));
+    expect(water.wakeMesh.material.uniforms.uTime).toBe(mat.uniforms.uTime);
     water.dispose();
 
     // Verify frustum-first wake allocation at Salute & Bacino view omits ZERO visible moving craft
@@ -776,14 +820,18 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const hcWakes = vLayer.update([taxiHeadCurrent], sim.tide.lagoonLevelM, 0, 10, 0, 0, wideCam);
     expect(hcWakes.length).toBe(1);
     expect(hcWakes[0].intensity).toBeGreaterThan(0.5);
-    // GLSL ES 3.00 compliance: water fragment shader has zero reversed smoothstep(a > b) and zero signed-base pow(..., 2.0)
-    const waterGlsl = (createWaterLayer().mesh.material as THREE.ShaderMaterial).fragmentShader;
-    for (const m of waterGlsl.matchAll(/smoothstep\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,/g)) {
-      expect(Number(m[1]), `reversed smoothstep(${m[1]}, ${m[2]})`).toBeLessThan(Number(m[2]));
+    // GLSL ES 3.00 compliance: water and wake fragment shaders have zero reversed smoothstep(a > b) and zero signed-base pow(..., 2.0)
+    const glslLayer = createWaterLayer();
+    for (const glsl of [(glslLayer.mesh.material as THREE.ShaderMaterial).fragmentShader, glslLayer.wakeMesh.material.fragmentShader]) {
+      for (const m of glsl.matchAll(/smoothstep\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,/g)) {
+        expect(Number(m[1]), `reversed smoothstep(${m[1]}, ${m[2]})`).toBeLessThan(Number(m[2]));
+      }
+      expect(glsl).not.toMatch(/pow\(\s*\(across\s*-/);
     }
-    expect(waterGlsl).not.toMatch(/pow\(\s*\(across\s*-/);
+    glslLayer.dispose();
 
-    // F45: dynamic water uWakeBounds & 4-quadrant uClusterBounds enclose 100% of active wakes (including outer lagoon)
+    // F45: every active wake gets its own footprint wherever it is (outer lagoon included). Nothing clusters,
+    // bounds or culls wakes by position, and each footprint encloses its whole trail and both Kelvin arms.
     const waterF45 = createWaterLayer();
     const multiWakes = [
       { x: 2848.03, y: -1334.01, dx: 1, dy: 0, radius: 20, intensity: 1.0 },
@@ -791,36 +839,35 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       { x: 520, y: 610, dx: -1, dy: 0, radius: 16, intensity: 0.9 },
       { x: -780, y: -620, dx: 0, dy: -1, radius: 12, intensity: 0.7 },
     ];
-    waterF45.update(0, sim.tide, [0.4, 0.8, 0.4], 1, 0, 0, new THREE.Color(0xc4d8e8), 0.00005, multiWakes);
-    const wMat = waterF45.mesh.material as THREE.ShaderMaterial;
-    const wb = wMat.uniforms.uWakeBounds.value as THREE.Vector4;
-    const cBounds = wMat.uniforms.uClusterBounds.value as THREE.Vector4[];
-    const cRanges = wMat.uniforms.uClusterRange.value as THREE.Vector2[];
-    const uWakes = wMat.uniforms.uWakes.value as THREE.Vector4[];
-    let packedActive = 0;
-    for (let c = 0; c < 4; c += 1) {
-      const s = Math.round(cRanges[c].x);
-      const e = Math.round(cRanges[c].y);
-      for (let i = s; i < e; i += 1) {
-        const wk = uWakes[i];
-        const trail = wk.z * 3.6;
-        expect(wk.x - trail).toBeGreaterThanOrEqual(cBounds[c].x);
-        expect(wk.x + trail).toBeLessThanOrEqual(cBounds[c].z);
-        expect(wk.y - trail).toBeGreaterThanOrEqual(cBounds[c].y);
-        expect(wk.y + trail).toBeLessThanOrEqual(cBounds[c].w);
-        packedActive += 1;
+    const f45Fog = new THREE.Color(0xc4d8e8);
+    waterF45.update(0, sim.tide, 1, 0, 0, f45Fog, 0.00005, multiWakes);
+    const f45Geom = waterF45.wakeMesh.geometry;
+    const f45Wake = f45Geom.getAttribute('aWake');
+    const f45Dir = f45Geom.getAttribute('aDir');
+    expect(f45Geom.instanceCount).toBe(multiWakes.length);
+    expect(waterF45.wakeMesh.frustumCulled).toBe(false);
+    expect(WAKE_TRAIL_PER_RADIUS).toBeGreaterThanOrEqual(3.6);
+    expect(WAKE_LEAD_M).toBeGreaterThanOrEqual(2.2);
+    for (let i = 0; i < multiWakes.length; i += 1) {
+      const mw = multiWakes[i];
+      expect(f45Wake.getX(i)).toBeCloseTo(mw.x, 2);
+      expect(f45Wake.getY(i)).toBeCloseTo(mw.y, 2);
+      expect(f45Wake.getZ(i)).toBeCloseTo(mw.radius, 4);
+      expect(f45Wake.getW(i)).toBeCloseTo(mw.intensity, 4);
+      expect(f45Dir.getX(i)).toBe(mw.dx);
+      expect(f45Dir.getY(i)).toBe(mw.dy);
+      const trail = mw.radius * WAKE_TRAIL_PER_RADIUS;
+      for (let along = -WAKE_LEAD_M; along <= trail; along += 0.25) {
+        expect(wakeFootprintHalfWidth(along), `footprint encloses Kelvin arms ${along} m astern`).toBeGreaterThanOrEqual(wakeArmReach(along));
       }
     }
-    expect(packedActive).toBe(multiWakes.length);
-    for (const mw of multiWakes) {
-      const trail = mw.radius * 3.6;
-      expect(mw.x - trail).toBeGreaterThanOrEqual(wb.x);
-      expect(mw.x + trail).toBeLessThanOrEqual(wb.z);
-      expect(mw.y - trail).toBeGreaterThanOrEqual(wb.y);
-      expect(mw.y + trail).toBeLessThanOrEqual(wb.w);
-    }
-    waterF45.mesh.geometry.dispose();
-    wMat.dispose();
+    // A spent emitter takes no footprint, and a fleet larger than the buffer fills it without overflow
+    waterF45.update(0, sim.tide, 1, 0, 0, f45Fog, 0.00005, [...multiWakes, { x: 0, y: 0, dx: 1, dy: 0, radius: 10, intensity: 0 }]);
+    expect(f45Geom.instanceCount).toBe(multiWakes.length);
+    const fleet = Array.from({ length: MAX_WAKES + 5 }, (_, i) => ({ x: i * 40 - 1600, y: (i % 7) * 300 - 900, dx: 0, dy: 1, radius: 9, intensity: 0.5 }));
+    waterF45.update(0, sim.tide, 1, 0, 0, f45Fog, 0.00005, fleet);
+    expect(f45Geom.instanceCount).toBe(MAX_WAKES);
+    waterF45.dispose();
 
     // F21: Roof coverage >= 98% of every building footprint (zero holes from untangled polygons) and 0 outside vertices
     let ownRoofOutside = 0;
@@ -877,7 +924,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     let saluteVerts = 0;
     saluteWorld.group.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      const pos = obj.geometry.getAttribute('position');
+      const pos = asEmitted(obj.geometry).getAttribute('position');
       saluteVerts += pos.count;
       for (let i = 0; i < pos.count; i += 1) {
         const x = pos.getX(i);
@@ -910,7 +957,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const campGroup = buildBuildings([campB]).group;
     const campStone = campGroup.getObjectByName('venice-landmarks-and-stone') as THREE.Mesh;
     const campRoof = campGroup.getObjectByName('venice-roofs') as THREE.Mesh;
-    const csPos = campStone.geometry.getAttribute('position');
+    const csPos = asEmitted(campStone.geometry).getAttribute('position');
     let campOutside = 0;
     for (let i = 0; i < csPos.count; i += 1) {
       const vx = csPos.getX(i);
@@ -1704,7 +1751,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     // have strictly zero intersections with rendered embankments, bridges, bridge roofs, rails, bricole/poles,
     // solid island paving, and live-tide floating ACTV pontoons across opening clear tide and extreme Acqua Alta (seed 13).
     const wallMesh = gnd.group.getObjectByName('venice-embankments') as THREE.Mesh;
-    const wPos = wallMesh.geometry.getAttribute('position');
+    const wPos = asEmitted(wallMesh.geometry).getAttribute('position');
     expect(wPos.count).toBeGreaterThan(1000);
     gnd.group.updateMatrixWorld(true);
     const CELL = 20;
@@ -3306,8 +3353,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const propsCheck = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets);
     const globesMesh = propsCheck.group.getObjectByName('venice-lantern-globes') as THREE.Mesh;
     const postsMesh = propsCheck.group.getObjectByName('venice-lantern-posts') as THREE.Mesh;
-    const gPos = globesMesh.geometry.getAttribute('position');
-    const postPos = postsMesh.geometry.getAttribute('position');
+    const gPos = asEmitted(globesMesh.geometry).getAttribute('position');
+    const postPos = asEmitted(postsMesh.geometry).getAttribute('position');
     const bldgBBoxes = layout.buildings.map((b) => {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (let k = 0; k < b.poly.length; k += 2) {
@@ -3370,7 +3417,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(stepHaze(clearHaze, caigoHaze, 0, true), 'explicit initial snap initializes weather haze cleanly').toBe(caigoHaze);
     const stageSrc = readFileSync(join(repoRoot, 'src/render/stage.ts'), 'utf8');
     expect(stageSrc, 'stage.ts must not snap haze to target when dt === 0 (R17)').not.toMatch(/dt\s*>\s*0\s*\?\s*dt\s*\*\s*2\.5\s*:\s*1/);
-    expect(stageSrc, 'stage.ts uses 3-cascade CSM shadows (M2)').toMatch(/cascades:\s*3/);
+    expect(stageSrc, 'stage.ts lights the city with one sun whose cascades follow the view').toContain('new GroundFitSunShadow(this.camera)');
+    expect(stageSrc, 'stage.ts no longer pays for one light per shadow cascade').not.toMatch(/addons\/csm\//);
     expect(stageSrc, 'stage.ts uses AgXToneMapping (M2)').toContain('AgXToneMapping');
     const postSrc = readFileSync(join(repoRoot, 'src/render/post.ts'), 'utf8');
     expect(postSrc, 'post.ts uses DepthStencilFormat DepthTexture so canal-stencil-mask is preserved (M2)').toContain('DepthStencilFormat');

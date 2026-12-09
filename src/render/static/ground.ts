@@ -14,6 +14,7 @@ import {
 } from '../../shared/passerelle.ts';
 import { elevationAt, PIAZZA_SAN_MARCO_RING } from '../../shared/sestieri.ts';
 import { MeshBuilder, fillFlatPolygon, ribbonPolyline, rgb, type RGB } from '../builder.ts';
+import { PolygonSet } from '../ring-index.ts';
 import {
   embankmentTextures,
   enhanceVeniceMaterial,
@@ -21,13 +22,15 @@ import {
   pavingTexture,
   timberDeckTextures,
 } from '../textures.ts';
+import { wildIslands } from './greenery.ts';
 
 const SURFACE_COLOR: Record<SurfaceKind, RGB> = {
   campo: rgb(0xc8bfb0), // Warm Venetian masegni & Istrian stone piazza paving
-  park: rgb(0x4f7242),
-  garden: rgb(0x5c7e47),
-  wood: rgb(0x3f5e36),
-  grass: rgb(0x64864b),
+  // Lawns under a Venetian summer: olive and a little dry, not the green of a playing field
+  park: rgb(0x4d6740),
+  garden: rgb(0x586f45),
+  wood: rgb(0x3c5434),
+  grass: rgb(0x61774a),
   marina: rgb(0x888176),
   rail: rgb(0x68635c),
   road: rgb(0x75726d),
@@ -35,6 +38,8 @@ const SURFACE_COLOR: Record<SurfaceKind, RGB> = {
 };
 
 const GREEN_SURFACES = new Set<SurfaceKind>(['park', 'garden', 'wood', 'grass']);
+/** Open ground of an unbuilt lagoon island: dry grass and scrub. */
+const WILD_GROUND = rgb(0x6b7550);
 
 export interface GroundWorld {
   group: THREE.Group;
@@ -93,9 +98,14 @@ export function buildGround(
 
   // ---- Pass 2: Island pavement slabs at real Venetian elevationAt(x, y) -------------------
   const slabBuilder = new MeshBuilder();
+  const parkBuilder = new MeshBuilder();
   const basePaving = rgb(0xb8afa0);
+  // An island nobody has built on or laid a street across is open ground, not paving. Without the buildings
+  // and streets to judge by (a caller that passes only the land), every island is taken as paved.
+  const wild = new Set(buildings.length > 0 && streets ? wildIslands(land, buildings, streets) : []);
   for (const island of land.islands) {
-    fillFlatPolygon(slabBuilder, island.poly.outer, island.poly.holes, elevationAt, basePaving, 0.14, 120);
+    if (wild.has(island)) fillFlatPolygon(parkBuilder, island.poly.outer, island.poly.holes, elevationAt, WILD_GROUND, 0.09, 120);
+    else fillFlatPolygon(slabBuilder, island.poly.outer, island.poly.holes, elevationAt, basePaving, 0.14, 120);
   }
   const pavingPbr = pavingTexture();
   const slabMat = outsideCanals(
@@ -114,7 +124,7 @@ export function buildGround(
     ),
   );
   slabMat.userData.skipEnvMap = true;
-  const slabMesh = new THREE.Mesh(slabBuilder.build(true), slabMat);
+  const slabMesh = new THREE.Mesh(slabBuilder.build(), slabMat);
   slabMesh.renderOrder = 2;
   slabMesh.receiveShadow = true;
   slabMesh.name = 'venice-islands';
@@ -122,7 +132,6 @@ export function buildGround(
 
   // ---- Pass 3a: Paved Campi, Piazzas, Rail Yards & Piazzale Roma (masegni stone PBR) ------
   const coverBuilder = new MeshBuilder();
-  const parkBuilder = new MeshBuilder();
   for (const surf of land.surfaces) {
     const col = SURFACE_COLOR[surf.kind];
     const lift = surf.kind === 'campo' ? 0.012 : 0.045;
@@ -249,7 +258,7 @@ export function buildGround(
     ),
   );
   coverMat.userData.skipEnvMap = true;
-  const coverMesh = new THREE.Mesh(coverBuilder.build(true), coverMat);
+  const coverMesh = new THREE.Mesh(coverBuilder.build(), coverMat);
   coverMesh.renderOrder = 3;
   coverMesh.receiveShadow = true;
   coverMesh.name = 'venice-surfaces';
@@ -273,64 +282,18 @@ export function buildGround(
     ),
   );
   parkMat.userData.skipEnvMap = true;
-  const parkMesh = new THREE.Mesh(parkBuilder.build(true), parkMat);
+  const parkMesh = new THREE.Mesh(parkBuilder.build(), parkMat);
   parkMesh.renderOrder = 3;
   parkMesh.receiveShadow = true;
   parkMesh.name = 'venice-parks';
   group.add(parkMesh);
 
   // ---- Pass 4: Weathered Istrian stone, red brick & mossy algae canal embankments ---------
-  const ringBounds = (ring: readonly number[]) => {
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (let i = 0; i < ring.length; i += 2) {
-      const x = ring[i];
-      const y = ring[i + 1];
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-    }
-    return { minX, maxX, minY, maxY };
-  };
-  const islandBoxes = land.islands.map((isl) => ({ ...ringBounds(isl.poly.outer), outer: isl.poly.outer, holes: isl.poly.holes ?? [] }));
-  const cutoutBoxes = land.canalCutouts.map((c) => ({ ...ringBounds(c.outer), outer: c.outer, holes: c.holes ?? [] }));
-  const isSolidLandPt = (x: number, y: number): boolean => {
-    let inIsl = false;
-    for (let i = 0; i < islandBoxes.length; i += 1) {
-      const ib = islandBoxes[i];
-      if (x < ib.minX || x > ib.maxX || y < ib.minY || y > ib.maxY) continue;
-      if (!pointInFlatRing(x, y, ib.outer)) continue;
-      let inHole = false;
-      for (let h = 0; h < ib.holes.length; h += 1) {
-        if (pointInFlatRing(x, y, ib.holes[h])) {
-          inHole = true;
-          break;
-        }
-      }
-      if (!inHole) {
-        inIsl = true;
-        break;
-      }
-    }
-    if (!inIsl) return false;
-    for (let i = 0; i < cutoutBoxes.length; i += 1) {
-      const cb = cutoutBoxes[i];
-      if (x < cb.minX || x > cb.maxX || y < cb.minY || y > cb.maxY) continue;
-      if (!pointInFlatRing(x, y, cb.outer)) continue;
-      let inHole = false;
-      for (let h = 0; h < cb.holes.length; h += 1) {
-        if (pointInFlatRing(x, y, cb.holes[h])) {
-          inHole = true;
-          break;
-        }
-      }
-      if (!inHole) return false;
-    }
-    return true;
-  };
+  // Exact island / canal-cutout membership through a spatial index: the same answers as scanning every
+  // outline, without a full pass over thousand-vertex island rings for each 1.5 m shoreline sample.
+  const islandSet = new PolygonSet(land.islands.map((isl) => ({ outer: isl.poly.outer, holes: isl.poly.holes })));
+  const cutoutSet = new PolygonSet(land.canalCutouts);
+  const isSolidLandPt = (x: number, y: number): boolean => islandSet.contains(x, y) && !cutoutSet.contains(x, y);
   const wallShoreRing = (
     builder: MeshBuilder,
     ring: readonly number[],
@@ -419,7 +382,7 @@ export function buildGround(
     { macroStrength: 0.22, groundAo: true, hueDrift: 0.04, key: 'ground-embankment-pbr' },
   );
   embMat.userData.envScale = 0.52;
-  const wallMesh = new THREE.Mesh(wallBuilder.build(true), embMat);
+  const wallMesh = new THREE.Mesh(wallBuilder.build(), embMat);
   wallMesh.renderOrder = 4;
   wallMesh.receiveShadow = true;
   wallMesh.name = 'venice-embankments';
@@ -565,7 +528,7 @@ export function buildGround(
     { macroStrength: 0.16, groundAo: true, hueDrift: 0.03, key: 'ground-timber-piers-pbr' },
   );
   pierMat.userData.envScale = 0.35;
-  const piersMesh = new THREE.Mesh(pierBuilder.build(true), pierMat);
+  const piersMesh = new THREE.Mesh(pierBuilder.build(), pierMat);
   piersMesh.renderOrder = 6;
   piersMesh.receiveShadow = true;
   piersMesh.name = 'venice-timber-piers';
@@ -692,7 +655,7 @@ export function buildGround(
     metalness: 0.0,
   });
   passMat.userData.skipEnvMap = true;
-  const passerelleMesh = new THREE.Mesh(passBuilder.build(true), passMat);
+  const passerelleMesh = new THREE.Mesh(passBuilder.build(), passMat);
   passerelleMesh.renderOrder = 6;
   passerelleMesh.visible = false;
   passerelleMesh.name = 'acqua-alta-passerelle';

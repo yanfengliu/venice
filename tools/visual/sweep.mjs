@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Visual sweep for Venice: drives the built production bundle in headless Chromium on the Metal GPU,
 // saves full-resolution 2560x1440 captures across day, dusk and night (fixed presets + seeded random),
-// measures running peak FPS at 1920x1080 and prunes older captures.
+// measures running peak frame rates at device pixel ratio 2 (a 5K display and the MacBook Air panel, camera
+// still and orbiting) and prunes older captures.
 
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -9,6 +10,7 @@ import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { ARTIFACTS, prune, sweepFolder } from './prune.ts';
+import { BUSY, DEVICE_PIXEL_RATIO, loadPerCore, WINDOWS } from './windows.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const dist = join(root, 'dist');
@@ -152,7 +154,24 @@ try {
 
   const perf = [];
   if (!argv.includes('--no-perf')) {
-    const perfPage = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
+    // Frame rate is measured where the owner looks at it: on high-density displays (device pixel ratio 2),
+    // at the size of a 5K external display and of the MacBook Air's own panel, with the camera still and
+    // while it orbits, at peak load. The app chooses how many pixels the 3D view is drawn with to hold the
+    // frame rate, so each measurement also has to keep that ratio at or above the window's floor: a frame
+    // rate bought with a blurred picture does not pass.
+    const LIMITS = { still: 55, orbit: 55, fast: 30 };
+    // A settled view must not stall either: no frame of a measurement may take longer than three display frames.
+    // Over four sweeps, 95 of 96 measurements held their longest frame to 18-19 ms. A deoptimised crowd update held
+    // San Marco at 60x at 117 ms for a second (2026-12-09), which the frame rate alone (55 fps) let through.
+    const LONGEST_FRAME_MS = 50;
+    // People on foot are posed and drawn only where the camera can see them, so the load a view carries is
+    // judged twice: the crowd the layer accounted for (drawn, or left out as outside the view) must be the
+    // whole peak crowd, and each view must really show its share of it (about half of what it shows at 13:30)
+    const MIN_ON_FOOT = 1200;
+    const MIN_DRAWN = { opening: 400, overview: 800, 'san-marco': 400, rialto: 120, salute: 300 };
+    const onFoot = (rendered) => rendered.people + rendered.crowd.culled;
+    const perfContext = await browser.newContext({ viewport: { width: WINDOWS[0].width, height: WINDOWS[0].height }, deviceScaleFactor: DEVICE_PIXEL_RATIO });
+    const perfPage = await perfContext.newPage();
     perfPage.on('pageerror', (e) => errors.push(`pageerror (perf): ${e.message}`));
     // Build realistic peak midday tourism workload (08:30 -> 13:30) before measuring peak GPU FPS!
     await perfPage.goto(`http://127.0.0.1:${port}/?t=08:30`);
@@ -164,89 +183,135 @@ try {
       return { activePeople: st.activePeople, vesselsUnderway: st.vesselsUnderway, rendered: window.__venice.renderedInstances() };
     });
     console.log(
-      `  perf peak workload: ${workload.activePeople} people (${workload.rendered.people} drawn), ${workload.vesselsUnderway} boats underway (${workload.rendered.vessels} drawn)`,
+      `  perf peak workload: ${workload.activePeople} people (${onFoot(workload.rendered)} on foot, ${workload.rendered.people} drawn), ${workload.vesselsUnderway} boats underway (${workload.rendered.vessels} drawn)`,
     );
     if (
       workload.activePeople < 1500 ||
-      workload.rendered.people < 800 ||
+      onFoot(workload.rendered) < MIN_ON_FOOT ||
+      workload.rendered.people < MIN_DRAWN.opening ||
       workload.rendered.vessels < 75 ||
       workload.vesselsUnderway < 35
     ) {
       errors.push(
-        `perf workload below peak floor: people=${workload.activePeople} (drawn=${workload.rendered.people}), vesselsUnderway=${workload.vesselsUnderway} (drawn=${workload.rendered.vessels})`,
+        `perf workload below peak floor: people=${workload.activePeople} (on foot=${onFoot(workload.rendered)}, drawn=${workload.rendered.people}), vesselsUnderway=${workload.vesselsUnderway} (drawn=${workload.rendered.vessels})`,
       );
     }
-    const LIMITS = { 1: 45, 60: 20 };
-    for (const id of ['overview', 'san-marco', 'rialto', 'salute']) {
-      await perfPage.click(`[data-preset="${id}"]`);
-      await perfPage.waitForFunction(() => window.__venice.settled(), null, { timeout: 30_000 });
-      for (const speed of [1, 60]) {
-        await perfPage.click(`[data-speed="${speed}"]`);
-        await perfPage.waitForTimeout(600);
-        const measured = await perfPage.evaluate(
-          (ms) =>
-            new Promise((done) => {
-              let longest = 0;
-              const start = window.performance.now();
-              const startRenderFrame = window.__venice.renderInfo().frame;
-              let lastRenderFrame = startRenderFrame;
-              let lastDrawTime = start;
-              const tick = (now) => {
-                const curRenderFrame = window.__venice.renderInfo().frame;
-                if (curRenderFrame > lastRenderFrame) {
-                  longest = Math.max(longest, now - lastDrawTime);
-                  lastDrawTime = now;
-                  lastRenderFrame = curRenderFrame;
+    /** Frames drawn per second over `ms`, the longest gap between two of them, and the 3D pixel ratio held. */
+    const measure = (ms) =>
+      perfPage.evaluate(
+        (ms) =>
+          new Promise((done) => {
+            let longest = 0;
+            const start = window.performance.now();
+            const first = window.__venice.renderInfo();
+            const startRenderFrame = first.frame;
+            let lastRenderFrame = startRenderFrame;
+            let lastDrawTime = start;
+            let minRatio = first.pixelRatio;
+            let gpuSum = 0;
+            let gpuCount = 0;
+            const tick = (now) => {
+              const info = window.__venice.renderInfo();
+              const curRenderFrame = info.frame;
+              if (curRenderFrame > lastRenderFrame) {
+                longest = Math.max(longest, now - lastDrawTime);
+                lastDrawTime = now;
+                lastRenderFrame = curRenderFrame;
+                minRatio = Math.min(minRatio, info.pixelRatio);
+                if (info.gpuMs > 0) {
+                  gpuSum += info.gpuMs;
+                  gpuCount += 1;
                 }
-                if (now - start < ms) requestAnimationFrame(tick);
-                else {
-                  const elapsedMs = Math.max(1, now - start);
-                  const drawnFrames = curRenderFrame - startRenderFrame;
-                  const st = JSON.parse(window.render_game_to_text());
-                  done({
-                    fps: (drawnFrames * 1000) / elapsedMs,
-                    longest: Math.max(longest, now - lastDrawTime),
-                    activePeople: st.activePeople,
-                    vesselsUnderway: st.vesselsUnderway,
-                    rendered: window.__venice.renderedInstances(),
-                  });
-                }
-              };
-              requestAnimationFrame(tick);
-            }),
-          3000,
-        );
-        const fps = Math.round(measured.fps * 10) / 10;
-        const workloadOk =
-          measured.activePeople >= 1500 &&
-          measured.rendered.people >= 800 &&
-          measured.rendered.vessels >= 75 &&
-          measured.vesselsUnderway >= 35;
-        const pass = fps >= LIMITS[speed] && workloadOk;
-        perf.push({
-          view: id,
-          speed,
-          fps,
-          longestMs: Math.round(measured.longest),
-          activePeople: measured.activePeople,
-          renderedPeople: measured.rendered.people,
-          renderedVessels: measured.rendered.vessels,
-          vesselsUnderway: measured.vesselsUnderway,
-          pass,
-        });
-        console.log(
-          `  perf ${id} @ ${speed}×: ${fps} fps (longest ${Math.round(measured.longest)} ms, ${measured.activePeople} people/${measured.rendered.people} drawn, ${measured.vesselsUnderway}/${measured.rendered.vessels} boats)${pass ? '' : ' FAILED'}`,
-        );
-        if (fps < LIMITS[speed]) errors.push(`slow: ${id} at ${speed}× drew ${fps} fps (< ${LIMITS[speed]})`);
-        if (!workloadOk) {
-          errors.push(
-            `perf workload dropped at ${id} ${speed}×: people=${measured.activePeople} (drawn=${measured.rendered.people}), underway=${measured.vesselsUnderway} (drawn=${measured.rendered.vessels})`,
+              }
+              if (now - start < ms) requestAnimationFrame(tick);
+              else {
+                const elapsedMs = Math.max(1, now - start);
+                const drawnFrames = curRenderFrame - startRenderFrame;
+                const st = JSON.parse(window.render_game_to_text());
+                const canvas = window.__venice.stage.renderer.domElement;
+                done({
+                  fps: (drawnFrames * 1000) / elapsedMs,
+                  longest: Math.max(longest, now - lastDrawTime),
+                  pixelRatio: info.pixelRatio,
+                  minRatio,
+                  gpuMs: gpuCount ? gpuSum / gpuCount : 0,
+                  drawing: [canvas.width, canvas.height],
+                  activePeople: st.activePeople,
+                  vesselsUnderway: st.vesselsUnderway,
+                  rendered: window.__venice.renderedInstances(),
+                });
+              }
+            };
+            requestAnimationFrame(tick);
+          }),
+        ms,
+      );
+    for (const win of WINDOWS) {
+      await perfPage.setViewportSize({ width: win.width, height: win.height });
+      await perfPage.waitForTimeout(400);
+      for (const id of ['overview', 'san-marco', 'rialto', 'salute']) {
+        await perfPage.click(`[data-preset="${id}"]`);
+        await perfPage.waitForFunction(() => window.__venice.settled(), null, { timeout: 30_000 });
+        for (const mode of ['still', 'orbit', 'fast']) {
+          await perfPage.click(`[data-speed="${mode === 'fast' ? 60 : 1}"]`);
+          // Orbiting is done as a viewer does it, by holding the orbit key (60 degrees a second)
+          if (mode === 'orbit') await perfPage.keyboard.down('e');
+          // Time for the view to settle and for the app to find the resolution this view can hold
+          await perfPage.waitForTimeout(mode === 'fast' ? 600 : 2500);
+          const measured = await measure(3000);
+          if (mode === 'orbit') {
+            await perfPage.keyboard.up('e');
+            await perfPage.waitForFunction(() => window.__venice.settled(), null, { timeout: 30_000 });
+          }
+          const fps = Math.round(measured.fps * 10) / 10;
+          const workloadOk =
+            measured.activePeople >= 1500 &&
+            onFoot(measured.rendered) >= MIN_ON_FOOT &&
+            measured.rendered.people >= MIN_DRAWN[id] &&
+            measured.rendered.vessels >= 75 &&
+            measured.vesselsUnderway >= 35;
+          const sharpOk = measured.minRatio >= win.minRatio;
+          const smooth = measured.longest <= LONGEST_FRAME_MS;
+          const pass = fps >= LIMITS[mode] && workloadOk && sharpOk && smooth;
+          perf.push({
+            window: win.name,
+            size: [win.width, win.height],
+            view: id,
+            mode,
+            fps,
+            longestMs: Math.round(measured.longest),
+            pixelRatio: measured.pixelRatio,
+            minPixelRatio: measured.minRatio,
+            drawing: measured.drawing,
+            gpuMs: Math.round(measured.gpuMs * 10) / 10,
+            activePeople: measured.activePeople,
+            renderedPeople: measured.rendered.people,
+            peopleOutOfView: measured.rendered.crowd.culled,
+            renderedVessels: measured.rendered.vessels,
+            vesselsUnderway: measured.vesselsUnderway,
+            pass,
+          });
+          console.log(
+            `  perf ${win.name} ${id} ${mode}: ${fps} fps (longest ${Math.round(measured.longest)} ms, GPU ${measured.gpuMs.toFixed(1)} ms) at ${measured.drawing.join('x')} ` +
+              `(ratio ${measured.pixelRatio}, lowest ${measured.minRatio}), ${measured.activePeople} people/${measured.rendered.people} drawn, ${measured.vesselsUnderway}/${measured.rendered.vessels} boats${pass ? '' : ' FAILED'}`,
           );
+          if (fps < LIMITS[mode]) errors.push(`slow: ${win.name} ${id} ${mode} drew ${fps} fps (< ${LIMITS[mode]})`);
+          if (!sharpOk) errors.push(`soft: ${win.name} ${id} ${mode} dropped the 3D view to ${measured.minRatio} pixels per CSS pixel (< ${win.minRatio})`);
+          if (!smooth) errors.push(`stall: ${win.name} ${id} ${mode} held a frame for ${Math.round(measured.longest)} ms (> ${LONGEST_FRAME_MS})`);
+          if (!workloadOk) {
+            errors.push(
+              `perf workload dropped at ${win.name} ${id} ${mode}: people=${measured.activePeople} (on foot=${onFoot(measured.rendered)}, drawn=${measured.rendered.people}, floor ${MIN_DRAWN[id]}), underway=${measured.vesselsUnderway} (drawn=${measured.rendered.vessels})`,
+            );
+          }
         }
+        await perfPage.click('[data-speed="0"]');
       }
-      await perfPage.click('[data-speed="0"]');
     }
-    await perfPage.close();
+    const busy = loadPerCore();
+    if (perf.some((p) => !p.pass) && busy > BUSY) {
+      errors.push(`perf: the machine was busy during this run (load per core ${busy.toFixed(2)}), which lowers every frame rate: rerun on a quiet machine before believing these failures`);
+    }
+    await perfContext.close();
   }
 
   writeFileSync(join(outDir, 'manifest.json'), `${JSON.stringify({ stamp, size: [width, height], gpu, loadMs, seed, performance: perf, errors, captures }, null, 2)}\n`);

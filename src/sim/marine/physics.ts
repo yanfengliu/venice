@@ -16,8 +16,36 @@ export interface VesselSpec {
   readonly wakeFactor: number;
 }
 
+/** The seven fields every class has, copied in one fixed order. */
+function uniformSpec(c: VesselSpec): VesselSpec {
+  return {
+    lengthM: c.lengthM,
+    beamM: c.beamM,
+    airDraftM: c.airDraftM,
+    massKg: c.massKg,
+    maxSpeedMs: c.maxSpeedMs,
+    accelMs2: c.accelMs2,
+    wakeFactor: c.wakeFactor,
+  };
+}
+
+/**
+ * The class records of `CONFIG.marine.classes` carry different extra fields (capacity, fares, crates, bins), so
+ * each has its own object layout, and code that reads `spec.lengthM` for every class is recompiled each time a new
+ * class comes by and ends up on the slow path. These copies hold the same numbers in one layout.
+ */
+const SPEC_BY_KIND: Record<VesselClass, VesselSpec> = {
+  vaporetto: uniformSpec(CONFIG.marine.classes.vaporetto),
+  gondola: uniformSpec(CONFIG.marine.classes.gondola),
+  traghetto: uniformSpec(CONFIG.marine.classes.traghetto),
+  waterTaxi: uniformSpec(CONFIG.marine.classes.waterTaxi),
+  cargoBarge: uniformSpec(CONFIG.marine.classes.cargoBarge),
+  wasteBarge: uniformSpec(CONFIG.marine.classes.wasteBarge),
+  emergency: uniformSpec(CONFIG.marine.classes.emergency),
+};
+
 export function specFor(kind: VesselClass): VesselSpec {
-  return CONFIG.marine.classes[kind];
+  return SPEC_BY_KIND[kind];
 }
 
 export interface HydroStepInput {

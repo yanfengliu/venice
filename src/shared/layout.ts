@@ -187,7 +187,9 @@ export type LandmarkId =
   | 'san-giovanni-paolo'
   | 'santa-lucia'
   | 'fenice'
-  | 'arsenale';
+  | 'arsenale'
+  /** A free-standing monumental column (San Marco's and San Todaro's on the Molo); the footprint is its stepped base and `h` the top of its capital. */
+  | 'colonna';
 
 export interface BuildingData {
   /** Flat [x0, y0, ...] counter-clockwise outer ring. */
@@ -197,6 +199,11 @@ export interface BuildingData {
   /** Eave height in metres. */
   h: number;
   roof: RoofKind;
+  /**
+   * The cupolas the map marks on a domed church, flat [x, y, radius, ...] in metres: each is drawn where it
+   * stands. A domed building without this list carries one dome over its middle.
+   */
+  domes?: number[];
   /** Palette tone index 0..15. */
   tone: number;
   kind: BuildingKind;
