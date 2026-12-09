@@ -184,6 +184,10 @@ export const CONFIG = {
     laneBodyClearM: 0.25,
     laneShiftMs: 0.25,
     laneLookaheadM: 6.5,
+    /** On a bridge's steps people slow where it is steep, keeping their climb (or descent) to about `stairClimbMs`
+     *  of height a second, but never below `stairMinPaceShare` of their pace (the arch is vertical at its very foot). */
+    stairClimbMs: 0.6,
+    stairMinPaceShare: 0.35,
     /** A stop shorter than this is spent where the walk ended rather than at a standing place (s). */
     shortStopS: 8,
     /** How strongly visitors and residents are drawn to each named place when they go out to a campo. Visitors

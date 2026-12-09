@@ -447,6 +447,12 @@ function lerpAngle(a: number, b: number, t: number): number {
   return a + d * t;
 }
 
+/** A handcart stands on the points of its model within this height of its lowest (its wheels and legs). */
+const CART_CONTACT_BAND_M = 0.08;
+/** People walk up to about 2 m/s before they break into a run (the walk-run transition). A walker's gait follows
+ *  their own pace, not the moment's speed: by the moment's speed, a brisk walker slowed by a crowd or a bridge's
+ *  steps changed from a jog to a walk between one tick and the next. */
+const JOG_PACE_MS = 2.0;
 /** Handcart placement candidates, in search order: distances ahead of the porter, then rings around them. */
 const CART_AHEAD = [1.45, 0.85, 1.85, 0.55, 0.25, 0, -0.55, -1.15] as const;
 const CART_RING_R = [0.35, 0.75, 1.2, 1.75, 2.35, 3.1, 4.0] as const;
@@ -454,9 +460,28 @@ const CART_RING_R = [0.35, 0.75, 1.2, 1.75, 2.35, 3.1, 4.0] as const;
 const COS16 = Float64Array.from({ length: 16 }, (_, a) => Math.cos((a / 16) * Math.PI * 2));
 const SIN16 = Float64Array.from({ length: 16 }, (_, a) => Math.sin((a / 16) * Math.PI * 2));
 
+/** The length of the quadratic Bézier from (ax, ay) by control point (mx, my) to (bx, by), over eight chords: a corner
+ *  curve's walk, which its control polygon overstates by up to half again at a sharp corner. */
+function quadCurveLength(ax: number, ay: number, mx: number, my: number, bx: number, by: number): number {
+  let len = 0;
+  let px = ax;
+  let py = ay;
+  for (let i = 1; i <= 8; i += 1) {
+    const u = i / 8;
+    const u1 = 1 - u;
+    const x = u1 * u1 * ax + 2 * u1 * u * mx + u * u * bx;
+    const y = u1 * u1 * ay + 2 * u1 * u * my + u * u * by;
+    len += Math.hypot(x - px, y - py);
+    px = x;
+    py = y;
+  }
+  return len;
+}
+
 /** The vertical rate (m/s) a bridge-abutment step plans its deck and step against before it takes time from the
- *  flat stone beside the step; the corner holds cap drawn climbs near the same rate. */
-const STEP_PART_VERTICAL_MS = 1.9;
+ *  flat stone beside the step: about a brisk stair climb, so the arch beyond the step keeps time enough not to be
+ *  drawn as a vertical jump. */
+const STEP_PART_VERTICAL_MS = 1.0;
 
 /** The time (as a share of the step) a bridge-abutment step's deck part and the step itself need to keep their
  *  vertical rate at or under STEP_PART_VERTICAL_MS: each deck sixteenth at least `minSegT`, the step at most 0.28. */
@@ -725,6 +750,8 @@ export class PeopleLayer {
   private readonly passCells: (typeof this.passerellaSegs | undefined)[] = [];
   private readonly cornerCells: (PasserellaCorner[] | undefined)[] = [];
   private readonly rampCells: (PasserellaRamp[] | undefined)[] = [];
+  /** Scratch: the soles' needed height at the eighth-way points between the 'surface' spline's knots. */
+  private readonly surfMidZ = [0, 0, 0, 0];
   /** 16 m direct-indexed occupancy bitmask (bit 1 = bridge, bit 2 = passerella/corner/ramp) for O(1) empty-cell skip (R22). */
   private readonly structMask: Uint8Array = new Uint8Array(0);
   private readonly structOriginX: number = 0;
@@ -1425,6 +1452,22 @@ export class PeopleLayer {
             this.cartVerts.push(vx, wY, vz);
             this.wheelVerts.push(vx, wY, vz);
           }
+        }
+        // And the wheels and legs it stands on, every point of its lowest 8 cm (the lowest where points share a plan
+        // position): a bridge deck's end or a canal's edge can cut under a wheel between the outline's corners.
+        const contactY = new Map<string, [number, number, number]>();
+        for (let i = 0; i < cPos.count; i += 1) {
+          const vy = cPos.getY(i);
+          if (vy > cartModel.info.box[1] + CART_CONTACT_BAND_M) continue;
+          const vx = cPos.getX(i);
+          const vz = cPos.getZ(i);
+          const key = `${vx},${vz}`;
+          const had = contactY.get(key);
+          if (!had || vy < had[1]) contactY.set(key, [vx, vy, vz]);
+        }
+        for (const [vx, vy, vz] of contactY.values()) {
+          this.cartVerts.push(vx, vy, vz);
+          this.wheelVerts.push(vx, vy, vz);
         }
         for (const [vx, vz] of boundingOctagon2D(cartUpperPts)) {
           this.cartBodyVerts.push(vx, 0.45, vz);
@@ -4226,6 +4269,9 @@ export class PeopleLayer {
               this.hasSupportIndex &&
               (this.isNearBridge(entry.prevRx, entry.prevRy, 2.5) || this.isNearBridge(rx, ry, 2.5));
             const knotZ = [entry.prevRz, entry.prevRz, entry.prevRz, entry.prevRz];
+            const midZ = this.surfMidZ;
+            midZ.fill(-Infinity);
+            let byTimber = false;
             for (let k = 1; k <= 15; k += 1) {
               const t = k / 16;
               const sx = entry.prevRx + (rx - entry.prevRx) * t;
@@ -4261,6 +4307,7 @@ export class PeopleLayer {
                       }
                     }
                     const onRamp = passerelleDeployed && this.isOnPasserellaRamp(sx, sy);
+                    if (onRamp || (passerelleDeployed && this.isNearPasserella(sx, sy, 1.5))) byTimber = true;
                     if (Math.abs(sz - prevSampleZ) > (onRamp ? 0.18 : 0.14) || (!onRamp && Math.abs(sz - chordZ) > 0.12)) {
                       smoothSurf = false;
                     }
@@ -4268,6 +4315,7 @@ export class PeopleLayer {
                     if (k === 4) knotZ[1] = sz;
                     else if (k === 8) knotZ[2] = sz;
                     else if (k === 12) knotZ[3] = sz;
+                    else midZ[(k - 2) >> 2] = sz;
                   }
                 }
               }
@@ -4283,6 +4331,24 @@ export class PeopleLayer {
             }
             if (smoothSurf && Math.abs(rz - prevSampleZ) > 0.14) smoothSurf = false;
             if (smoothSurf) {
+              // The spline runs straight between knots a quarter of the chord apart, so where the height the soles
+              // need stands higher between two knots (a heel still on the edge of a passerella deck that a boarding
+              // ramp runs out from under, or a ramp's crest) the line would cut into the timber: lift the knots on
+              // either side (the end ones stay put) until it clears the eighth-way sample. Only by the timber: on
+              // stone, the line rounds a kerb's corner so that a step down is spread over the frames before it, and
+              // lifting the knots over the kerb instead drew a hop and a drop of a kerb's height in one frame.
+              for (let seg = 0; seg < 4 && byTimber; seg += 1) {
+                const z0 = seg === 0 ? entry.prevRz : knotZ[seg];
+                const z1 = seg === 3 ? rz : knotZ[seg + 1];
+                const under = midZ[seg] - (z0 + z1) * 0.5;
+                if (!(under > 0)) continue;
+                if (seg === 0) knotZ[1] += 2 * under;
+                else if (seg === 3) knotZ[3] += 2 * under;
+                else {
+                  knotZ[seg] += under;
+                  knotZ[seg + 1] += under;
+                }
+              }
               zK1 = knotZ[1];
               zK2 = knotZ[2];
               zK3 = knotZ[3];
@@ -4437,10 +4503,7 @@ export class PeopleLayer {
                     const qf: number[] = [bsZHi];
                     for (let qi = 1; qi < 16; qi += 1) qf.push(fBridgeU(uEdgeHi + (spanU * qi) / 16));
                     qf.push(Math.max(bsZHi, f1));
-                    const effSd =
-                      interpMode === 'curve'
-                        ? Math.hypot(curveMidX - entry.prevRx, curveMidY - entry.prevRy) + Math.hypot(rx - curveMidX, ry - curveMidY)
-                        : sd;
+                    const effSd = interpMode === 'curve' ? quadCurveLength(entry.prevRx, entry.prevRy, curveMidX, curveMidY, rx, ry) : sd;
                     const totalVert = Math.abs(rz - entry.prevRz);
                     const baseCap =
                       (interpMode === 'curve' ? 2.45 : 2.50) +
@@ -4516,10 +4579,7 @@ export class PeopleLayer {
                     const qf: number[] = [Math.max(bsZHi, f0)];
                     for (let qi = 1; qi < 16; qi += 1) qf.push(fBridgeU((uEdgeHi * qi) / 16));
                     qf.push(bsZHi);
-                    const effSd =
-                      interpMode === 'curve'
-                        ? Math.hypot(curveMidX - entry.prevRx, curveMidY - entry.prevRy) + Math.hypot(rx - curveMidX, ry - curveMidY)
-                        : sd;
+                    const effSd = interpMode === 'curve' ? quadCurveLength(entry.prevRx, entry.prevRy, curveMidX, curveMidY, rx, ry) : sd;
                     const totalVert = Math.abs(rz - entry.prevRz);
                     const baseCap =
                       (interpMode === 'curve' ? 2.45 : 2.50) +
@@ -5229,7 +5289,7 @@ export class PeopleLayer {
       const isWalkingPose = finalGaitAmp > 0.0001;
       let clip: number;
       if (wantsCart) clip = CLIP_PUSHING;
-      else if (isWalkingPose) clip = p.speedMs > 1.55 ? CLIP_JOG : bucket.walkClip;
+      else if (isWalkingPose) clip = p.paceMs > JOG_PACE_MS ? CLIP_JOG : bucket.walkClip;
       else {
         const m = p.id % 3;
         clip = m === 0 ? CLIP_TALKING : m === 1 ? CLIP_PHONE : CLIP_IDLE;

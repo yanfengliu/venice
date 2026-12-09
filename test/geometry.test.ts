@@ -2084,7 +2084,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const pObj = personById.get(id);
       if (!pObj || !isWalkState(pObj.state) || pObj.speedMs < 0.6 || pts.length !== alphas.length) continue;
       const totalD = Math.hypot(pts[4].x - pts[0].x, pts[4].y - pts[0].y);
-      // The fastest walker's tick, plus 1.12 m for the renderer's support nudge (2.5 m when everyone walked at 1.38 m/s).
+      // The fastest walker's tick, plus the 1.12 m the old 2.5 m bound allowed beyond a 1.38 m/s walk, when everyone
+      // walked at 1.38 m/s.
       if (totalD > (fastestPace + CONFIG.people.laneShiftMs) * CONFIG.dt + 1.12) {
         teleportWalkers += 1;
         continue;
@@ -2540,6 +2541,32 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const rcStatic = new THREE.Raycaster();
     let swungTests = 0;
     let swungHits = 0;
+    // Everyone drawn, as an upright 0.6 m cylinder over their feet (a full stride's reach). A sampled leg must be in clear view of the pick
+    // camera: a click on someone standing in front of it rightly picks them, and two walkers can share a spot (on a
+    // bridge's middle line, one overtaking another).
+    const drawnBodies: { pid: number; x: number; y: number; z: number; h: number }[] = [];
+    for (const m of peopleLayer.crowdMeshes) {
+      const ids = m.userData.personIds as number[];
+      for (let i = 0; i < m.count; i += 1) {
+        m.getMatrixAt(i, tmpM);
+        const e = tmpM.elements;
+        drawnBodies.push({ pid: ids[i], x: e[12], y: e[13], z: e[14], h: 1.9 * Math.hypot(e[4], e[5], e[6]) });
+      }
+    }
+    const inClearView = (pid: number, from: THREE.Vector3, to: THREE.Vector3): boolean => {
+      const steps = Math.ceil(from.distanceTo(to) / 0.05);
+      for (const b of drawnBodies) {
+        if (b.pid === pid || Math.hypot(b.x - to.x, b.z - to.z) > 3.5) continue;
+        for (let k = 0; k <= steps; k += 1) {
+          const t = k / steps;
+          const px = from.x + (to.x - from.x) * t;
+          const py = from.y + (to.y - from.y) * t;
+          const pz = from.z + (to.z - from.z) * t;
+          if (py >= b.y && py <= b.y + b.h && Math.hypot(px - b.x, pz - b.z) < 0.6) return false;
+        }
+      }
+      return true;
+    };
     for (const pMesh of peopleLayer.crowdMeshes) {
       const posAttr = pMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
       const idxAttr = pMesh.geometry.getIndex();
@@ -2584,6 +2611,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           const ndc = cent.clone().project(pickCam);
           rcStatic.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), pickCam);
           if (rcStatic.intersectObject(pMesh, false).length > 0) continue;
+          if (!inClearView(pid, pickCam.position, cent)) continue;
           const picked = pickEntity(sim, pickCam, (ndc.x * 0.5 + 0.5) * 2560, (-ndc.y * 0.5 + 0.5) * 1440, 2560, 1440, [], vesselLayer.group, peopleLayer.group);
           swungTests += 1;
           if (picked?.kind === 'person' && picked.id === pid) swungHits += 1;

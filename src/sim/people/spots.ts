@@ -398,8 +398,9 @@ export class StandingSpots {
   }
 
   /** Beside a bridge's deck or ramp (within SPOT_BRIDGE_CLEAR_M of its sides, along its length and up to
-   *  BRIDGE_END_CLEAR_M past either end). Standing in front of a bridge's foot is fine. */
-  private nearBridge(x: number, y: number): boolean {
+   *  BRIDGE_END_CLEAR_M past either end). Standing in front of a bridge's foot is fine. Walkers keep their lane off
+   *  the same ground, so nobody passing a bridge's foot drifts onto its steps. */
+  nearBridge(x: number, y: number): boolean {
     const list = this.bridgeCells.get(cellKey(Math.floor(x / 20), Math.floor(y / 20)));
     if (!list) return false;
     for (const [x0, y0, x1, y1, half] of list) {

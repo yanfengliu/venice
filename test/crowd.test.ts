@@ -4,14 +4,18 @@
 // people standing on one another, one pace and one height for everyone, turning on the spot, sliding or jumping,
 // walking the middle line of every street or into its walls, visitors who are indoors standing in the street, porters
 // waiting about at 3 a.m., and visitors spread evenly over the campi instead of drawn to San Marco and the Rialto.
+// Walkers off the middle line also keep clear of the bridges they pass and of the boarding ramps of passerelle in
+// acqua alta: where a lane ran past a bridge's foot or off a ramp's side, the crowd layer found the feet unsupported,
+// pulled the walker aside and drew them jumping or sunk into the timber.
 
 import { beforeAll, describe, expect, it } from 'vitest';
-import type { CampoPlace, Layout } from '../src/shared/layout.ts';
+import type { BridgeData, CampoPlace, Layout } from '../src/shared/layout.ts';
+import { buildPasserellaRamps, PASSERELLA_HALF_W } from '../src/shared/passerelle.ts';
 import { angleDiff } from '../src/sim/behaviour/geometry.ts';
 import { CONFIG } from '../src/sim/config.ts';
 import { isOnStreet, type Person, type PersonRole } from '../src/sim/people/people.ts';
 import { SPOT_BRIDGE_CLEAR_M, SPOT_WALL_CLEAR_M, StandingSpots } from '../src/sim/people/spots.ts';
-import type { Sim } from '../src/sim/sim.ts';
+import { Sim } from '../src/sim/sim.ts';
 import { coldSimAt, simAt } from '../src/sim/start.ts';
 import { measurePace, measureStacking, STACKED_M } from '../tools/studies/crowd.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
@@ -35,6 +39,65 @@ interface Followed {
   /** Walkers off the middle line where the middle line is on open paving, and those of them still on open paving. */
   offOnPaving: number;
   offStillOnPaving: number;
+  /** Street walkers beside a bridge (`BESIDE_BRIDGE_M`), and those of them whose lane took them nearer its deck than
+   *  their middle line, at every step. */
+  besideBridge: number;
+  offBesideBridge: number;
+  offBesideBridgeWho: string;
+  /** Walkers on a deployed passerella's boarding ramp, and those of them off the middle line, at every step. */
+  onRamp: number;
+  offOnRamp: number;
+  offOnRampWho: string;
+}
+
+/** A walker this far or more off the middle line is off it, for the bridge and ramp checks (m). */
+const OFF_MIDDLE_M = 0.05;
+/** Within this of a bridge deck (beside its sides or past its ends) a walker is beside the bridge (m). */
+const BESIDE_BRIDGE_M = 0.5;
+
+/** How far `(x, y)` is from the nearest bridge deck within `reachM` of it (0 on a deck; Infinity if none is that near),
+ *  and which bridge that is. */
+function bridgeDistance(layout: Layout, reachM: number): (x: number, y: number) => { m: number; id: number } {
+  const cells = new Map<number, BridgeData[]>();
+  const key = (cx: number, cy: number): number => (cx + 4096) * 8192 + (cy + 4096);
+  for (const br of layout.streets.bridges) {
+    const pad = br.width / 2 + reachM;
+    for (let cx = Math.floor((Math.min(br.x0, br.x1) - pad) / 10); cx <= Math.floor((Math.max(br.x0, br.x1) + pad) / 10); cx += 1) {
+      for (let cy = Math.floor((Math.min(br.y0, br.y1) - pad) / 10); cy <= Math.floor((Math.max(br.y0, br.y1) + pad) / 10); cy += 1) {
+        const list = cells.get(key(cx, cy));
+        if (list) list.push(br);
+        else cells.set(key(cx, cy), [br]);
+      }
+    }
+  }
+  return (x, y) => {
+    let best = { m: Infinity, id: -1 };
+    for (const br of cells.get(key(Math.floor(x / 10), Math.floor(y / 10))) ?? []) {
+      const dx = br.x1 - br.x0;
+      const dy = br.y1 - br.y0;
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-6) continue;
+      const along = ((x - br.x0) * dx + (y - br.y0) * dy) / len;
+      const side = Math.abs((x - br.x0) * dy - (y - br.y0) * dx) / len;
+      const m = Math.hypot(Math.max(0, -along, along - len), Math.max(0, side - br.width / 2));
+      if (m <= reachM && m < best.m) best = { m, id: br.id };
+    }
+    return best;
+  };
+}
+
+/** Whether `(x, y)` is on a passerella's boarding ramp as the crowd layer draws people walking it (out to its foot). */
+function onBoardingRamp(layout: Layout): (x: number, y: number) => boolean {
+  const ramps = buildPasserellaRamps(layout.streets);
+  return (x, y) => {
+    for (const r of ramps) {
+      if (x < r.minX || x > r.maxX || y < r.minY || y > r.maxY) continue;
+      const along = ((x - r.ax) * r.dx + (y - r.ay) * r.dy) / r.len;
+      if (along < 0 || along > r.len) continue;
+      if (Math.abs(-(x - r.ax) * r.dy + (y - r.ay) * r.dx) / r.len <= PASSERELLA_HALF_W + 0.15) return true;
+    }
+    return false;
+  };
 }
 
 function isWalkingAStreet(p: Person): boolean {
@@ -42,10 +105,12 @@ function isWalkingAStreet(p: Person): boolean {
   return p.state === 'walking' || p.state === 'porter-to-wharf' || p.state === 'porter-delivering';
 }
 
-function follow(sim: Sim): Followed {
+function follow(sim: Sim, steps = FOLLOW_STEPS): Followed {
   const people = sim.people.people;
   const walkNet = sim.people.walkNet;
   const edges = walkNet.streets.edges;
+  const fromBridge = bridgeDistance(sim.layout, BESIDE_BRIDGE_M + CONFIG.people.laneMaxOffsetM);
+  const onRamp = onBoardingRamp(sim.layout);
   const f: Followed = {
     worstPairs: 0,
     worstPairsAt: -1,
@@ -59,9 +124,15 @@ function follow(sim: Sim): Followed {
     bridgeOffMiddle: 0,
     offOnPaving: 0,
     offStillOnPaving: 0,
+    besideBridge: 0,
+    offBesideBridge: 0,
+    offBesideBridgeWho: '',
+    onRamp: 0,
+    offOnRamp: 0,
+    offOnRampWho: '',
   };
   const last = new Map<number, [number, number, number]>();
-  for (let step = 0; step < FOLLOW_STEPS; step += 1) {
+  for (let step = 0; step < steps; step += 1) {
     sim.stepMove();
     const seen = new Set<number>();
     for (const p of people) {
@@ -80,6 +151,28 @@ function follow(sim: Sim): Followed {
       if (moved > f.longestStepM) {
         f.longestStepM = moved;
         f.longestStepId = p.id;
+      }
+      if (!isWalkingAStreet(p)) continue;
+      const ei = p.path[p.pathIdx];
+      const e = edges[ei];
+      if (e.kind === 'bridge' || e.kind === 'steps' || e.passerella === true || walkNet.edgeBridgeIdx[ei] !== -1) continue;
+      const off = Math.hypot(p.laneX, p.laneY) >= OFF_MIDDLE_M;
+      const at = fromBridge(p.x, p.y);
+      if (at.m < BESIDE_BRIDGE_M) {
+        f.besideBridge += 1;
+        // (Drifting out from a bridge's foot along a street that carries on past its end is fine; a lane that takes
+        // the walker toward the deck, beside its parapet or back at its end, is not.)
+        if (off && at.m < fromBridge(p.x - p.laneX, p.y - p.laneY).m - 0.01) {
+          f.offBesideBridge += 1;
+          if (!f.offBesideBridgeWho) f.offBesideBridgeWho = `person ${p.id} ${at.m.toFixed(2)} m from bridge ${at.id} at step ${step}`;
+        }
+      }
+      if (sim.tide.passerelleDeployed && onRamp(p.x, p.y)) {
+        f.onRamp += 1;
+        if (off) {
+          f.offOnRamp += 1;
+          if (!f.offOnRampWho) f.offOnRampWho = `person ${p.id} at ${p.x.toFixed(2)}, ${p.y.toFixed(2)} at step ${step}`;
+        }
       }
     }
     for (const id of last.keys()) if (!seen.has(id)) last.delete(id);
@@ -169,6 +262,11 @@ describe('a crowd at 11:30 from the app start (seed 7), followed for two minutes
     expect(followed.bridgeOffMiddle, 'walkers off the middle of a bridge, steps or a passerella').toBe(0);
   });
 
+  it('beside a bridge, a lane never takes a walker nearer its deck than the middle line', () => {
+    expect(followed.besideBridge, 'walker steps beside a bridge').toBeGreaterThan(1000);
+    expect(followed.offBesideBridge, `walker steps taken nearer a deck by their lane (first: ${followed.offBesideBridgeWho})`).toBe(0);
+  });
+
   it('visitors inside a shop, café, bar or museum are not in the street', () => {
     // (Someone just gone in may still be walking back to the door from where they stood: they are in the street.)
     const gone = indoors.filter((p) => p.spotLeg === 'none');
@@ -177,6 +275,31 @@ describe('a crowd at 11:30 from the app start (seed 7), followed for two minutes
       expect(p.state, `person ${p.id}`).toBe('visiting');
       expect(isOnStreet(p), `person ${p.id} is indoors but in the street`).toBe(false);
     }
+  });
+});
+
+describe('a crowd in acqua alta at 09:00 (seed 7), the passerelle out, followed for a minute at 10 Hz', () => {
+  let sim: Sim;
+  let followed: Followed;
+
+  beforeAll(async () => {
+    const layout = await loadDiskLayout();
+    sim = new Sim(layout, { seed: 7, startTime: 9 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
+    sim.setWeather('acqua-alta', true);
+    sim.setMoseMode('lowered', true);
+    sim.run(120);
+    followed = follow(sim, 600);
+  }, 300_000);
+
+  it('walkers keep to the middle of a passerella\'s boarding ramps, as on the passerella', () => {
+    expect(sim.tide.passerelleDeployed).toBe(true);
+    expect(followed.onRamp, 'walker steps on a boarding ramp').toBeGreaterThan(100);
+    expect(followed.offOnRamp, `walker steps off the middle on a boarding ramp (first: ${followed.offOnRampWho})`).toBe(0);
+  });
+
+  it('and beside a bridge a lane never takes them nearer its deck than the middle line', () => {
+    expect(followed.besideBridge, 'walker steps beside a bridge').toBeGreaterThan(500);
+    expect(followed.offBesideBridge, `walker steps taken nearer a deck by their lane (first: ${followed.offBesideBridgeWho})`).toBe(0);
   });
 });
 

@@ -9,6 +9,7 @@
 // - Zero-length trips (such as departing from one's arrival portal) run through the same arrival handler.
 
 import type { CampoPlace, Layout, Pier, Stazio } from '../../shared/layout.ts';
+import { buildPasserellaRamps } from '../../shared/passerelle.ts';
 import { chooseNextActivity, chooseTravelMode, chooseVenueIndex, pickWeighted, type ActivityGoal } from '../behaviour/choice.ts';
 import { angleDiff, clamp, turnToward } from '../behaviour/geometry.ts';
 import { DEFERRED_PATH, WalkNet } from '../city/walk-net.ts';
@@ -137,11 +138,16 @@ function turnPaceFactor(heading: number, want: number): number {
   return err <= slow ? 1 : Math.max(0, (Math.PI - err) / (Math.PI - slow));
 }
 
-/** Length of a flat [x, y, z, ...] route on the ground. */
 /** `laneRoom` tests a street every this many metres along it, and cuts a walker's offset back by these shares. */
 const LANE_SAMPLE_M = 1.5;
 const LANE_ROOM_SHARES = [1, 0.75, 0.5, 0.25] as const;
+/** `laneRoom` looks for a bridge's foot beside the lane every this many metres along it (a foot is narrow). */
+const LANE_BRIDGE_SAMPLE_M = 0.5;
+/** Walkers keep to the middle line this far past where their lane would pass a bridge's foot or the foot of a deployed
+ *  passerella's boarding ramp. */
+const LANE_CLEAR_MARGIN_M = 0.5;
 
+/** Length of a flat [x, y, z, ...] route on the ground. */
 function routeLength(route: readonly number[]): number {
   let total = 0;
   for (let i = 0; i + 5 < route.length; i += 3) {
@@ -217,6 +223,13 @@ export class PeopleSim {
   private readonly laneHalf: Float64Array;
   /** `laneRoom` results, two per edge (right, then left of its a-to-b way); -1 until first asked for. */
   private readonly laneRooms: Float64Array;
+  /** For each street edge's a and b ends, how far from that end the edge runs down a passerella's boarding ramp, and
+   *  the margin past its foot (0 where no ramp starts). */
+  private readonly rampZoneA: Float64Array;
+  private readonly rampZoneB: Float64Array;
+  /** For each street edge and side (`k` as in `laneRooms`), how far from its a end (`[k * 2]`) and b end
+   *  (`[k * 2 + 1]`) the lane on that side passes beside a bridge's foot, and the margin past it; set with the room. */
+  private readonly laneBridgeZones: Float64Array;
   private readonly spots: StandingSpots;
   private readonly campoWeights: Float64Array;
   private slowTickStamp = 0;
@@ -254,6 +267,14 @@ export class PeopleSim {
       this.laneHalf[i] = overBridge ? 0 : clamp(e.width / 2 - CONFIG.people.laneWallClearM, 0, CONFIG.people.laneMaxOffsetM);
     }
     this.laneRooms = new Float64Array(nEdges * 2).fill(-1);
+    this.laneBridgeZones = new Float64Array(nEdges * 4);
+    this.rampZoneA = new Float64Array(nEdges);
+    this.rampZoneB = new Float64Array(nEdges);
+    for (const r of buildPasserellaRamps(layout.streets)) {
+      const zone = r.len + LANE_CLEAR_MARGIN_M;
+      if (r.atA) this.rampZoneA[r.edge] = Math.max(this.rampZoneA[r.edge], zone);
+      else this.rampZoneB[r.edge] = Math.max(this.rampZoneB[r.edge], zone);
+    }
     this.spots = new StandingSpots(this.walkNet, layout, (x, y, clearM) => marine.isOpenGround(x, y, clearM));
     this.campoWeights = new Float64Array(layout.places.campi.length);
 
@@ -1216,10 +1237,18 @@ export class PeopleSim {
     }
     const edges = this.walkNet.streets.edges;
     const edgeIdx = p.path[p.pathIdx];
-    const want0 = edges[edgeIdx].a === p.nodeId ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx];
+    const fromA0 = edges[edgeIdx].a === p.nodeId;
+    const want0 = fromA0 ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx];
     // Reads the symmetric Pass-1 edgeOccupancy snapshot (cached per 1 Hz second across all 10 Hz movement sub-steps!);
-    // someone still turning to face the street slows to turn.
-    const spd = p.paceMs * this.edgeSpeedMult(edgeIdx, tide, isPorter) * turnPaceFactor(p.heading, want0);
+    // someone still turning to face the street slows to turn, and on a bridge's steps they slow where it is steep.
+    const spd = this.stairSpeed(
+      p.paceMs * this.edgeSpeedMult(edgeIdx, tide, isPorter) * turnPaceFactor(p.heading, want0),
+      p.paceMs,
+      edgeIdx,
+      fromA0,
+      p.edgeProgressM,
+      tide.passerelleDeployed,
+    );
     p.speedMs = spd;
     p.edgeProgressM += spd * dt;
     while (p.pathIdx < pathLen && p.edgeProgressM >= this.edgeGeoLengths[p.path[p.pathIdx]]) {
@@ -1233,7 +1262,7 @@ export class PeopleSim {
     if (p.pathIdx < pathLen) {
       const curIdx = p.path[p.pathIdx];
       const fromA = edges[curIdx].a === p.nodeId;
-      this.laneTarget(p, curIdx, fromA, p.edgeProgressM);
+      this.laneTarget(p, curIdx, fromA, p.edgeProgressM, tide.passerelleDeployed);
       this.easeLane(p, dt);
       this.placeOnEdge(p, curIdx, fromA, p.edgeProgressM, tide.passerelleDeployed);
       p.heading = turnToward(p.heading, fromA ? this.edgeHeadingAB[curIdx] : this.edgeHeadingBA[curIdx], maxTurn);
@@ -1248,6 +1277,17 @@ export class PeopleSim {
       p.z = this.walkNet.elev(p.nodeId);
       p.heading = turnToward(p.heading, want0, maxTurn);
     }
+  }
+
+  /** The speed someone making `speed` along level ground keeps at `progM` along edge `edgeIdx` (walked from its a end
+   *  when `fromA`): where a bridge's steps are steep they slow to climb or descend no faster than
+   *  `CONFIG.people.stairClimbMs`, though never below `stairMinPaceShare` of their pace, nor faster than `speed`. */
+  private stairSpeed(speed: number, paceMs: number, edgeIdx: number, fromA: boolean, progM: number, passerelleDeployed: boolean): number {
+    if (this.walkNet.edgeBridgeIdx[edgeIdx] === -1) return speed;
+    const t = clamp(progM / this.edgeGeoLengths[edgeIdx], 0, 1);
+    const slope = this.walkNet.slopeOnEdge(edgeIdx, fromA ? t : 1 - t, passerelleDeployed);
+    if (speed * slope <= CONFIG.people.stairClimbMs) return speed;
+    return Math.min(speed, Math.max(CONFIG.people.stairClimbMs / slope, CONFIG.people.stairMinPaceShare * paceMs));
   }
 
   /** Puts `p` at `progM` along street edge `edgeIdx` (walked from its a end when `fromA`), off the middle line by their
@@ -1266,14 +1306,21 @@ export class PeopleSim {
   /** The lane offset `p` makes for at `progM` along edge `edgeIdx` of their path (into `laneTx`, `laneTy`): their own
    *  side of the street, as far over as the narrowest street within `laneLookaheadM` ahead allows, and the middle line
    *  on and before a bridge, steps or a passerella and at the end of the walk. */
-  private laneTarget(p: Person, edgeIdx: number, fromA: boolean, progM: number): void {
+  private laneTarget(p: Person, edgeIdx: number, fromA: boolean, progM: number, passerelleDeployed: boolean): void {
     // (The side of the way they walk: their right for a positive laneSide.)
     const right = p.laneSide >= 0;
     let half = this.laneRoom(edgeIdx, fromA === right);
+    const look = CONFIG.people.laneLookaheadM;
+    let ahead = this.edgeGeoLengths[edgeIdx] - progM;
+    if (
+      half > 0 &&
+      (progM < this.laneClearZone(edgeIdx, fromA === right, fromA, passerelleDeployed) ||
+        ahead < this.laneClearZone(edgeIdx, fromA === right, !fromA, passerelleDeployed) + look)
+    ) {
+      half = 0;
+    }
     if (half > 0) {
       const edges = this.walkNet.streets.edges;
-      const look = CONFIG.people.laneLookaheadM;
-      let ahead = this.edgeGeoLengths[edgeIdx] - progM;
       let node = fromA ? edges[edgeIdx].b : edges[edgeIdx].a;
       for (let k = p.pathIdx + 1; ahead < look && half > 0; k += 1) {
         if (k >= p.path.length) {
@@ -1282,8 +1329,16 @@ export class PeopleSim {
         }
         const next = p.path[k];
         const nextFromA = edges[next].a === node;
-        const room = this.laneRoom(next, nextFromA === right);
+        const nextRight = nextFromA === right;
+        const room = this.laneRoom(next, nextRight);
         if (room < half) half = room;
+        if (
+          half > 0 &&
+          (this.laneClearZone(next, nextRight, nextFromA, passerelleDeployed) > 0 ||
+            ahead + this.edgeGeoLengths[next] < this.laneClearZone(next, nextRight, !nextFromA, passerelleDeployed) + look)
+        ) {
+          half = 0;
+        }
         ahead += this.edgeGeoLengths[next];
         node = nextFromA ? edges[next].b : edges[next].a;
       }
@@ -1309,6 +1364,8 @@ export class PeopleSim {
     if (known >= 0) return known;
     const half = this.laneHalf[edgeIdx];
     let room = 0;
+    let zoneA = 0;
+    let zoneB = 0;
     const e = this.walkNet.streets.edges[edgeIdx];
     const ax = this.walkNet.x(e.a);
     const ay = this.walkNet.y(e.a);
@@ -1338,9 +1395,34 @@ export class PeopleSim {
           break;
         }
       }
+      // Where the lane at that offset passes beside the foot of a bridge (one the walker crosses, or only passes by),
+      // they keep to the middle line from the nearer end of the street out to there and a margin past it, so nobody
+      // drifts onto a bridge's steps or its parapet (a foot is narrow, so the lane is tested finely).
+      if (room > 0) {
+        const geo = this.edgeGeoLengths[edgeIdx];
+        const nb = Math.max(1, Math.ceil(len / LANE_BRIDGE_SAMPLE_M));
+        for (let i = 0; i <= nb; i += 1) {
+          const t = i / nb;
+          if (!this.spots.nearBridge(ax + dx * t + nx * room, ay + dy * t + ny * room)) continue;
+          if (t <= 0.5) zoneA = Math.max(zoneA, t * geo + LANE_CLEAR_MARGIN_M);
+          else zoneB = Math.max(zoneB, (1 - t) * geo + LANE_CLEAR_MARGIN_M);
+        }
+      }
     }
+    this.laneBridgeZones[k * 2] = zoneA;
+    this.laneBridgeZones[k * 2 + 1] = zoneB;
     this.laneRooms[k] = room;
     return room;
+  }
+
+  /** How far from its a end (`atA`) or b end a walker on the given side of edge `edgeIdx` keeps to the middle line:
+   *  where their lane would pass a bridge's foot, or down a deployed passerella's boarding ramp (0 where neither). */
+  private laneClearZone(edgeIdx: number, rightOfAB: boolean, atA: boolean, passerelleDeployed: boolean): number {
+    this.laneRoom(edgeIdx, rightOfAB);
+    const bridge = this.laneBridgeZones[(edgeIdx * 2 + (rightOfAB ? 0 : 1)) * 2 + (atA ? 0 : 1)];
+    if (!passerelleDeployed) return bridge;
+    const ramp = atA ? this.rampZoneA[edgeIdx] : this.rampZoneB[edgeIdx];
+    return ramp > bridge ? ramp : bridge;
   }
 
   /** Drifts `p`'s lane offset toward (`laneTx`, `laneTy`) no faster than `laneShiftMs`. */
@@ -1576,6 +1658,8 @@ export class PeopleSim {
     }
     if (p.spotLeg !== 'none' || p.pathIdx >= p.path.length) return false;
     const edgeIdx = p.path[p.pathIdx];
+    // (On a bridge the pace changes with the steps underfoot, so the sub-steps take it.)
+    if (this.walkNet.edgeBridgeIdx[edgeIdx] !== -1) return false;
     const fromA = this.walkNet.streets.edges[edgeIdx].a === p.nodeId;
     if (p.heading !== (fromA ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx])) return false;
     const spd = p.paceMs * this.edgeSpeedMult(edgeIdx, tide, isPorter);
@@ -1586,9 +1670,11 @@ export class PeopleSim {
     for (let k = 0; k < nSub; k += 1) prog += step;
     // The lane offset must already be where it is going and stay there all second: the target only ever comes in
     // as the walker goes on along one street, so the same target at both ends means the same target throughout.
-    this.laneTarget(p, edgeIdx, fromA, startProg);
+    // (Past a bridge's foot or down a passerella's ramp the target goes out again, which the sub-steps take.)
+    if (startProg < this.laneClearZone(edgeIdx, fromA === (p.laneSide >= 0), fromA, tide.passerelleDeployed)) return false;
+    this.laneTarget(p, edgeIdx, fromA, startProg, tide.passerelleDeployed);
     if (p.laneX !== this.laneTx || p.laneY !== this.laneTy) return false;
-    this.laneTarget(p, edgeIdx, fromA, prog);
+    this.laneTarget(p, edgeIdx, fromA, prog, tide.passerelleDeployed);
     if (p.laneX !== this.laneTx || p.laneY !== this.laneTy) return false;
     p.speedMs = spd;
     p.edgeProgressM = prog;
