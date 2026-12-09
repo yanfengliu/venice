@@ -399,6 +399,53 @@ try {
   await check('H hides HUD panels while keeping ODbL credit visible', hiddenOk);
   await page.keyboard.press('KeyH');
 
+  // A start-up that fails must say so on the loading card, whichever step fails: a card left standing on its
+  // last progress line looks like a slow load. Each case opens the page afresh with one step made to fail from
+  // outside (a start-up mark that throws, or an asset that never arrives) and reads the card.
+  const FAILED_STARTS = [
+    { name: 'the staged world build', mark: 'venice:static-world', says: /^Venice could not start: .*injected start-up failure/ },
+    { name: 'the last step before the card lifts', mark: 'venice:warm', says: /^Venice could not start: .*injected start-up failure/ },
+    { name: 'the arrival of an asset', abort: '**/data/buildings-e.json', says: /^Failed to load Venice assets: \S/ },
+  ];
+  for (const failure of FAILED_STARTS) {
+    // Its own page: the errors it logs are the point of the case, not failures of the gate
+    const failing = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
+    if (failure.mark) {
+      await failing.addInitScript((name) => {
+        const real = performance.mark.bind(performance);
+        performance.mark = (markName, ...rest) => {
+          if (markName === name) throw new Error('injected start-up failure');
+          return real(markName, ...rest);
+        };
+      }, failure.mark);
+    }
+    if (failure.abort) await failing.route(failure.abort, (route) => route.abort());
+    await failing.goto(`http://127.0.0.1:${port}/?t=11:30&view=san-marco`);
+    const card = await failing
+      .waitForFunction(() => document.querySelector('#loading')?.classList.contains('is-failed') === true, null, { timeout: 120_000 })
+      .then(() =>
+        failing.evaluate(() => {
+          const text = document.querySelector('#loading-text');
+          const box = text.getBoundingClientRect();
+          return {
+            text: text.textContent ?? '',
+            // On screen and readable: the card is up, and the line with the reason has a size inside the window
+            shown: getComputedStyle(document.querySelector('#loading')).display !== 'none',
+            readable: box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= window.innerHeight,
+            ready: window.__venice?.ready === true,
+          };
+        }),
+      )
+      .catch(() => null);
+    await check(
+      `a start-up that fails at ${failure.name} says so on the loading card`,
+      card !== null && card.shown && card.readable && !card.ready && failure.says.test(card.text),
+      card ? `"${card.text.slice(0, 90)}"` : 'the card never said that start-up had failed',
+    );
+    await failing.screenshot({ path: join(outDir, `failed-start-${failure.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}.png`) });
+    await failing.close();
+  }
+
   writeFileSync(join(outDir, 'controls-report.json'), `${JSON.stringify({ gpu, passed: results.filter((r) => r.ok).length, total: results.length, errors, results }, null, 2)}\n`);
   console.log(`controls: ${results.filter((r) => r.ok).length}/${results.length} passed`);
 } catch (err) {

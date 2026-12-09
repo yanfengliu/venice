@@ -3,7 +3,7 @@
 // owner's real display configuration (2560x1440 CSS pixels at device pixel ratio 2), and measures how long
 // the page takes to show living Venice and how long it ever freezes on the way.
 //
-// It passes when, taking the median of the runs:
+// It passes when, in every one of its runs (load-verdict.ts: the worst run is judged, not the typical one):
 //   - the first frame the viewer sees is on screen within LIMITS.firstFrameMs of navigation,
 //   - no main-thread task ran longer than LIMITS.longestTaskMs,
 //   - no frame in the five seconds after that took longer than LIMITS.longestFrameMs,
@@ -17,6 +17,7 @@ import { createServer } from 'node:http';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { loadVerdict } from './load-verdict.ts';
 import { sweepFolder } from './prune.ts';
 import { BUSY, DEVICE_PIXEL_RATIO, loadPerCore, minRatioFor } from './windows.mjs';
 
@@ -65,14 +66,6 @@ const server = createServer((req, res) => {
 });
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
 const port = server.address().port;
-
-const median = (values) => {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = sorted.length >> 1;
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-};
-
-/** Machine load per core over the last minute: above about 0.5, something else is competing for the machine. */
 
 const errors = [];
 const results = [];
@@ -195,17 +188,12 @@ try {
 
   const loadAfter = loadPerCore();
   const busy = Math.max(loadBefore, loadAfter) > BUSY;
-  const summary = {
-    firstFrameMs: median(results.map((r) => r.firstFrameMs)),
-    longestTaskMs: median(results.map((r) => r.longestTaskMs)),
-    longestFrameMs: median(results.map((r) => r.longestFrameMs)),
-  };
-  const failures = [];
+  // Every run must meet every limit; the median is reported beside the worst to show how far apart they were
+  const verdict = loadVerdict(results, LIMITS);
+  const summary = verdict.worst;
+  const failures = [...verdict.failures];
   const pinned = /(^|&)(ratio|capture)=/.test(extraQuery);
   const minRatio = Math.min(dpr, minRatioFor(width, height));
-  if (!(summary.firstFrameMs <= LIMITS.firstFrameMs)) failures.push(`first frame after ${summary.firstFrameMs} ms (limit ${LIMITS.firstFrameMs})`);
-  if (!(summary.longestTaskMs <= LIMITS.longestTaskMs)) failures.push(`a main-thread task of ${summary.longestTaskMs} ms (limit ${LIMITS.longestTaskMs})`);
-  if (!(summary.longestFrameMs <= LIMITS.longestFrameMs)) failures.push(`a frame of ${summary.longestFrameMs} ms after loading (limit ${LIMITS.longestFrameMs})`);
   for (const [i, r] of results.entries()) {
     // The first frame the viewer sees must find every program built: building one freezes it
     if (r.programs.programsAfterFirstFrame !== r.programs.programsAtReady) {
@@ -226,8 +214,9 @@ try {
     }
   }
   console.log(
-    `load: median first frame ${summary.firstFrameMs} ms (limit ${LIMITS.firstFrameMs}), longest task ${summary.longestTaskMs} ms (limit ${LIMITS.longestTaskMs}), ` +
-      `longest frame after loading ${summary.longestFrameMs} ms (limit ${LIMITS.longestFrameMs}) at ${width}x${height} @ ${dpr}x; machine load per core ${loadBefore.toFixed(2)} -> ${loadAfter.toFixed(2)}`,
+    `load: worst of ${results.length} runs: first frame ${summary.firstFrameMs} ms (limit ${LIMITS.firstFrameMs}), longest task ${summary.longestTaskMs} ms (limit ${LIMITS.longestTaskMs}), ` +
+      `longest frame after loading ${summary.longestFrameMs} ms (limit ${LIMITS.longestFrameMs}) at ${width}x${height} @ ${dpr}x; ` +
+      `medians ${verdict.median.firstFrameMs} / ${verdict.median.longestTaskMs} / ${verdict.median.longestFrameMs} ms; machine load per core ${loadBefore.toFixed(2)} -> ${loadAfter.toFixed(2)}`,
   );
   for (const f of failures) errors.push(`load: ${f}`);
   if (failures.length && busy) {
@@ -235,7 +224,7 @@ try {
   }
   writeFileSync(
     join(outDir, 'load.json'),
-    `${JSON.stringify({ size: [width, height], dpr, limits: LIMITS, summary, loadPerCore: [loadBefore, loadAfter], busy, runs: results, errors }, null, 2)}\n`,
+    `${JSON.stringify({ size: [width, height], dpr, limits: LIMITS, summary, median: verdict.median, loadPerCore: [loadBefore, loadAfter], busy, runs: results, errors }, null, 2)}\n`,
   );
   console.log(`load report in ${join(outDir, 'load.json')}`);
 } catch (err) {

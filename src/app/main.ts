@@ -47,10 +47,25 @@ const loadingFill = document.querySelector<HTMLElement>('#loading-fill')!;
 const loadingText = document.querySelector<HTMLElement>('#loading-text')!;
 
 const setProgress = (fraction: number, text: string): void => {
+  // A failure stays on the card: assets still arriving after one has failed report their progress too
+  if (loading.classList.contains('is-failed')) return;
   loadingFill.style.width = `${Math.round(fraction * 100)}%`;
   loadingText.textContent = text;
 };
 
+
+/**
+ * Says on the loading card that Venice is not coming, and why. The first message stands: the step that failed
+ * knows best what went wrong, and the catch at the end of start-up must not write over it.
+ */
+const showFailure = (text: string): void => {
+  if (!loading.classList.contains('is-failed')) {
+    loadingFill.style.width = '0%';
+    loadingText.textContent = text;
+  }
+  loading.classList.add('is-failed');
+  loading.classList.remove('is-hidden');
+};
 
 /** Hands the thread back to the browser for one turn so it can paint the progress bar, then resumes. */
 const breathe = createBreather();
@@ -101,8 +116,7 @@ async function start(): Promise<void> {
   } catch (err: unknown) {
     stage.dispose();
     const msg = err instanceof Error ? err.message : String(err);
-    setProgress(0, `Failed to load Venice assets: ${msg}`);
-    loading.classList.remove('is-hidden');
+    showFailure(`Failed to load Venice assets: ${msg}`);
     throw err;
   }
   mark('assets');
@@ -619,4 +633,10 @@ async function start(): Promise<void> {
   requestAnimationFrame(loop);
 }
 
-void start();
+// Start-up is a long chain of steps (assets, the staged build, the simulation's warm-up, shader compilation,
+// the first frames), and any of them can fail. Whichever does, the viewer is told: a card left standing on its
+// last progress line looks like a slow load, and they wait for a city that is not coming.
+start().catch((err: unknown) => {
+  showFailure(`Venice could not start: ${err instanceof Error ? err.message : String(err)}`);
+  console.error(err);
+});
