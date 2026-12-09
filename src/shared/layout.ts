@@ -199,6 +199,11 @@ export interface BuildingData {
   /** Eave height in metres. */
   h: number;
   roof: RoofKind;
+  /**
+   * The cupolas the map marks on a domed church, flat [x, y, radius, ...] in metres: each is drawn where it
+   * stands. A domed building without this list carries one dome over its middle.
+   */
+  domes?: number[];
   /** Palette tone index 0..15. */
   tone: number;
   kind: BuildingKind;

@@ -121,6 +121,69 @@ function inscribedRadius(x: number, y: number, poly: readonly number[]): number 
   return best === Infinity ? 0 : best;
 }
 
+/**
+ * Where a dome fits best on a footprint: the point farthest from every wall, the walls of its courtyards
+ * included, and how far that is. A church with a cloister beside it has its centre in the cloister or outside
+ * the walls altogether, and a dome placed there was never drawn.
+ */
+function widestSpot(poly: readonly number[], holes: readonly number[][] | undefined): { x: number; y: number; r: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < poly.length; i += 2) {
+    minX = Math.min(minX, poly[i]);
+    maxX = Math.max(maxX, poly[i]);
+    minY = Math.min(minY, poly[i + 1]);
+    maxY = Math.max(maxY, poly[i + 1]);
+  }
+  const clear = (x: number, y: number): number => {
+    let r = inscribedRadius(x, y, poly);
+    for (const hole of holes ?? []) {
+      if (r <= 0) break;
+      // Inside a courtyard there is no roof to stand on; outside it, its walls are walls like any other
+      r = pointInFlatRing(x, y, hole) ? 0 : Math.min(r, distanceToRing(x, y, hole));
+    }
+    return r;
+  };
+  let best = { x: (minX + maxX) / 2, y: (minY + maxY) / 2, r: 0 };
+  best.r = clear(best.x, best.y);
+  // A coarse grid over the footprint, then twice a finer one around the best point: fixed work, fixed answer
+  let step = Math.max(0.5, Math.max(maxX - minX, maxY - minY) / 32);
+  let x0 = minX;
+  let x1 = maxX;
+  let y0 = minY;
+  let y1 = maxY;
+  for (let pass = 0; pass < 3; pass += 1) {
+    for (let y = y0; y <= y1 + 1e-9; y += step) {
+      for (let x = x0; x <= x1 + 1e-9; x += step) {
+        const r = clear(x, y);
+        if (r > best.r) best = { x, y, r };
+      }
+    }
+    x0 = best.x - step;
+    x1 = best.x + step;
+    y0 = best.y - step;
+    y1 = best.y + step;
+    step /= 4;
+  }
+  return best;
+}
+
+/** Distance from `(x, y)` to the nearest edge of ring `ring`. */
+function distanceToRing(x: number, y: number, ring: readonly number[]): number {
+  let best = Infinity;
+  for (let i = 0; i < ring.length; i += 2) {
+    const j = (i + 2) % ring.length;
+    const edx = ring[j] - ring[i];
+    const edy = ring[j + 1] - ring[i + 1];
+    const l2 = edx * edx + edy * edy;
+    const t = l2 > 1e-6 ? Math.max(0, Math.min(1, ((x - ring[i]) * edx + (y - ring[i + 1]) * edy) / l2)) : 0;
+    best = Math.min(best, Math.hypot(x - (ring[i] + edx * t), y - (ring[i + 1] + edy * t)));
+  }
+  return best;
+}
+
 /** Lead sheet is laid at a low pitch, in bays about 0.75 m wide between rolled seams. */
 const LEAD_PITCH = 0.22;
 const LEAD_UV_SCALE = 1 / 24;
@@ -515,6 +578,81 @@ function chimneyFitsFootprint(
   return true;
 }
 
+/** The brick of Venetian church walls, a shade browner than a campanile's. */
+const CHURCH_BRICK = rgb(0xa85f47);
+/** Dark glass in the windows of a church. Exported for the test that finds them by this colour. */
+export const CHURCH_GLASS = rgb(0x232b34);
+/** A church window stands this far proud of the wall plane (m), enough never to fight it for depth. */
+export const CHURCH_WINDOW_OUT_M = 0.04;
+const CHURCH_WINDOW_WIDTH_M = 1.15;
+
+/**
+ * Tall round-headed windows high on the long outer walls of a church, its only openings: one every four and a
+ * half metres or so, from above head height of the nave's side chapels to just under the eaves.
+ */
+function addChurchWindows(stone: MeshBuilder, ring: readonly number[], z0: number, z1: number): void {
+  const h = z1 - z0;
+  const sill = z0 + Math.max(3.2, h * 0.42);
+  const head = z1 - Math.max(1.2, h * 0.09);
+  const half = CHURCH_WINDOW_WIDTH_M / 2;
+  const spring = head - half;
+  // A wall too low for a window taller than it is wide has none
+  if (spring - sill < 1.6) return;
+  // One point of the masonry texture, inside a block: glass has no courses
+  const u = 0.03;
+  const v = 0.012;
+  const n = ring.length;
+  for (let i = 0; i < n; i += 2) {
+    const j = (i + 2) % n;
+    const ax = ring[i];
+    const ay = ring[i + 1];
+    const len = Math.hypot(ring[j] - ax, ring[j + 1] - ay);
+    if (len < 7) continue;
+    const ux = (ring[j] - ax) / len;
+    const uy = (ring[j + 1] - ay) / len;
+    // Outward of a counter-clockwise ring
+    const ox = uy * CHURCH_WINDOW_OUT_M;
+    const oy = -ux * CHURCH_WINDOW_OUT_M;
+    const count = Math.max(1, Math.floor((len - 2.5) / 4.5));
+    for (let k = 0; k < count; k += 1) {
+      const t = ((k + 0.5) / count) * len;
+      const mx = ax + ux * t + ox;
+      const my = ay + uy * t + oy;
+      const lx = mx - ux * half;
+      const ly = my - uy * half;
+      const rx = mx + ux * half;
+      const ry = my + uy * half;
+      stone.quad(lx, ly, sill, rx, ry, sill, rx, ry, spring, lx, ly, spring, CHURCH_GLASS, u, v, u, v);
+      // The round head, as a fan from the middle of the springing line
+      const SEGS = 6;
+      for (let q = 0; q < SEGS; q += 1) {
+        const a0 = (Math.PI * q) / SEGS;
+        const a1 = (Math.PI * (q + 1)) / SEGS;
+        const c0 = Math.cos(a0) * half;
+        const c1 = Math.cos(a1) * half;
+        stone.tri(
+          mx,
+          my,
+          spring,
+          mx + ux * c0,
+          my + uy * c0,
+          spring + Math.sin(a0) * half,
+          mx + ux * c1,
+          my + uy * c1,
+          spring + Math.sin(a1) * half,
+          CHURCH_GLASS,
+          u,
+          v,
+          u,
+          v,
+          u,
+          v,
+        );
+      }
+    }
+  }
+}
+
 /** Extrude a flat polygon building footprint (outer ring + CW inner courtyard walls) with damp Istrian plinth & sculpted 3D roof eave cornice. */
 function extrudeFootprint(
   b: BuildingData,
@@ -705,8 +843,13 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     const jitter = 0.93 + ((idx * 2654435761) >>> 24) / 255 * 0.14;
     const color = tint(baseTone, jitter);
     const topZ = baseZ + b.h;
-    const useWindowFacade = b.kind !== 'campanile' && b.kind !== 'warehouse';
-    extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, color, useWindowFacade, idx, useWindowFacade ? cornices : undefined);
+    // A church is a hall of bare brick with a few tall windows, not four storeys of shuttered casements: the
+    // house facade on its walls made every church an apartment block with a dome
+    const isChurch = b.kind === 'church';
+    const useWindowFacade = b.kind !== 'campanile' && b.kind !== 'warehouse' && !isChurch;
+    const wallColor = isChurch ? tint(CHURCH_BRICK, jitter) : color;
+    extrudeFootprint(b, useWindowFacade ? walls : stone, baseZ, topZ, wallColor, useWindowFacade, idx, useWindowFacade ? cornices : undefined);
+    if (isChurch) addChurchWindows(stone, b.poly, baseZ, topZ);
 
     // Roof silhouette with building-aligned UVs (ZERO diagonal world-axis graph paper!)
     const hasHoles = Boolean(b.holes && b.holes.length > 0);
@@ -751,13 +894,27 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
       const roof = pitchedRoof(b.poly, b.holes, coppiPitch(hashUnit(idx, PITCH_SALT)));
       if (roof) emitPitchedRoof(roofs, roof, topZ, roofCol, 0.14, uvOffU, uvOffV);
       else fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, roofCol, 0.14, 0, -rot, uvOffU, uvOffV);
-      const rIns = hasHoles ? 0 : inscribedRadius(cx, cy, b.poly);
-      const r = Math.min(9, rIns * 0.92);
-      if (r >= 2.0) {
-        // A stone drum lifts the dome clear of the roof it stands in
-        const drumTop = topZ + (roof ? roofRiseNear(roof, cx, cy, r) : 0) + 1.5;
-        stone.cylinder(cx, cy, topZ, drumTop, r * 0.97, r * 0.97, 18, istrianTrim, istrianTrim);
-        domes.dome(cx, cy, drumTop - 0.05, r, r * 1.08, 18, 7, rgb(0xa0a8a7));
+      const lead = rgb(0xa0a8a7);
+      const cupola = (x: number, y: number, r: number): void => {
+        // A stone drum lifts the dome clear of the roof it stands in, and a lantern closes its eye
+        const drumTop = topZ + (roof ? roofRiseNear(roof, x, y, r) : 0) + 1.5;
+        stone.cylinder(x, y, topZ, drumTop, r * 0.97, r * 0.97, 18, istrianTrim, istrianTrim);
+        // A little taller than a hemisphere, as Venetian lead domes are
+        const rise = r * 1.08;
+        domes.dome(x, y, drumTop - 0.05, r, rise, 18, 7, lead);
+        const crown = drumTop - 0.05 + rise;
+        stone.cylinder(x, y, crown - r * 0.06, crown + r * 0.3, r * 0.13, r * 0.13, 8, istrianTrim, istrianTrim);
+        domes.cylinder(x, y, crown + r * 0.3, crown + r * 0.52, r * 0.17, 0.02, 8, lead, lead);
+      };
+      const marked = b.domes;
+      if (marked && marked.length >= 3) {
+        // The cupolas the map marks, each where it stands and as wide as it is
+        for (let k = 0; k + 2 < marked.length; k += 3) cupola(marked[k], marked[k + 1], marked[k + 2]);
+      } else {
+        // No cupola mapped: one dome over the widest part of the church, where its crossing would be
+        const spot = widestSpot(b.poly, b.holes);
+        const r = Math.min(9, spot.r * 0.92);
+        if (r >= 2.0) cupola(spot.x, spot.y, r);
       }
     } else if (b.roof === 'flat') {
       fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, tint(roofCol, 0.88), 0.14, 0, -rot, uvOffU, uvOffV);

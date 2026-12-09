@@ -306,6 +306,8 @@ const WATER_FRAG = /* glsl */ `
     vec3 R = reflect(-V, N);
     vec3 refl = skyColor * mix(0.6, 0.35, clamp(R.y, 0.0, 1.0));
     float arch = 0.0;
+    float solid = 0.0;
+    float nightFactor = clamp(1.0 - uDay * 1.1, 0.0, 1.0);
     if (uHasReflection > 0.5 && vMirrorCoord.w > 0.001) {
       vec2 reflUv = vMirrorCoord.xy / vMirrorCoord.w;
       float edgeFade =
@@ -322,20 +324,25 @@ const WATER_FRAG = /* glsl */ `
       vec4 tap2 = texture2D(uReflectionMap, clamp(sampleUv - vec2(0.0, blurY), vec2(0.002), vec2(0.998)));
       vec4 mirror = tap0 * 0.5 + (tap1 + tap2) * 0.25;
       arch = smoothstep(0.08, 0.62, mirror.a) * edgeFade;
+      // Along the outline of a reflection a sample is part wall and part sky, and by day the sky is far
+      // brighter than a shaded wall. Counted as wall, such a sample showed the sky undimmed and with a wall's
+      // stronger reflection, which drew a bright blue line around every reflected building. By day only a
+      // sample that is nearly all wall counts as wall; at night, when the sky is dark, thin lanterns and masts
+      // still do.
+      solid = mix(smoothstep(0.72, 0.98, mirror.a) * edgeFade, arch, smoothstep(0.55, 1.0, nightFactor));
       // The stage draws its sky about three times brighter than the fill light it gives the city.
       // Seen steeply, the mirrored sky is brought down to that fill so shaded canals stay green
       // and not sky blue; toward grazing angles it rises to the drawn sky so far water meets the horizon.
-      float skyMatch = mix(mix(0.4, 1.0, smoothstep(0.08, 0.55, fresnel)), 1.0, arch);
+      float skyMatch = mix(mix(0.4, 1.0, smoothstep(0.08, 0.55, fresnel)), 1.0, solid);
       // The sun's own disc would mirror as blocky blobs at this resolution; the glitter below draws it instead.
       // The ripples stop bending the mirror toward the screen edges (edgeFade), so no sample leaves it.
       refl = min(mirror.rgb, vec3(6.0)) * skyMatch;
     }
     // Calm canal water shows bright facades a little more readily than Fresnel alone would
-    float reflectance = mix(fresnel, clamp(mix(0.05, 0.9, pow(1.0 - ndv, 3.0)), 0.0, 0.9), arch);
+    float reflectance = mix(fresnel, clamp(mix(0.05, 0.9, pow(1.0 - ndv, 3.0)), 0.0, 0.9), solid);
     vec3 color = mix(body, refl, reflectance);
 
     // Lit windows and lanterns shimmer on the night canals
-    float nightFactor = clamp(1.0 - uDay * 1.1, 0.0, 1.0);
     float reflLum = dot(refl, vec3(0.2126, 0.7152, 0.0722));
     color += refl * (smoothstep(0.18, 0.75, reflLum) * nightFactor * arch * 1.2);
 
