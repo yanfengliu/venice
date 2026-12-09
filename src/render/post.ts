@@ -525,6 +525,36 @@ export class PostPipeline {
     return { calls, triangles };
   }
 
+  /**
+   * Starts compiling every program a frame needs (the scene's, for the target the scene is drawn into, and this
+   * pipeline's own) and resolves when the GPU has them all. Nothing is drawn and nothing waits: the compiles run
+   * on the GPU's own threads, so the caller can carry on with other start-up work meanwhile.
+   * The mirror pass draws the same scene into a target of the same kind, so it shares the scene's programs.
+   */
+  compileAsync(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera): Promise<void> {
+    const prevTarget = renderer.getRenderTarget();
+    const prevMaterial = this.quadMesh.material;
+    const waits: Promise<unknown>[] = [];
+    // A program is built for the target it draws into: only the screen gets tone mapping and sRGB encoding
+    renderer.setRenderTarget(this.sceneRT);
+    waits.push(renderer.compileAsync(scene, camera));
+    const passes: [THREE.ShaderMaterial, THREE.WebGLRenderTarget | null][] = [
+      [this.aoMat, this.aoRT],
+      [this.aoBlurMat, this.aoBlurRT],
+      [this.bloomExtractMat, this.bloomA],
+      [this.bloomBlurMat, this.bloomB],
+      [this.compositeMat, null],
+    ];
+    for (const [material, target] of passes) {
+      this.quadMesh.material = material;
+      renderer.setRenderTarget(target);
+      waits.push(renderer.compileAsync(this.quadScene, this.quadCam));
+    }
+    this.quadMesh.material = prevMaterial;
+    renderer.setRenderTarget(prevTarget);
+    return Promise.all(waits).then(() => undefined);
+  }
+
   dispose(): void {
     this.quadGeo.dispose();
     this.depthTex.dispose();

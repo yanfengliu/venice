@@ -10,7 +10,7 @@ import { assertRequiredModels, loadModels, type Models } from '../render/models/
 import { loadHumanoidMotions, type HumanoidMotionAtlas } from '../render/models/motions.ts';
 import { Stage } from '../render/stage.ts';
 import { buildStreetLife } from '../render/static/street-life.ts';
-import { buildStaticWorld } from '../render/world.ts';
+import { buildStaticWorldStaged } from '../render/world.ts';
 import { formatClock } from '../shared/sun.ts';
 import { CONFIG } from '../sim/config.ts';
 import { Sim } from '../sim/sim.ts';
@@ -24,6 +24,7 @@ import { createOpsPanel } from '../ui/ops.ts';
 import { firstOpaqueOccluderDist, pickEntity, positionOfSelection, screenOf, type Selection } from './inspect.ts';
 import { loadLayout } from './layout-loader.ts';
 import { PRESETS, presetById } from './presets.ts';
+import { WARM_UP_S, createBreather, warmUpInSlices } from './warm-up.ts';
 
 declare global {
   interface Window {
@@ -50,12 +51,24 @@ const setProgress = (fraction: number, text: string): void => {
   loadingText.textContent = text;
 };
 
-const nextFrame = (): Promise<void> => new Promise((r) => requestAnimationFrame(() => r()));
+
+/** Hands the thread back to the browser for one turn so it can paint the progress bar, then resumes. */
+const breathe = createBreather();
+
+/** Longest stretch of simulation warm-up run before the thread is handed back (ms). */
+const WARM_SLICE_MS = 40;
 
 /** Start-up stage marks (ms since navigation start), read by the load gate in tools/visual/. */
 const mark = (name: string): void => {
   performance.mark(`venice:${name}`);
 };
+
+/**
+ * Shader programs held at three points of start-up, read by the load gate: when the background compile
+ * finished, when the loading card lifted, and after the first frame the viewer sees. A first frame that has to
+ * build programs freezes, so the last two must be equal.
+ */
+const startup = { programsCompiledAhead: 0, programsAtReady: 0, programsAfterFirstFrame: 0 };
 
 async function start(): Promise<void> {
   const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
@@ -87,12 +100,18 @@ async function start(): Promise<void> {
   }
   mark('assets');
   setProgress(0.68, 'Building palazzi, canals, bridges & lagoon water…');
-  await nextFrame();
+  await breathe();
 
   mark('build-begin');
-  const world = buildStaticWorld(layout, models);
+  // The city is built a part at a time, with the thread handed back between parts
+  const STAGE_PROGRESS = { ground: 0.72, buildings: 0.76, bridges: 0.78, props: 0.8 } as const;
+  const world = await buildStaticWorldStaged(layout, models, (built) => {
+    setProgress(STAGE_PROGRESS[built], 'Building palazzi, canals, bridges & lagoon water…');
+    return breathe();
+  });
   mark('static-world');
   const streetLife = buildStreetLife(layout, models);
+  await breathe();
   const pickOccluders: THREE.Object3D[] = [...world.occluders, streetLife.group];
   const vesselLayer = new VesselLayer(models, motionAtlas);
   const peopleLayer = new PeopleLayer(models, layout, motionAtlas);
@@ -101,6 +120,12 @@ async function start(): Promise<void> {
   stage.bindReflectiveMaterials(stage.scene);
   stage.onResize((w, h) => world.resize(w, h));
   mark('layers');
+  // Every shader program a frame needs starts compiling now, on the GPU's own threads, while this thread
+  // goes on to warm the simulation up. Drawing them cold instead froze the first frame for over a second.
+  const programsReady = Promise.all([stage.compileAsync(), world.compileAsync(stage.renderer, stage.camera)]).then(() => {
+    mark('programs');
+    startup.programsCompiledAhead = stage.programCount;
+  });
   const reflectionHidden: THREE.Object3D[] = [
     ...stage.reflectionHidden,
     ...world.reflectionHidden,
@@ -117,11 +142,13 @@ async function start(): Promise<void> {
   const startWeather = (WEATHER_PRESETS.some((w) => w.id === params.get('weather')) ? params.get('weather') : 'clear') as WeatherPresetId;
   const startMose = (['auto', 'raised', 'lowered'].includes(params.get('mose') ?? '') ? params.get('mose') : 'auto') as MoseMode;
 
-  const WARM_UP_S = 12 * 60;
-  const createSimAt = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode, feeEur?: number): Sim => {
+  /** A simulation that starts WARM_UP_S before `clockS`, not yet warmed up. */
+  const coldSimFor = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode, feeEur?: number): Sim => {
     const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
-    const fresh = new Sim(layout, { seed, startTime: startAt, weather: weatherId, moseMode: mose, accessFeeEur: feeEur });
-    fresh.warmUp(WARM_UP_S - 1);
+    return new Sim(layout, { seed, startTime: startAt, weather: weatherId, moseMode: mose, accessFeeEur: feeEur });
+  };
+  /** The last second of warm-up, taken in 10 Hz sub-steps so the layers have a previous pose to draw from. */
+  const settleSim = (fresh: Sim): Sim => {
     for (let k = 0; k < CONFIG.moveSubsteps - 1; k += 1) fresh.stepMove(false);
     // Seed prev-tick render snapshot right before the final 0.1 s warm-up sub-step so frame 0 opens mid-stride at 10 Hz / 60 FPS!
     vesselLayer.resetInterpolation();
@@ -132,12 +159,26 @@ async function start(): Promise<void> {
     fresh.stepMove();
     return fresh;
   };
+  const createSimAt = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode, feeEur?: number): Sim => {
+    const fresh = coldSimFor(clockS, weatherId, mose, feeEur);
+    fresh.warmUp(WARM_UP_S - 1);
+    return settleSim(fresh);
+  };
 
-  setProgress(0.88, 'Warming up Grand Canal marine traffic & city economy…');
-  await nextFrame();
+  setProgress(0.82, 'Warming up Grand Canal marine traffic & city economy…');
+  await breathe();
 
   mark('sim-begin');
-  let sim = createSimAt(startClock, startWeather, startMose);
+  // Start-up takes the same warm-up in short slices, handing the thread back between them. The steps and
+  // their order are the same as in one run, so the simulation that results is identical.
+  const cold = coldSimFor(startClock, startWeather, startMose);
+  mark('sim-built');
+  await breathe();
+  await warmUpInSlices(cold, WARM_UP_S - 1, WARM_SLICE_MS, (done) => {
+    setProgress(0.82 + 0.14 * done, 'Warming up Grand Canal marine traffic & city economy…');
+    return breathe();
+  });
+  let sim = settleSim(cold);
   mark('sim');
   const rawSpeed = params.has('speed') ? Number(params.get('speed')) : 1;
   let speed: Speed = (SPEEDS.includes(rawSpeed as Speed) ? rawSpeed : 1) as Speed;
@@ -345,8 +386,10 @@ async function start(): Promise<void> {
     peopleLayer.resetInterpolation();
     stage.forceShadowUpdate();
   };
-  window.__venice = {
-    ready: true,
+  const handle: Record<string, unknown> = {
+    // True once the loading card has lifted: the tools wait on it before they look at or time anything
+    ready: false,
+    startup,
     gpu: stage.gpuName,
     stage,
     world,
@@ -439,9 +482,50 @@ async function start(): Promise<void> {
         peopleLayer.group,
       ),
   };
+  window.__venice = handle;
+
+  /** Poses every layer from the simulation as it stands, `dt` seconds of wall time after the last frame. */
+  const poseFrame = (dt: number): number => {
+    const interpAlpha = Math.min(1, Math.max(0, owed / lastStepDt));
+    const simDt = speed > 0 ? dt : 0;
+    camera.update(dt);
+    const v = camera.view();
+    stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, simDt);
+    const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
+    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera, interpAlpha);
+    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha, lastStepDt);
+    streetLife.update(sim.tide.lagoonLevelM);
+    birdsLayer.update(animSeconds, stage.day);
+    world.update(animSeconds, sim.tide, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
+    return Math.max(0, Math.min(1, (1 - stage.day * 1.15) + stage.golden * 0.25));
+  };
+  const REFLECTION_STRIDE = 4;
+  const drawMirror = (): { calls: number; triangles: number } =>
+    world.renderReflection(stage.renderer, stage.scene, stage.camera, reflectionHidden, REFLECTION_STRIDE);
+  const drawWakes = (): { calls: number; triangles: number } => world.renderWakes(stage.renderer, stage.camera);
+
+  // The first frame uploads every vertex buffer and texture and builds what is left of the programs. It is
+  // drawn here, behind the loading card and a pass at a time, and the card lifts only when the GPU has caught
+  // up, so Venice appears already moving instead of frozen on its first frame.
+  setProgress(0.97, 'Raising the curtain on the lagoon…');
+  await programsReady;
+  await breathe();
+  mark('warm-begin');
+  for (let pass = 0; pass < 2; pass += 1) {
+    const warmBloom = poseFrame(1 / 60);
+    drawMirror();
+    await breathe();
+    drawWakes();
+    stage.render(warmBloom);
+    await breathe();
+  }
+  await stage.whenGpuDone();
+  startup.programsAtReady = stage.programCount;
+  mark('warm');
 
   setProgress(1, 'Ready');
   loading.classList.add('is-hidden');
+  handle.ready = true;
   mark('ready');
 
   let lastFrame = performance.now();
@@ -490,24 +574,18 @@ async function start(): Promise<void> {
       animSeconds += dt * Math.min(speed, 12);
     }
 
-    const interpAlpha = Math.min(1, Math.max(0, owed / lastStepDt));
-    const simDt = speed > 0 ? dt : 0;
-    camera.update(dt);
-    const v = camera.view();
-    stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, simDt);
-    const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
-    const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera, interpAlpha);
-    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha, lastStepDt);
-    streetLife.update(sim.tide.lagoonLevelM);
-    birdsLayer.update(animSeconds, stage.day);
-    world.update(animSeconds, sim.tide, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
-    const reflStride = 4;
-    const reflStats = world.renderReflection(stage.renderer, stage.scene, stage.camera, reflectionHidden, reflStride);
-    const wakeStats = world.renderWakes(stage.renderer, stage.camera);
-    const nightBloom = Math.max(0, Math.min(1, (1 - stage.day * 1.15) + stage.golden * 0.25));
+    const nightBloom = poseFrame(dt);
+    const reflStats = drawMirror();
+    const wakeStats = drawWakes();
     const mainStats = stage.render(nightBloom);
     renderedFrames += 1;
-    if (renderedFrames <= 3) mark(`frame-${renderedFrames}`);
+    if (renderedFrames <= 3) {
+      mark(`frame-${renderedFrames}`);
+      if (renderedFrames === 1) {
+        startup.programsAfterFirstFrame = stage.programCount;
+        void stage.whenGpuDone().then(() => mark('frame-1-shown'));
+      }
+    }
     lastFrameCalls = reflStats.calls + wakeStats.calls + mainStats.calls;
     lastFrameTriangles = reflStats.triangles + wakeStats.triangles + mainStats.triangles;
 

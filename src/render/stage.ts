@@ -358,7 +358,10 @@ export class Stage {
     tmpFogClear.setHex(0xc8dceb).lerp(tmpFogGold, this.golden * 0.72);
     tmpFogClear.lerp(tmpFogCaigo, this.haze);
     this.fog.color.copy(tmpFogNight).lerp(tmpFogClear, this.day);
-    this.fog.density = 0.000066 + Math.pow(this.haze, 2.2) * 0.00145;
+    // Lagoon air is humid even on a clear day: the far shore, four or five kilometres off, stands a
+    // fifth of the way into the sky's colour, which sets the near city in front of the far one.
+    // (0.000105 was tried: from the overview it laid a grey film over the whole city and cost its contrast.)
+    this.fog.density = 0.000082 + Math.pow(this.haze, 2.2) * 0.00145;
 
     // Stars fade in cleanly at night
     const starMat = this.stars.material as THREE.PointsMaterial;
@@ -385,6 +388,45 @@ export class Stage {
 
   render(nightBloom: number): { calls: number; triangles: number } {
     return this.post.render(this.renderer, this.scene, this.camera, nightBloom);
+  }
+
+  /**
+   * Starts compiling the shader programs of everything now in the scene and of the post pipeline, and resolves
+   * when they are ready. Call once the scene is assembled; the first frame then draws without stalling on them.
+   */
+  compileAsync(): Promise<void> {
+    return this.post.compileAsync(this.renderer, this.scene, this.camera);
+  }
+
+  /** How many shader programs the renderer holds. Start-up reports it to show what was compiled ahead of the first frame. */
+  get programCount(): number {
+    return this.renderer.info.programs?.length ?? 0;
+  }
+
+  /**
+   * Resolves when the GPU has finished everything asked of it so far, or after `capMs` at the latest.
+   * Draw calls only queue work: uploads and pipeline builds happen later in the GPU process, and a frame drawn
+   * behind them waits its turn. Start-up waits here so the loading card lifts onto a scene that is ready to move.
+   */
+  whenGpuDone(capMs = 4000): Promise<void> {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = typeof gl.fenceSync === 'function' ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
+    if (!sync) return Promise.resolve();
+    gl.flush();
+    const deadline = performance.now() + capMs;
+    return new Promise((resolve) => {
+      // A sync object's status only changes between tasks, so each look is its own task
+      const look = (): void => {
+        const status = gl.clientWaitSync(sync, 0, 0);
+        if (status === gl.TIMEOUT_EXPIRED && performance.now() < deadline && !gl.isContextLost()) {
+          setTimeout(look, 2);
+          return;
+        }
+        gl.deleteSync(sync);
+        resolve();
+      };
+      setTimeout(look, 0);
+    });
   }
 
   dispose(): void {

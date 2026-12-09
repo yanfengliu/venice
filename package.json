@@ -16,7 +16,8 @@
     "data:fetch": "node tools/osm/fetch.mjs",
     "data:build": "node tools/osm/build-layout.ts",
     "models:build": "node tools/models/build-models.ts",
-    "visual": "node tools/visual/sweep.mjs && node tools/visual/controls.mjs",
+    "visual": "node tools/visual/sweep.mjs && node tools/visual/load.mjs && node tools/visual/controls.mjs",
+    "visual:load": "node tools/visual/load.mjs",
     "visual:closeups": "node tools/visual/closeups.mjs"
   },
   "dependencies": {

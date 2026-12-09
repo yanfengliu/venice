@@ -75,6 +75,8 @@ export interface WaterLayer {
   ): { calls: number; triangles: number };
   /** Draw this frame's wakes into the wake map the water samples. Call before the main scene render. */
   renderWakes(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): { calls: number; triangles: number };
+  /** Starts compiling the wake pass's program and resolves when it is ready. Draws nothing. */
+  compileAsync(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): Promise<void>;
   resize(width: number, height: number): void;
   dispose(): void;
 }
@@ -571,6 +573,13 @@ export function createWaterLayer(): WaterLayer {
     wakeMesh,
     resize(width, height): void {
       syncTargetSize(width, height);
+    },
+    compileAsync(renderer, camera): Promise<void> {
+      const prevRT = renderer.getRenderTarget();
+      renderer.setRenderTarget(wakeRT);
+      const wait = renderer.compileAsync(wakeScene, camera);
+      renderer.setRenderTarget(prevRT);
+      return wait.then(() => undefined);
     },
     renderWakes(renderer, camera): { calls: number; triangles: number } {
       renderer.getDrawingBufferSize(drawingSize);
