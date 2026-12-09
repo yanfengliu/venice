@@ -811,14 +811,16 @@ export function leadDomeTextures(): PbrTextureSet {
     for (let px = 0; px < S; px += 1) {
       const u = px / S;
       const pat = tileFbm(u, v, 6, 809);
-      const seamU = Math.min((u * 16) % 1, 1 - ((u * 16) % 1));
-      const seamV = Math.min((v * 8) % 1, 1 - ((v * 8) % 1));
-      const rib = seamU < 0.07 ? 1.0 : 0.0;
-      const lap = seamV < 0.06 ? 1.0 : 0.0;
+      // 32 rolled seams run up the sheet and 12 laps cross it. Each is a soft ridge about a texel wide,
+      // so from a distance the roof reads as one grey skin and the seams only show close up
+      const seamU = Math.min((u * 32) % 1, 1 - ((u * 32) % 1));
+      const seamV = Math.min((v * 12) % 1, 1 - ((v * 12) % 1));
+      const rib = Math.max(0, 1 - seamU / 0.16);
+      const lap = Math.max(0, 1 - seamV / 0.09);
       // Old lead sheet is a dull, chalky grey: pale where rain has washed its oxide down the
-      // sheet, darker under each lap, and nowhere shiny
+      // sheet, a little darker under each lap, and nowhere shiny
       const streak = tileNoise(u, v * 0.25, 64, 4, 811);
-      const tone = 158 + (pat - 0.5) * 30 + (streak - 0.5) * 26 + rib * 16 - lap * 22;
+      const tone = 170 + (pat - 0.5) * 26 + (streak - 0.5) * 22 + rib * 7 - lap * 5;
       const idx = (py * S + px) * 4;
       albedo[idx] = clampByte(tone - 2);
       albedo[idx + 1] = clampByte(tone + 1);
@@ -830,7 +832,7 @@ export function leadDomeTextures(): PbrTextureSet {
       rough[idx + 1] = rByte;
       rough[idx + 2] = rByte;
       rough[idx + 3] = 255;
-      height[py * S + px] = 0.45 + rib * 0.42 - lap * 0.15 + pat * 0.12;
+      height[py * S + px] = 0.45 + rib * 0.24 - lap * 0.04 + pat * 0.1;
     }
   }
 

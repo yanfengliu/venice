@@ -8,6 +8,7 @@ import { pointInFlatRing, ringCentroid, type Vec2 } from '../../shared/geo.ts';
 import type { BuildingData } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import { MeshBuilder, fillFlatPolygon, mixRgb, rgb, tint, type RGB } from '../builder.ts';
+import { coppiPitch, emitPitchedRoof, pitchedRoof, roofRiseNear, type PitchedRoof } from './roofs.ts';
 import {
   enhanceVeniceMaterial,
   istrianStoneTextures,
@@ -120,6 +121,34 @@ function inscribedRadius(x: number, y: number, poly: readonly number[]): number 
   return best === Infinity ? 0 : best;
 }
 
+/** Lead sheet is laid at a low pitch, in bays about 0.75 m wide between rolled seams. */
+const LEAD_PITCH = 0.22;
+const LEAD_UV_SCALE = 1 / 24;
+const LEAD_ROOF: RGB = rgb(0xa9aeab);
+
+/**
+ * Roofs a landmark's footprint with a low hip roof and returns it (null, with a flat roof laid instead, when the
+ * footprint has no skeleton). `sheet` receives a lead roof; a tiled one goes to `roofs`.
+ */
+function landmarkRoof(
+  b: BuildingData,
+  roofs: MeshBuilder,
+  sheet: MeshBuilder | null,
+  eaveZ: number,
+  maxRise: number,
+  tile: RGB,
+  rot: number,
+): PitchedRoof | null {
+  const roof = pitchedRoof(b.poly, b.holes, sheet ? LEAD_PITCH : coppiPitch(0.5), maxRise);
+  if (!roof) {
+    fillFlatPolygon(roofs, b.poly, b.holes, () => eaveZ, tile, 0.12, 0, -rot);
+    return null;
+  }
+  if (sheet) emitPitchedRoof(sheet, roof, eaveZ, LEAD_ROOF, LEAD_UV_SCALE, 0, 0);
+  else emitPitchedRoof(roofs, roof, eaveZ, tile, 0.14, 0, 0);
+  return roof;
+}
+
 function addLandmarkDetail(
   b: BuildingData,
   walls: MeshBuilder,
@@ -215,7 +244,8 @@ function addLandmarkDetail(
     const top = baseZ + 17;
     extrudeFootprint(b, stone, baseZ, baseZ + 10.5, marbleWarm, false, 1);
     extrudeFootprint(b, walls, baseZ + 10.5, top, marble, true, 1);
-    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x888378), 0.08, 0, -rot);
+    // Lead-sheet roof between the domes
+    const lead = landmarkRoof(b, roofs, domes, top, 2.4, rgb(0x888378), rot);
     // Five iconic lead-covered Byzantine domes + windowed drums + golden lanterns in a Greek cross (F21)
     const offsets: [number, number, number, number][] = [
       [0, 0, 9.5, 11.8],
@@ -229,14 +259,16 @@ function addLandmarkDetail(
       const safeR = Math.min(r, rIns * 0.94);
       if (safeR < 2.2) continue;
       const safeH = h * (safeR / r);
+      // Each drum stands clear of the roof around it
+      const drum = top + (lead ? roofRiseNear(lead, cx + dx, cy + dy, safeR) : 0);
       // Marble windowed drum + dark clerestory ring
-      stone.cylinder(cx + dx, cy + dy, top, top + 3.2, safeR * 0.96, safeR * 0.95, 20, marble, marble);
-      stone.cylinder(cx + dx, cy + dy, top + 0.8, top + 2.4, safeR * 0.98, safeR * 0.98, 12, darkRecess, marble);
-      // Smooth 24-segment metallic ribbed Byzantine lead dome!
-      domes.dome(cx + dx, cy + dy, top + 3.0, safeR, safeH, 24, 9, leadDome);
+      stone.cylinder(cx + dx, cy + dy, top, drum + 3.2, safeR * 0.96, safeR * 0.95, 20, marble, marble);
+      stone.cylinder(cx + dx, cy + dy, drum + 0.8, drum + 2.4, safeR * 0.98, safeR * 0.98, 12, darkRecess, marble);
+      // Smooth 24-segment ribbed Byzantine lead dome
+      domes.dome(cx + dx, cy + dy, drum + 3.0, safeR, safeH, 24, 9, leadDome);
       // Golden Byzantine cupola lantern + orb
-      stone.cylinder(cx + dx, cy + dy, top + 2.9 + safeH, top + 6.4 + safeH, 1.15, 0.30, 10, gold, gold);
-      stone.cylinder(cx + dx, cy + dy, top + 6.2 + safeH, top + 8.0 + safeH, 0.16, 0.06, 6, gold, gold);
+      stone.cylinder(cx + dx, cy + dy, drum + 2.9 + safeH, drum + 6.4 + safeH, 1.15, 0.30, 10, gold, gold);
+      stone.cylinder(cx + dx, cy + dy, drum + 6.2 + safeH, drum + 8.0 + safeH, 0.16, 0.06, 6, gold, gold);
     }
     return true;
   }
@@ -264,7 +296,8 @@ function addLandmarkDetail(
     if (b.holes) {
       for (let h = 0; h < b.holes.length; h += 1) extrudeDucaleRing(b.holes[h]);
     }
-    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0x989185), 0.12, 0, -rot);
+    // The palace is roofed in lead sheet, pitched low towards the courtyard and the quay
+    landmarkRoof(b, roofs, domes, top, 2.6, rgb(0x989185), rot);
     // Decorative Istrian white marble cornice & Gothic rooftop cresting band
     extrudeFootprint(b, stone, top - 0.6, top + 1.35, marble, false, 2);
     return true;
@@ -287,7 +320,8 @@ function addLandmarkDetail(
     // rear sanctuary dome & twin domed campanili — every vertex strictly inside b.poly (F21).
     const bodyTop = baseZ + 18.2;
     extrudeFootprint(b, stone, baseZ, bodyTop, marble, false, 3);
-    fillFlatPolygon(roofs, b.poly, b.holes, () => bodyTop, rgb(0x98948b), 0.08, 0, -rot);
+    // Low lead roof over the ambulatory and chapels that ring the drum
+    landmarkRoof(b, roofs, domes, bodyTop, 1.6, rgb(0x98948b), rot);
     const mainX = cx;
     const mainY = inscribedRadius(cx, cy + 13.5, b.poly) > inscribedRadius(cx, cy, b.poly) ? cy + 13.5 : cy;
     const rIns = inscribedRadius(mainX, mainY, b.poly);
@@ -357,13 +391,15 @@ function addLandmarkDetail(
   if (b.landmark === 'san-giorgio' || b.landmark === 'redentore' || b.landmark === 'san-giovanni-paolo') {
     const top = baseZ + 18;
     extrudeFootprint(b, stone, baseZ, top, b.landmark === 'san-giovanni-paolo' ? brick : marble, false, 4);
-    fillFlatPolygon(roofs, b.poly, b.holes, () => top, rgb(0xb35d40), 0.14, 0, -rot);
+    // Tiled nave and transept roofs, with the drum lifted clear of them
+    const nave = landmarkRoof(b, roofs, null, top, 4.2, rgb(0xb35d40), rot);
     const rIns = inscribedRadius(cx, cy, b.poly);
     const safeDomeR = rIns > 0 ? Math.min(11, Math.min(rx, ry) * 0.48, rIns * 0.92) : 0;
     if (safeDomeR >= 2.5) {
-      stone.cylinder(cx, cy, top, top + 5.8, safeDomeR * 0.95, safeDomeR * 0.92, 20, marble, marble);
-      domes.dome(cx, cy, top + 5.5, safeDomeR, safeDomeR * 1.18, 22, 8, leadDome);
-      stone.cylinder(cx, cy, top + 5.4 + safeDomeR * 1.18, top + 9.4 + safeDomeR * 1.18, 1.3, 0.3, 8, marble, gold);
+      const drum = top + (nave ? roofRiseNear(nave, cx, cy, safeDomeR) : 0);
+      stone.cylinder(cx, cy, top, drum + 5.8, safeDomeR * 0.95, safeDomeR * 0.92, 20, marble, marble);
+      domes.dome(cx, cy, drum + 5.5, safeDomeR, safeDomeR * 1.18, 22, 8, leadDome);
+      stone.cylinder(cx, cy, drum + 5.4 + safeDomeR * 1.18, drum + 9.4 + safeDomeR * 1.18, 1.3, 0.3, 8, marble, gold);
     }
     if (b.landmark === 'san-giorgio' && inscribedRadius(cx + 22, cy + 12, b.poly) >= 6.2) {
       // Iconic San Giorgio Maggiore red-brick campanile with open marble belfry & white conical spire
@@ -587,6 +623,14 @@ function extrudeFootprint(
   }
 }
 
+/** A repeatable number in 0..1 from a building's index. */
+function hashUnit(idx: number, salt: number): number {
+  return (Math.imul(idx + 1, salt) >>> 8) / 0xffffff;
+}
+
+/** Salt for the pitch each building's roof is laid at. */
+const PITCH_SALT = 0x51ed270b;
+
 export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWorld {
   const group = new THREE.Group();
   group.name = 'venice-buildings';
@@ -648,71 +692,27 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
         stone.cylinder(cx, cy, topZ, topZ + Math.min(16, r * 3.1), r * 0.92, 0.05, 4, roofCol, rgb(0xe2b859));
       }
     } else if (b.roof === 'dome') {
-      fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, roofCol, 0.14, 0, -rot, uvOffU, uvOffV);
+      // A parish church: tiled nave roof with a lead dome over the crossing
+      const roof = pitchedRoof(b.poly, b.holes, coppiPitch(hashUnit(idx, PITCH_SALT)));
+      if (roof) emitPitchedRoof(roofs, roof, topZ, roofCol, 0.14, uvOffU, uvOffV);
+      else fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, roofCol, 0.14, 0, -rot, uvOffU, uvOffV);
       const rIns = hasHoles ? 0 : inscribedRadius(cx, cy, b.poly);
       const r = Math.min(9, rIns * 0.92);
       if (r >= 2.0) {
-        // Smooth 18-segment metallic lead Venetian parish church dome!
-        domes.dome(cx, cy, topZ, r, r * 1.08, 18, 7, rgb(0xa0a8a7));
+        // A stone drum lifts the dome clear of the roof it stands in
+        const drumTop = topZ + (roof ? roofRiseNear(roof, cx, cy, r) : 0) + 1.5;
+        stone.cylinder(cx, cy, topZ, drumTop, r * 0.97, r * 0.97, 18, istrianTrim, istrianTrim);
+        domes.dome(cx, cy, drumTop - 0.05, r, r * 1.08, 18, 7, rgb(0xa0a8a7));
       }
     } else if (b.roof === 'flat') {
       fillFlatPolygon(roofs, b.poly, b.holes, () => topZ, tint(roofCol, 0.88), 0.14, 0, -rot, uvOffU, uvOffV);
     } else {
-      // Sloped Venetian hip/pitched terracotta pantile roof raising gently toward building centre
-      const ridgeLift = Math.min(3.5, Math.max(1.3, Math.min(rx, ry) * 0.29));
+      // Hip roof of terracotta coppi: one slope per wall, meeting in hips, valleys and ridges, courtyards open.
+      // A footprint without a usable skeleton keeps a flat roof at the wall top.
       const poly = b.poly;
-      const n = poly.length;
-      let starShaped = !hasHoles && n <= 24 && pointInFlatRing(cx, cy, poly);
-      if (starShaped) {
-        for (let i = 0; i < n; i += 2) {
-          const j = (i + 2) % n;
-          const ax = poly[i];
-          const ay = poly[i + 1];
-          const bx = poly[j];
-          const by = poly[j + 1];
-          const cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-          if (cross <= 1e-4) {
-            starShaped = false;
-            break;
-          }
-          const tcx = (ax + bx + cx) / 3;
-          const tcy = (ay + by + cy) / 3;
-          if (
-            !pointInFlatRing(tcx, tcy, poly) ||
-            !pointInFlatRing((ax + cx) * 0.5 * 0.98 + tcx * 0.02, (ay + cy) * 0.5 * 0.98 + tcy * 0.02, poly) ||
-            !pointInFlatRing((bx + cx) * 0.5 * 0.98 + tcx * 0.02, (by + cy) * 0.5 * 0.98 + tcy * 0.02, poly)
-          ) {
-            starShaped = false;
-            break;
-          }
-        }
-      }
-      if (starShaped) {
-        // Each hip slope aligns its coppi tile courses strictly perpendicular to its own eave!
-        for (let i = 0; i < n; i += 2) {
-          const j = (i + 2) % n;
-          const ax = poly[i];
-          const ay = poly[i + 1];
-          const bx = poly[j];
-          const by = poly[j + 1];
-          const eLen = Math.hypot(bx - ax, by - ay) || 1;
-          const ex = (bx - ax) / eLen;
-          const ey = (by - ay) / eLen;
-          // Inward upslope unit perpendicular to eave
-          const nx = -ey;
-          const ny = ex;
-          const uScale = 0.14;
-          const ua = uvOffU;
-          const ub = uvOffU + eLen * uScale;
-          const uc = uvOffU + ((cx - ax) * ex + (cy - ay) * ey) * uScale;
-          const vc = uvOffV + Math.hypot((cx - ax) * nx + (cy - ay) * ny, ridgeLift) * uScale;
-          // Subtle slope aspect tone variation
-          const slopeTone = tint(roofCol, 0.94 + 0.09 * Math.abs(ex));
-          roofs.tri(ax, ay, topZ, bx, by, topZ, cx, cy, topZ + ridgeLift, slopeTone, ua, uvOffV, ub, uvOffV, uc, vc);
-        }
-      } else {
-        fillFlatPolygon(roofs, poly, b.holes, () => topZ, roofCol, 0.14, 0, -rot, uvOffU, uvOffV);
-      }
+      const roof = pitchedRoof(poly, b.holes, coppiPitch(hashUnit(idx, PITCH_SALT)));
+      if (roof) emitPitchedRoof(roofs, roof, topZ, roofCol, 0.14, uvOffU, uvOffV);
+      else fillFlatPolygon(roofs, poly, b.holes, () => topZ, roofCol, 0.14, 0, -rot, uvOffU, uvOffV);
 
       // Signature Venetian flared funnel chimneys (~46% of palazzi & houses) + wooden rooftop altane
       // Strictly verified via `chimneyFitsFootprint` inside owning polygon & outside all courtyards (F21)
@@ -725,25 +725,43 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
         ];
         for (const [chx, chy] of candPts) {
           if (!chimneyFitsFootprint(chx, chy, 0.68, poly, b.holes)) continue;
-          const chBase = topZ;
-          const shaftTop = starShaped ? topZ + ridgeLift + 0.95 : topZ + 1.45;
+          // The stack starts inside the roof and stands a good metre clear of the tiles around it
+          const shaftTop = topZ + (roof ? roofRiseNear(roof, chx, chy, 0.3) : 0) + 1.25;
           const stackCol = idx % 6 === 0 ? rgb(0xd3c4ae) : rgb(0xc2694b);
           const bellCol = idx % 6 === 0 ? rgb(0xddd0bc) : rgb(0xd08360);
-          stone.cylinder(chx, chy, chBase, shaftTop, 0.28, 0.27, 6, stackCol, stackCol);
+          stone.cylinder(chx, chy, topZ, shaftTop, 0.28, 0.27, 6, stackCol, stackCol);
           stone.cylinder(chx, chy, shaftTop, shaftTop + 0.72, 0.27, 0.56, 6, bellCol, rgb(0x3f3630));
           break;
         }
       }
-      // Iconic Venetian wooden rooftop terrace (altana) on ~14% of wide flat/courtyard roofs (strictly inside footprint!)
-      if (!starShaped && idx % 7 === 1 && (b.kind === 'palazzo' || b.kind === 'house') && rx >= 5 && ry >= 5) {
+      // Altana: a level timber deck with a rail, carried on posts above the slope of ~14% of wide roofs
+      if (idx % 7 === 1 && (b.kind === 'palazzo' || b.kind === 'house') && rx >= 5 && ry >= 5) {
         const ax = cx + rx * 0.15;
         const ay = cy + ry * 0.12;
-        // Bounding half-diagonal of 3.2 m x 2.2 m box is 1.94 m -> require 2.35 m strict disk clearance!
+        // Bounding half-diagonal of the 3.2 m x 2.2 m deck is 1.94 m -> require 2.35 m strict disk clearance!
         if (chimneyFitsFootprint(ax, ay, 2.35, poly, b.holes)) {
           const woodDeck = rgb(0x8c6645);
           const woodRail = rgb(0x6d4d34);
-          stone.box(ax, ay, topZ + 0.02, topZ + 0.85, 3.0, 2.0, rot, woodRail, woodDeck);
-          stone.box(ax, ay, topZ + 0.85, topZ + 1.05, 3.2, 2.2, rot, woodDeck, woodDeck);
+          const deckZ = topZ + (roof ? roofRiseNear(roof, ax, ay, 1.95) : 0) + 0.4;
+          const cR = Math.cos(rot);
+          const sR = Math.sin(rot);
+          for (const [lx, ly] of [
+            [-1.5, -1.0],
+            [1.5, -1.0],
+            [1.5, 1.0],
+            [-1.5, 1.0],
+          ]) {
+            stone.box(ax + lx * cR - ly * sR, ay + lx * sR + ly * cR, topZ + 0.02, deckZ + 1.0, 0.16, 0.16, rot, woodRail, woodRail);
+          }
+          stone.box(ax, ay, deckZ, deckZ + 0.14, 3.2, 2.2, rot, woodDeck, woodDeck);
+          for (const [lx, ly, len, across] of [
+            [0, -1.0, 3.1, 0.08],
+            [0, 1.0, 3.1, 0.08],
+            [-1.5, 0, 0.08, 2.1],
+            [1.5, 0, 0.08, 2.1],
+          ]) {
+            stone.box(ax + lx * cR - ly * sR, ay + lx * sR + ly * cR, deckZ + 0.92, deckZ + 1.0, len, across, rot, woodRail, woodRail);
+          }
         }
       }
     }

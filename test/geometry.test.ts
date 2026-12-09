@@ -601,7 +601,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(down).toBe(0);
     expect(outside).toBe(0);
 
-    // Concave fallback roof on Palazzo Zane sits flush at topZ (0.000 m gap above walls, F36)
+    // The roof of Palazzo Zane meets the top of every one of its walls with no gap (F36). The defect was a roof
+    // floating half a metre above the walls; the roof is pitched now, so the check is made where the gap was,
+    // at the walls: a ray dropped 3 cm inside the middle of each wall must meet the roof within 2 cm of the wall top.
     const zane = layout.buildings.find((bl) => bl.name && /Zane/i.test(bl.name))!;
     expect(zane).toBeDefined();
     let zsx = 0;
@@ -614,7 +616,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const zcy = zsy / (zane.poly.length / 2);
     const zTop = elevationAt(zcx, zcy) + zane.h;
     allWorld.group.updateMatrixWorld(true);
-    const zRay = new THREE.Raycaster(new THREE.Vector3(zcx, zTop + 10, -zcy), new THREE.Vector3(0, -1, 0));
+    const zRay = new THREE.Raycaster();
     // F21: campanile base footprints are 100% roof-capped and spires stay strictly inside their own footprint
     const tallCamp = layout.buildings.find((b) => b.kind === 'campanile' && !b.landmark && b.h > 45)!;
     expect(tallCamp).toBeDefined();
@@ -634,9 +636,32 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(c4Hits.length).toBeGreaterThan(0);
     expect(c4Hits[0].point.y).toBeGreaterThan(45);
 
-    const zHits = zRay.intersectObject(allRoofs, true);
-    expect(zHits.length).toBeGreaterThan(0);
-    expect(Math.abs(zHits[0].point.y - zTop)).toBeLessThan(0.02);
+    let zaneWalls = 0;
+    const zaneRings = [zane.poly, ...(zane.holes ?? [])];
+    for (const ring of zaneRings) {
+      for (let i = 0; i < ring.length; i += 2) {
+        const j = (i + 2) % ring.length;
+        const ex = ring[j] - ring[i];
+        const ey = ring[j + 1] - ring[i + 1];
+        const len = Math.hypot(ex, ey);
+        if (len < 0.5) continue;
+        // The footprint's interior is to the left of every ring edge (outer counter-clockwise, courtyards clockwise)
+        const px = (ring[i] + ring[j]) / 2 - (ey / len) * 0.03;
+        const py = (ring[i + 1] + ring[j + 1]) / 2 + (ex / len) * 0.03;
+        expect(pointInFlatRing(px, py, zane.poly) && !(zane.holes ?? []).some((h) => pointInFlatRing(px, py, h))).toBe(true);
+        zRay.set(new THREE.Vector3(px, zTop + 30, -py), new THREE.Vector3(0, -1, 0));
+        const zHits = zRay.intersectObject(allRoofs, true);
+        expect(zHits.length, `roof above wall ${i / 2} of Palazzo Zane`).toBeGreaterThan(0);
+        expect(Math.abs(zHits[0].point.y - zTop), `roof height at wall ${i / 2} of Palazzo Zane`).toBeLessThan(0.02);
+        zaneWalls += 1;
+      }
+    }
+    expect(zaneWalls).toBeGreaterThanOrEqual(4);
+    // And the roof is a real one: it rises above the eave inside the footprint
+    zRay.set(new THREE.Vector3(zcx, zTop + 30, -zcy), new THREE.Vector3(0, -1, 0));
+    const zMid = zRay.intersectObject(allRoofs, true);
+    expect(zMid.length).toBeGreaterThan(0);
+    expect(zMid[0].point.y).toBeGreaterThan(zTop + 0.3);
   });
 
   it('rejects vessels occluded behind buildings during screen-space picking (F22)', () => {
