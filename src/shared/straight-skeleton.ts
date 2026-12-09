@@ -10,8 +10,8 @@
 //
 // The rebuild is done on the picture at that instant rather than per event type, so that any number of things
 // happening at once resolve the same way whatever order they were found in:
-//   1. every vertex involved is grouped with the vertices it has met (one skeleton node per group), and an
-//      edge that a vertex ran into is cut at that node;
+//   1. every vertex involved is grouped with the vertices it has met and with any other vertex standing on
+//      the same spot (one skeleton node per group), and an edge that a vertex ran into is cut at that node;
 //   2. two wavefront edges that now lie on top of each other, running opposite ways, are the two sides of a
 //      strip that has just closed (the ridge of a rectangle); the overlap is removed and becomes a ridge arc,
 //      walking along the strip from node to node until the two edges part;
@@ -23,9 +23,17 @@
 // wall at a corner, or a slit walked both ways that joins a courtyard to the outside. Those corners are opened
 // into separate wedges by the same rebuild at time zero; a slit has no width, carries no face and is not a wall.
 //
-// Tolerances scale with the footprint size. Nothing here trusts itself: the finished faces are checked
-// (simple, counter-clockwise, tiling the footprint, planar, meeting without steps, inside the footprint and
-// no higher than the clearance to the walls allows) and any footprint that fails returns null.
+// What happens at one instant and place is told from what only nearly does by tolerances that scale with the
+// footprint size: points within a ten-millionth of the size are one point. Three things keep that from
+// compounding. A new vertex starts where its two moving lines really cross rather than at the place its event
+// was given, so that later events are predicted from the lines and not from positions that have drifted. A
+// vertex that ends within the tolerance of where it began makes one skeleton node of its two events. And a
+// footprint that still comes out inconsistent, because something in it is just the size of the tolerance, is
+// shrunk again with the tolerances 32 times coarser and then 32 times finer.
+//
+// Nothing here trusts itself: the finished faces are checked (simple, counter-clockwise, tiling the footprint,
+// planar, meeting without steps, inside the footprint and no higher than the clearance to the walls allows)
+// and a footprint that fails at every tolerance returns null.
 
 export interface RoofFace {
   /** Closed face outline in map metres as a flat ring [x0, y0, x1, y1, ...], counter-clockwise seen from above, without repeating the first vertex. The first two vertices are the face's eave: the footprint edge it rises from, in the direction that keeps the footprint interior on the left. */
@@ -53,9 +61,9 @@ const MIN_HOLE_AREA = 1;
 const MIN_AREA = 1e-6;
 
 // ---- wavefront tolerances (the first three are multiplied by the footprint size) ----
-/** Events this close in time are handled as one moment. */
+/** Events this close in time are handled as one moment (times LADDER on a further attempt). */
 const EPS_TIME = 1e-9;
-/** Points this close are one point. */
+/** Points this close are one point (times LADDER on a further attempt). */
 const EPS_SPACE = 1e-7;
 /** Rings that come this close to themselves or each other are rejected as self-touching. */
 const EPS_TOUCH = 1e-9;
@@ -65,10 +73,16 @@ const UTURN_S2 = 1e-18;
 const CONVEX_EPS = 1e-9;
 /** Two edges leaving a place within about a degree of one direction may be the sides of a closed strip. */
 const STRIP_COS = 0.9998;
+/** How many space tolerances the two sides of a strip may be apart where the event that joins them has already made one place of them. */
+const STRIP_PAST = 4;
 /** Closing speeds below this are not closing. */
 const RATE_EPS = 1e-12;
+/** Two wavefront lines turning by more than this (sine) cross at a point that is well enough defined to start a vertex from. */
+const CROSS_MIN = 0.1;
 /** Skeleton nodes joined by an arc shorter than this are output as one node (metres). */
 const MERGE_TOL = 1e-6;
+/** What the time and space tolerances are multiplied by on the first attempt and on each further one. */
+const LADDER = [1, 32, 1 / 32];
 
 // ---- acceptance of the finished roof (each tighter than the published contract) ----
 const PLANAR_TOL = 1e-3;
@@ -104,6 +118,10 @@ let ePrev: Int32Array = new Int32Array(0);
 let fHead: Int32Array = new Int32Array(0);
 let cornerX: Float64Array = new Float64Array(0);
 let cornerY: Float64Array = new Float64Array(0);
+let eLoX: Float64Array = new Float64Array(0); // bounding box of each edge, to rule most pairs out cheaply
+let eHiX: Float64Array = new Float64Array(0);
+let eLoY: Float64Array = new Float64Array(0);
+let eHiY: Float64Array = new Float64Array(0);
 let eSlit: Uint8Array = new Uint8Array(0); // 1 for a wall that the outline walks both ways: a slit with no width
 
 // Skeleton nodes (local coordinates, time of creation = distance from every edge that meets there).
@@ -176,6 +194,8 @@ let epCount = 0;
 const sgLine: number[] = [];
 const sgFrom: number[] = [];
 const sgTo: number[] = [];
+const sgFrom0: number[] = []; // the two ends as first found, before places were folded into one another
+const sgTo0: number[] = [];
 const sgAlive: number[] = [];
 const sgFromV: number[] = [];
 const sgToV: number[] = [];
@@ -231,6 +251,10 @@ function reserveEdges(n: number): void {
   fHead = new Int32Array(eCap);
   cornerX = new Float64Array(eCap);
   cornerY = new Float64Array(eCap);
+  eLoX = new Float64Array(eCap);
+  eHiX = new Float64Array(eCap);
+  eLoY = new Float64Array(eCap);
+  eHiY = new Float64Array(eCap);
   eSlit = new Uint8Array(eCap);
 }
 
@@ -285,14 +309,21 @@ function reserveVertices(n: number): void {
 // Input cleaning and validity
 // ---------------------------------------------------------------------------------------------------------
 
-/** Area the cleaning may still take from (or add to) the footprint by dropping vertices; set per footprint so that cleaning alone can never use up the area tolerance of the contract. */
+/** How far cleaning may move the footprint's area either way by dropping vertices, and how far it has moved it so far (square metres, signed). Set per footprint, so that cleaning alone can never use up the area tolerance of the contract. */
 let cleanBudget = 0;
+let cleanDrift = 0;
 
-/** Twice the area of the triangle a ring vertex makes with its two neighbours: what dropping it changes. */
-function earTwice(pts: readonly number[], i: number, n: number): number {
+/** What dropping vertex i of a ring would add to the footprint's area. sense is +1 for a ring whose given direction has the footprint on its left, -1 for the other way. */
+function dropGain(pts: readonly number[], i: number, n: number, sense: number): number {
   const p = i === 0 ? n - 1 : i - 1;
   const q = i === n - 1 ? 0 : i + 1;
-  return Math.abs((pts[2 * i] - pts[2 * p]) * (pts[2 * q + 1] - pts[2 * i + 1]) - (pts[2 * i + 1] - pts[2 * p + 1]) * (pts[2 * q] - pts[2 * i]));
+  const cross = (pts[2 * i] - pts[2 * p]) * (pts[2 * q + 1] - pts[2 * i + 1]) - (pts[2 * i + 1] - pts[2 * p + 1]) * (pts[2 * q] - pts[2 * i]);
+  return (-sense * cross) / 2;
+}
+
+/** Whether the footprint's area would still be within the cleaning budget after dropping vertex i. */
+function affordable(pts: readonly number[], i: number, n: number, sense: number): boolean {
+  return Math.abs(cleanDrift + dropGain(pts, i, n, sense)) <= cleanBudget;
 }
 
 /** Whether the outline passes through vertex i of the ring being cleaned a second time (in this ring or in another): a pinch, which has to stay a vertex even on a straight wall. */
@@ -334,8 +365,8 @@ function spans(ring: readonly number[], pts: readonly number[], from: readonly n
   return true;
 }
 
-/** Copy of a ring without its repeated closing vertex, near-duplicate vertices and collinear vertices; null when fewer than three vertices remain. A vertex stays if dropping it would cost more area than the budget has left, would leave a given vertex a centimetre or more from the outline, or if the outline passes through it twice. */
-function cleanRing(ring: readonly number[], given: readonly (readonly number[])[]): number[] | null {
+/** Copy of a ring without its repeated closing vertex, near-duplicate vertices and collinear vertices; null when fewer than three vertices remain. A vertex stays if dropping it would take the footprint's area outside the budget, would leave a given vertex a centimetre or more from the outline, or if the outline passes through it twice. */
+function cleanRing(ring: readonly number[], given: readonly (readonly number[])[], sense: number): number[] | null {
   if (ring.length < 6 || ring.length % 2 !== 0) return null;
   const pts: number[] = [];
   const from: number[] = []; // for each vertex still in pts, its index in the ring as given
@@ -357,7 +388,7 @@ function cleanRing(ring: readonly number[], given: readonly (readonly number[])[
       if (la < DUPLICATE) {
         // Keep the earlier of two coincident vertices so the ring still starts where the input did.
         const later = i === 0 ? n - 1 : i;
-        if (la === 0 || (earTwice(pts, later, n) <= 2 * cleanBudget && spans(ring, pts, from, later, n))) {
+        if (la === 0 || (affordable(pts, later, n, sense) && spans(ring, pts, from, later, n))) {
           drop = later;
           break;
         }
@@ -371,13 +402,13 @@ function cleanRing(ring: readonly number[], given: readonly (readonly number[])[
       const cross = Math.abs(ax * by - ay * bx);
       if (cross > COLLINEAR_SIN * la * lb || ax * bx + ay * by <= 0) continue;
       const chord = Math.sqrt((ax + bx) * (ax + bx) + (ay + by) * (ay + by));
-      if (cross < COLLINEAR_OFFSET * chord && cross <= 2 * cleanBudget && spans(ring, pts, from, i, n) && !passesTwice(pts, i, ring, given)) {
+      if (cross < COLLINEAR_OFFSET * chord && affordable(pts, i, n, sense) && spans(ring, pts, from, i, n) && !passesTwice(pts, i, ring, given)) {
         drop = i;
         break;
       }
     }
     if (drop < 0) return pts;
-    cleanBudget -= earTwice(pts, drop, n) / 2;
+    cleanDrift += dropGain(pts, drop, n, sense);
     pts.splice(2 * drop, 2);
     from.splice(drop, 1);
   }
@@ -713,11 +744,13 @@ function endpointOf(v: number, t: number): number {
   return e;
 }
 
-function pushSeg(line: number, from: number, to: number): void {
+function pushSeg(line: number, from: number, to: number, from0: number, to0: number): void {
   if (from === to) return;
   sgLine[sgCount] = line;
   sgFrom[sgCount] = from;
   sgTo[sgCount] = to;
+  sgFrom0[sgCount] = from0;
+  sgTo0[sgCount] = to0;
   sgAlive[sgCount] = 1;
   sgFromV[sgCount] = -1;
   sgToV[sgCount] = -1;
@@ -751,11 +784,13 @@ function addSeg(u: number, t: number): void {
     m += 1;
   }
   let at = from;
+  let at0 = vEp[u];
   for (let j = 0; j < m; j += 1) {
-    pushSeg(line, at, tmpEp[j]);
+    pushSeg(line, at, tmpEp[j], at0, tmpEp[j]);
     at = tmpEp[j];
+    at0 = at;
   }
-  pushSeg(line, at, to);
+  pushSeg(line, at, to, at0, vEp[vNext[u]]);
 }
 
 /** A bystander vertex turns out to be part of the event: it ends here, and its two edges join the picture. */
@@ -784,8 +819,8 @@ function mergeEndpoints(p: number, q: number, t: number): void {
   }
 }
 
-/** Whether edge a, arriving at place E, and edge b, leaving it, are the two sides of a strip that has closed: they run back along one another, and the nearer of their far ends lies on the other edge. Judged on positions rather than on the edges being exactly parallel, so that a strip between nearly parallel walls closes the same way whichever side of parallel the rounding fell. */
-function closedStrip(a: number, b: number, E: number): boolean {
+/** Whether edge a, arriving at place E, and edge b, leaving it, are the two sides of a strip that has closed: they run back along one another, and the far end of the shorter one has the other's line upon it. Judged on how far apart the two moving lines still are rather than on their being exactly parallel, so that a strip between nearly parallel walls closes the same way whichever side of parallel the rounding fell. */
+function closedStrip(a: number, b: number, E: number, t: number): boolean {
   const la = sgLine[a];
   const lb = sgLine[b];
   const ax = -eDx[la];
@@ -796,14 +831,14 @@ function closedStrip(a: number, b: number, E: number): boolean {
   const fb = sgTo[b];
   if (fa === fb) return true; // two edges between the same two places enclose nothing
   if (ax * bx + ay * by < STRIP_COS) return false;
-  const rax = epX[fa] - epX[E];
-  const ray = epY[fa] - epY[E];
-  const rbx = epX[fb] - epX[E];
-  const rby = epY[fb] - epY[E];
-  const sa = rax * ax + ray * ay;
-  const sb = rbx * bx + rby * by;
-  const off = sa <= sb ? rax * by - ray * bx : rbx * ay - rby * ax;
-  return Math.abs(off) <= epsX;
+  const sa = (epX[fa] - epX[E]) * ax + (epY[fa] - epY[E]) * ay;
+  const sb = (epX[fb] - epX[E]) * bx + (epY[fb] - epY[E]) * by;
+  // The width the strip still has at the far end of its shorter side (negative once the lines have passed).
+  const width = sa <= sb ? eNx[lb] * epX[fa] + eNy[lb] * epY[fa] - eC[lb] - t : eNx[la] * epX[fb] + eNy[la] * epY[fb] - eC[la] - t;
+  if (width < -STRIP_PAST * epsX) return false;
+  // Sides that draw apart from here have met if no width is left at that far end. Sides that draw together are
+  // at their widest here, where the event has already found them at one place, so they have met all along.
+  return width <= (bx * ay - by * ax > 0 ? epsX : STRIP_PAST * epsX);
 }
 
 /** Edge a arrives at place E and edge b leaves it back along the same line: the strip between them has closed. Remove their overlap, which becomes a ridge. */
@@ -820,12 +855,14 @@ function zip(a: number, b: number, E: number, t: number): void {
     } else if (sa < sb) {
       // Edge a is the shorter: b is cut where a began and carries on beyond it.
       activate(far, t);
-      pushSeg(lb, far, fb);
+      pushSeg(lb, far, fb, far, fb);
       sgTo[b] = far;
+      sgTo0[b] = far;
     } else {
       activate(fb, t);
-      pushSeg(la, far, fb);
+      pushSeg(la, far, fb, far, fb);
       sgFrom[a] = fb;
+      sgFrom0[a] = fb;
       far = fb;
     }
   } else {
@@ -843,7 +880,20 @@ function makeVertex(inSeg: number, outSeg: number, E: number, t: number): boolea
   const la = sgLine[inSeg];
   const lb = sgLine[outSeg];
   if (la === lb) return false;
-  const v = newVertex(la, lb, epNode[E], epX[E], epY[E], t);
+  // The vertex starts where its two moving lines really cross at this instant. The place is only within
+  // tolerance of both, and a vertex started there would stay that far off its lines for good, so that the
+  // events around it later on would be predicted from positions that do not fit together. Two lines that are
+  // nearly parallel do not pin a point down, and such a vertex starts at the place.
+  let px = epX[E];
+  let py = epY[E];
+  const det = eNx[la] * eNy[lb] - eNy[la] * eNx[lb];
+  if (Math.abs(det) > CROSS_MIN) {
+    const ca = eC[la] + t;
+    const cb = eC[lb] + t;
+    px = (ca * eNy[lb] - cb * eNy[la]) / det;
+    py = (cb * eNx[la] - ca * eNx[lb]) / det;
+  }
+  const v = newVertex(la, lb, nodeFind(epNode[E]), px, py, t);
   if (v < 0) return false;
   sgToV[inSeg] = v;
   sgFromV[outSeg] = v;
@@ -910,6 +960,31 @@ function resolve(t: number): boolean {
       splitCount += 1;
     }
   }
+  // A vertex standing where one of those vertices stands is part of what happens there, whether or not an
+  // event of its own is due: a wedge born at the same spot a moment ago, or a vertex whose own collision is
+  // predicted a little later than the time tolerance although it is already within the space tolerance. Left
+  // out, it would leave the picture incomplete. The list grows as vertices join, so the test carries on from
+  // each newcomer.
+  for (let i = 0; i < actCount; i += 1) {
+    const a = act[i];
+    const da = t - vT0[a];
+    const ax = vPx[a] + da * vVx[a];
+    const ay = vPy[a] + da * vVy[a];
+    // Whether a has yet to leave the node it started from: vertices born there with it are then still with it.
+    const home = da * da * vSp[a] <= reach ? vNode[a] : -1;
+    for (let j = 0; j < liveCount; j += 1) {
+      const v = live[j];
+      if (vStamp[v] === step) continue;
+      const dv = t - vT0[v];
+      if (vNode[v] === home && dv * dv * vSp[v] <= reach) {
+        union(a, v);
+        continue;
+      }
+      const dx = vPx[v] + dv * vVx[v] - ax;
+      const dy = vPy[v] + dv * vVy[v] - ay;
+      if (dx * dx + dy * dy <= reach) union(a, v);
+    }
+  }
 
   // 2. One place per group, positioned by its slowest member (the best conditioned one).
   for (let i = 0; i < actCount; i += 1) {
@@ -970,31 +1045,49 @@ function resolve(t: number): boolean {
   }
   for (let i = 0; i < splitCount; i += 1) addSeg(splitSeg[i], t);
 
-  // 4. Close every strip whose two sides have met, and every edge that has no length left.
+  // 4. Close every edge that has no length left, and then every strip whose two sides have met. An edge has
+  // no length when the two vertices it joins stand within the tolerance of each other, wherever the places
+  // they have since been folded into are taken to be; that keeps "the same place" from depending on the
+  // order in which things were found.
   let budget = 64 + 8 * liveCount;
   for (let again = true; again; ) {
     again = false;
     budget -= 1;
     if (budget < 0) return false;
-    search: for (let a = 0; a < sgCount; a += 1) {
+    for (let a = 0; a < sgCount; a += 1) {
       if (sgAlive[a] === 0) continue;
       const E = sgTo[a];
       const F = sgFrom[a];
       const lx = epX[E] - epX[F];
       const ly = epY[E] - epY[F];
-      if (lx * lx + ly * ly <= reach) {
+      const mx = epX[sgTo0[a]] - epX[sgFrom0[a]];
+      const my = epY[sgTo0[a]] - epY[sgFrom0[a]];
+      if (lx * lx + ly * ly <= reach || mx * mx + my * my <= reach) {
         mergeEndpoints(epActive[E] === 1 ? E : F, epActive[E] === 1 ? F : E, t);
         again = true;
         break;
       }
+    }
+    if (again) continue;
+    search: for (let a = 0; a < sgCount; a += 1) {
+      if (sgAlive[a] === 0) continue;
+      const E = sgTo[a];
       if (epActive[E] === 0) continue;
       for (let b = 0; b < sgCount; b += 1) {
-        if (sgAlive[b] === 0 || sgFrom[b] !== E || !closedStrip(a, b, E)) continue;
+        if (sgAlive[b] === 0 || sgFrom[b] !== E || !closedStrip(a, b, E, t)) continue;
         zip(a, b, E, t);
         again = true;
         break search;
       }
     }
+  }
+
+  // A vertex that ends within the tolerance of where it began has traced no arc: the event that made it and
+  // this one are a single skeleton node, the earlier one.
+  for (let i = 0; i < dyingCount; i += 1) {
+    const v = dying[i];
+    const dt = t - vT0[v];
+    if (dt * dt * vSp[v] <= reach) nodeUnion(vNode[v], epNode[epFind(vEp[v])]);
   }
 
   // 5. New vertices: one per wedge of open interior, from an outgoing edge round to the next incoming one.
@@ -1193,7 +1286,8 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   // The footprint as given (courtyards of at least 1 m2 only): its area sets how much cleaning may change, and
   // it is what the finished roof is checked against when cleaning has moved the outline.
   const given: (readonly number[])[] = [outer];
-  let givenArea = Math.abs(signedArea(outer));
+  const outerArea = signedArea(outer);
+  let givenArea = Math.abs(outerArea);
   if (holes) {
     for (const hole of holes) {
       if (hole.length % 2 !== 0) return fail('courtyard ring is malformed');
@@ -1207,7 +1301,8 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   }
   if (!(givenArea > MIN_AREA)) return fail('footprint encloses no area');
   cleanBudget = CLEAN_SHARE * Math.max(0.05, 0.001 * givenArea);
-  const first = cleanRing(outer, given);
+  cleanDrift = 0;
+  const first = cleanRing(outer, given, outerArea > 0 ? 1 : -1);
   if (first === null) return fail('outer ring has fewer than three distinct vertices');
   let area = signedArea(first);
   if (area < 0) {
@@ -1218,7 +1313,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   const rings: number[][] = [first];
   let altered = first.length !== outer.length;
   for (let h = 1; h < given.length; h += 1) {
-    const ring = cleanRing(given[h], given);
+    const ring = cleanRing(given[h], given, signedArea(given[h]) > 0 ? -1 : 1);
     if (ring === null) return fail('courtyard ring is degenerate');
     const a = signedArea(ring);
     if (a > 0) reverseRing(ring);
@@ -1243,8 +1338,6 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   if (!(size > 0) || !Number.isFinite(size)) return fail('outer ring has no extent');
   const ox = Math.round((minX + maxX) / 2);
   const oy = Math.round((minY + maxY) / 2);
-  epsT = EPS_TIME * size;
-  epsX = EPS_SPACE * size;
   tMax = size;
   const touchEps = EPS_TOUCH * size;
 
@@ -1255,10 +1348,6 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   reserveHalfEdges(12 * n0 + 32);
   reserveVertices(4 * n0 + 16);
   nCount = 0;
-  hCount = 0;
-  vCount = 0;
-  liveCount = 0;
-  step = 0;
 
   let base = 0;
   for (const ring of rings) {
@@ -1270,7 +1359,6 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
       newNode(ring[2 * i] - ox, ring[2 * i + 1] - oy, 0);
       eEnd[id] = base + (i + 1 === n ? 0 : i + 1);
       ePrev[id] = base + (i === 0 ? n - 1 : i - 1);
-      fHead[id] = -1;
       eSlit[id] = 0;
     }
     base += n;
@@ -1285,6 +1373,10 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     eNx[e] = -dy / len;
     eNy[e] = dx / len;
     eC[e] = eNx[e] * nX[e] + eNy[e] * nY[e];
+    eLoX[e] = Math.min(nX[e], nX[b]);
+    eHiX[e] = Math.max(nX[e], nX[b]);
+    eLoY[e] = Math.min(nY[e], nY[b]);
+    eHiY[e] = Math.max(nY[e], nY[b]);
   }
 
   // ---- the footprint must be a simple polygon with its courtyards inside and apart ----
@@ -1294,7 +1386,13 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   seedCount = 0;
   slits = 0;
   for (let i = 0; i < n0; i += 1) {
+    const loX = eLoX[i] - touchEps;
+    const hiX = eHiX[i];
+    const loY = eLoY[i] - touchEps;
+    const hiY = eHiY[i];
     for (let j = i + 1; j < n0; j += 1) {
+      // Boxes apart: the edges cannot meet (the same test segmentsMeet starts with, without the call).
+      if (eHiX[j] < loX || hiX < eLoX[j] - touchEps || eHiY[j] < loY || hiY < eLoY[j] - touchEps) continue;
       if (eEnd[i] === j || eEnd[j] === i) continue;
       if (edgesMeet(i, j, touchEps) && !pinch(i, j)) return fail('rings cross or run along each other');
     }
@@ -1316,7 +1414,33 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     base += n;
   }
 
-  // ---- shrink ----
+  // ---- shrink, at the usual tolerances first ----
+  // Events that fall together are told from events that only nearly do by a tolerance, and a footprint with
+  // something of just that size in it (corners that all but meet, a gap of a micrometre) can straddle it and
+  // come out inconsistent. The same footprint is then shrunk again with the tolerances set well to one side
+  // and then the other. Every attempt is held to the same checks, so this only ever turns a refusal into a roof.
+  const seeds = seedCount;
+  for (let k = 0; k < LADDER.length; k += 1) {
+    epsT = EPS_TIME * size * LADDER[k];
+    epsX = EPS_SPACE * size * LADDER[k];
+    seedCount = seeds;
+    const roof = shrink(n0, ox, oy, touchEps, area, altered, given, givenArea);
+    if (roof !== null) return roof;
+  }
+  return null;
+}
+
+/** One attempt at the whole shrink, from the footprint edges already set up, at the tolerances now in force: the roof, or null if it does not pass every check. */
+function shrink(n0: number, ox: number, oy: number, touchEps: number, area: number, altered: boolean, given: readonly (readonly number[])[], givenArea: number): RoofSkeleton | null {
+  nCount = n0;
+  hCount = 0;
+  vCount = 0;
+  liveCount = 0;
+  step = 0;
+  for (let i = 0; i < n0; i += 1) {
+    nAlias[i] = i;
+    fHead[i] = -1;
+  }
   for (let i = 0; i < n0; i += 1) {
     if (newVertex(ePrev[i], i, i, nX[i], nY[i], 0) < 0) return fail('footprint doubles back on itself');
   }
@@ -1345,13 +1469,16 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   }
 
   // ---- nodes joined by a negligible arc are one node ----
+  // Negligible is under a micrometre, and under the space tolerance where that is finer still: what the shrink
+  // itself told apart is kept apart.
+  const mergeTol = Math.min(MERGE_TOL, epsX);
   for (let h = 0; h < hCount; h += 1) {
     const a = nodeFind(hFrom[h]);
     const b = nodeFind(hTo[h]);
     if (a === b) continue;
     const dx = nX[a] - nX[b];
     const dy = nY[a] - nY[b];
-    if (dx * dx + dy * dy < MERGE_TOL * MERGE_TOL) nodeUnion(a, b);
+    if (dx * dx + dy * dy < mergeTol * mergeTol) nodeUnion(a, b);
   }
 
   // Corners that have become one node must be one point exactly, or the faces around them would not share it.
@@ -1400,7 +1527,10 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
       if (nT[at] > maxDist) maxDist = nT[at];
     }
     if (used !== m) return fail('face has arcs outside its outline');
-    if (outline.length === 4) continue; // one side of a slit with no width: it carries no roof
+    if (outline.length === 4) {
+      if (eSlit[e] === 1) continue; // one side of a slit with no width: it carries no roof
+      return fail('wall is left without a face');
+    }
     const faceArea = simpleFaceArea(outline, touchEps);
     if (faceArea < 0) return fail('face is not a simple counter-clockwise polygon');
     sum += faceArea;
