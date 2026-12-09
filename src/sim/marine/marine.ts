@@ -346,6 +346,22 @@ export function hullsOverlap(
   return true;
 }
 
+/** The 80 m terrain cells with cell coordinates in this range are read through a flat table, the rest through the
+ *  grids' maps (x from -3,840 m to 3,840 m, y from -3,200 m to 3,200 m: all of Venice and its lagoon margin). */
+const TCELL_GX0 = -48;
+const TCELL_GY0 = -40;
+const TCELL_NX = 96;
+const TCELL_NY = 80;
+
+/** Everything the 80 m grids hold for one cell: the very arrays stored under that cell's key (or undefined). */
+interface TerrainCell {
+  readonly buildings: { ring: readonly number[]; minX: number; maxX: number; minY: number; maxY: number }[] | undefined;
+  readonly islands: { outer: BoundedPoly; holes: BoundedPoly[] }[] | undefined;
+  readonly cutouts: { outer: BoundedPoly; holes: BoundedPoly[] }[] | undefined;
+  readonly pontoons: PontoonPose[] | undefined;
+  readonly poles: { x: number; y: number; r: number }[] | undefined;
+}
+
 /** Rail spans are bucketed over the Santa Lucia corridor box (the box `isHullClearOfBridges` gates on). */
 const RAIL_CELL = 16;
 const RAIL_X0 = -1650;
@@ -501,6 +517,9 @@ export class MarineSim {
   private readonly pontoons: readonly PontoonPose[];
   private readonly pontoonByPierId = new Map<string, PontoonPose>();
   private readonly pontoonGrid = new Map<number, PontoonPose[]>();
+  /** One record per 80 m cell, filled at the first read of the cell, so the hot water tests do one table read
+   *  instead of a map lookup per grid. Null until every grid is complete (the end of the constructor's indexing). */
+  private terrainCells: (TerrainCell | undefined)[] | null = null;
   /** Bricole channel markers & Grand Canal mooring poles (strictly avoided by every vessel hull, F0). */
   private readonly poles: { x: number; y: number; r: number }[] = [];
   private readonly poleGrid = new Map<number, { x: number; y: number; r: number }[]>();
@@ -957,6 +976,8 @@ export class MarineSim {
     for (let i = 0; i < canals.mooringPoles.length; i += 2) {
       pushPole(canals.mooringPoles[i], canals.mooringPoles[i + 1], 0.35);
     }
+    // The island, cutout, building, pontoon and pole grids are complete and are not written again.
+    this.terrainCells = new Array<TerrainCell | undefined>(TCELL_NX * TCELL_NY);
     this.buildJunctionZones();
     this.buildLaneSampleIndex();
     this.buildBerthSlots();
@@ -1669,6 +1690,12 @@ export class MarineSim {
         pendingDockPierId: null,
         homeId,
         targetWharfId: null,
+        // Every vessel is born with every field, the two optional ones included, so all vessels share one object
+        // layout and the per-second planner is compiled once for all of them (a vessel that gained `line` or
+        // `cargoCommodity` later had a layout of its own, and each first meeting with it threw compiled code
+        // away). They come last, where they used to be added, so the fields keep their order.
+        line: undefined,
+        cargoCommodity: undefined,
         ...extras,
       };
       v.passengers = v.trackedPassengerIds.size + v.ambientPassengers;
@@ -2358,6 +2385,29 @@ export class MarineSim {
   }
 
   /** Exact Y-slab accelerated ray-cast point-in-polygon check (100% mathematically identical to `pointInFlatRing`). */
+  /** The record of 80 m cell (gx, gy), or null when the cell is outside the table (or the grids are not complete):
+   *  the caller then reads the maps as before. */
+  private terrainCell(gx: number, gy: number): TerrainCell | null {
+    const cells = this.terrainCells;
+    if (cells === null || !(gx >= TCELL_GX0 && gx < TCELL_GX0 + TCELL_NX && gy >= TCELL_GY0 && gy < TCELL_GY0 + TCELL_NY)) {
+      return null;
+    }
+    const ci = (gy - TCELL_GY0) * TCELL_NX + (gx - TCELL_GX0);
+    let cell = cells[ci];
+    if (cell === undefined) {
+      const key = ((gx + 4096) << 13) | (gy + 4096);
+      cell = {
+        buildings: this.buildingGrid.get(key),
+        islands: this.islandGrid.get(key),
+        cutouts: this.cutoutGrid.get(key),
+        pontoons: this.pontoonGrid.get(key),
+        poles: this.poleGrid.get(key),
+      };
+      cells[ci] = cell;
+    }
+    return cell;
+  }
+
   private pointInBP(
     x: number,
     y: number,
@@ -2403,7 +2453,8 @@ export class MarineSim {
     const gx = Math.floor(x / 80);
     const gy = Math.floor(y / 80);
     const key = ((gx + 4096) << 13) | (gy + 4096);
-    const bList = this.buildingGrid.get(key);
+    const tc = this.terrainCell(gx, gy);
+    const bList = tc ? tc.buildings : this.buildingGrid.get(key);
     if (bList) {
       for (let i = 0; i < bList.length; i += 1) {
         const bp = bList[i];
@@ -2427,7 +2478,7 @@ export class MarineSim {
         }
       }
     }
-    const iList = this.islandGrid.get(key);
+    const iList = tc ? tc.islands : this.islandGrid.get(key);
     if (!iList) return true;
     let inIsland = false;
     for (let i = 0; i < iList.length; i += 1) {
@@ -2446,7 +2497,7 @@ export class MarineSim {
       }
     }
     if (!inIsland) return true;
-    const cList = this.cutoutGrid.get(key);
+    const cList = tc ? tc.cutouts : this.cutoutGrid.get(key);
     if (!cList) return false;
     for (let i = 0; i < cList.length; i += 1) {
       const cut = cList[i];
@@ -2471,7 +2522,8 @@ export class MarineSim {
     const gx = Math.floor(x / 80);
     const gy = Math.floor(y / 80);
     const gKey = ((gx + 4096) << 13) | (gy + 4096);
-    const pList = this.pontoonGrid.get(gKey);
+    const tc = this.terrainCell(gx, gy);
+    const pList = tc ? tc.pontoons : this.pontoonGrid.get(gKey);
     if (pList) {
       for (let i = 0; i < pList.length; i += 1) {
         const p = pList[i];
@@ -2482,7 +2534,7 @@ export class MarineSim {
       }
     }
     const reachP = lengthM * 0.5 + beamM * 0.5 + 2.0;
-    const plList = reachP <= 24 ? this.poleGrid.get(gKey) : this.poles;
+    const plList = reachP <= 24 ? (tc ? tc.poles : this.poleGrid.get(gKey)) : this.poles;
     if (plList && plList.length > 0) {
       const cP = Math.cos(heading);
       const sP = Math.sin(heading);
@@ -2507,6 +2559,41 @@ export class MarineSim {
     const c = Math.cos(heading);
     const s = Math.sin(heading);
     const effPad = Math.max(bldgPad, 0.45);
+    // A hull whose whole bounding box lies in 4 m cells known to be open water passes every point test below,
+    // because each of those tests reads its point's cell and finds open water. Every sample point lies within
+    // (ex, ey) of the centre (the hair covers rounding), so its cell is one of the box's cells.
+    const wg = this.waterCellGrid;
+    if (wg && effPad <= 1.0 && hl >= 0 && hb >= 0) {
+      const ex = Math.abs(c) * hl + Math.abs(s) * hb + 1e-6;
+      const ey = Math.abs(s) * hl + Math.abs(c) * hb + 1e-6;
+      const bx0 = x - ex;
+      const bx1 = x + ex;
+      const by0 = y - ey;
+      const by1 = y + ey;
+      if (bx0 >= WGRID_X0 && bx1 < WGRID_X1 && by0 >= WGRID_Y0 && by1 < WGRID_Y1) {
+        const cx0 = ((bx0 - WGRID_X0) * 0.25) | 0;
+        const cx1 = ((bx1 - WGRID_X0) * 0.25) | 0;
+        const cy0 = ((by0 - WGRID_Y0) * 0.25) | 0;
+        const cy1 = ((by1 - WGRID_Y0) * 0.25) | 0;
+        let allWater = true;
+        for (let cy = cy0; cy <= cy1 && allWater; cy += 1) {
+          let idx = cy * WGRID_NX + cx0;
+          for (let cx = cx0; cx <= cx1; cx += 1, idx += 1) {
+            let cell = wg[idx];
+            if (cell === 0) {
+              // An unread cell takes its value the way `isPointInOpenWater` gives it one.
+              cell = this.isPointInOpenWaterRaw(WGRID_X0 + (cx + 0.5) * 4, WGRID_Y0 + (cy + 0.5) * 4, 0) ? 1 : 2;
+              wg[idx] = cell;
+            }
+            if (cell !== 1) {
+              allWater = false;
+              break;
+            }
+          }
+        }
+        if (allWater) return true;
+      }
+    }
     // Fast 4-corner rejection (exact subset of the dense 1.6 m hull scan -> 100% identical result, R22!)
     if (
       !this.isPointInOpenWater(x + c * hl - s * hb, y + s * hl + c * hb, effPad) ||
@@ -3112,8 +3199,43 @@ export class MarineSim {
       const laneHaL = env.len * 0.5 + lMargin;
       const laneHaW = env.beam * 0.5 + lMargin;
       const laneReach = (env.len + lgMaxLen) * 0.5 + lMargin + 1 + 1e-6;
+      // The sample that blocked the last pose usually blocks the next one too (neighbouring poses are a step
+      // apart), so it is asked first. A sample that passes the tests below lies within the reach of the pose, so
+      // the cell walk would have come to it or to an earlier blocker: the answer is the same either way.
+      let lastLaneBlocker = -1;
       const clearOfLanes = (x: number, y: number, h: number): boolean => {
         if (!laneGridOk || !(x - x === 0 && y - y === 0)) return clearOfLanesScan(x, y, h);
+        const ca = Math.cos(h);
+        const sa = Math.sin(h);
+        if (lastLaneBlocker >= 0) {
+          const k = lastLaneBlocker;
+          const sx = lgX[k];
+          const sy = lgY[k];
+          const inWindow =
+            lgKind[k] === 0
+              ? !(Math.abs(sx - cn.x) > 96 || Math.abs(sy - cn.y) > 96) && !(Math.abs(x - sx) > 34 || Math.abs(y - sy) > 34)
+              : Math.abs(sx - cn.x) <= bandR && Math.abs(sy - cn.y) <= bandR && !(Math.abs(x - sx) > 38 || Math.abs(y - sy) > 38);
+          if (inWindow) {
+            const bLen = lgLen[k];
+            if (
+              hullsOverlapTrig(
+                sx - x,
+                sy - y,
+                (env.len + bLen) * 0.5 + lMargin + 1,
+                ca,
+                sa,
+                laneHaL,
+                laneHaW,
+                lgCos[k],
+                lgSin[k],
+                bLen * 0.5 + lMargin,
+                lgBeam[k] * 0.5 + lMargin,
+              )
+            ) {
+              return false;
+            }
+          }
+        }
         let cx0 = Math.floor((x - laneReach - lgMinX) / LANE_GRID_CELL);
         let cx1 = Math.floor((x + laneReach - lgMinX) / LANE_GRID_CELL);
         let cy0 = Math.floor((y - laneReach - lgMinY) / LANE_GRID_CELL);
@@ -3123,8 +3245,6 @@ export class MarineSim {
         if (cy0 < 0) cy0 = 0;
         if (cx1 >= lgNx) cx1 = lgNx - 1;
         if (cy1 >= lgNy) cy1 = lgNy - 1;
-        const ca = Math.cos(h);
-        const sa = Math.sin(h);
         for (let cy = cy0; cy <= cy1; cy += 1) {
           const row = cy * lgNx;
           const kEnd = lgStart[row + cx1 + 1];
@@ -3156,6 +3276,7 @@ export class MarineSim {
                 lgBeam[k] * 0.5 + lMargin,
               )
             ) {
+              lastLaneBlocker = k;
               return false;
             }
           }
@@ -6251,7 +6372,9 @@ export class MarineSim {
     const fx = Math.cos(nHeading);
     const fy = Math.sin(nHeading);
     const vDe = v.routeIndex < v.route.length ? v.route[v.routeIndex] : null;
-    for (const u of this.vessels) {
+    const vessels = this.vessels;
+    for (let ui = 0; ui < vessels.length; ui += 1) {
+      const u = vessels[ui];
       if (u.id === v.id) continue;
       if (Math.abs(nx - u.x) > 34 || Math.abs(ny - u.y) > 34) continue;
       const specU = specFor(u.kind);
@@ -6462,1541 +6585,23 @@ export class MarineSim {
 
       // ---- Idle / Docked craft ------------------------------------------------------------
       if (v.state === 'idle' || v.state === 'docked') {
-        v.waterSpeedMs = 0;
-        v.groundSpeedMs = 0;
-        v.wakeIntensity = Math.max(0, v.wakeIntensity - dt * 0.4);
-        const phase = timeS * 1.6 + v.id * 1.9;
-        v.heaveM = Math.sin(phase) * tide.waveHeightM * 0.25;
-        v.rollRad = Math.cos(phase * 0.9) * tide.waveHeightM * 0.08;
-        v.pitchRad = 0;
-
-        if (v.state === 'idle') {
-          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-          continue;
-        }
-
-        // Brisk turnaround when another craft is already queued off our pier/wharf berth OR quay spur junction (F31)
-        if (v.heldBerthKey !== null) {
-          let queued = (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) >= 1;
-          if (!queued && v.kind === 'vaporetto') {
-            const adjN = this.net.adj[v.nodeId];
-            if (adjN && adjN.length === 1) {
-              const jz = this.nodeZone[adjN[0].to];
-              if (jz !== -1 && (this.junctionWaiters.get(jz)?.length ?? 0) >= 1) queued = true;
-            }
-          }
-          if (queued) {
-            const capDwell = v.kind === 'vaporetto' ? 4 : 25;
-            if (v.dwellRemainingS > capDwell) v.dwellRemainingS = capDwell;
-          }
-        }
-        v.dwellRemainingS -= dt;
-        // Idle empty freight/waste barges yield their active loading-quay berth reservation immediately when
-        // another barge is waiting in `berthWaiters` (prevents parked empty craft from starving freight for hours!).
-        if (
-          v.heldBerthKey &&
-          ((v.kind === 'cargoBarge' && v.cargoCrates === 0 && v.stagedOrders.length === 0) ||
-            (v.kind === 'wasteBarge' && v.wasteBins === 0)) &&
-          (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0
-        ) {
-          this.releaseBerth(v);
-          // Physically glide off the active loading quay slot into an overflow slip so incoming loaded freight
-          // gets a real physical `wharf` berth slot (never forcing `berthSlotId = -1`!).
-          this.startBerthGlide(v, tide.lagoonLevelM);
-        }
-        // Wait for a vaporetto's berth glide to finish alongside its pontoon before boarding (F0).
-        // If an external obstruction blocks the glide past 35 s, cancel boarding rather than boarding mid-water!
-        if (v.kind === 'vaporetto' && v.pendingDockPierId !== null) {
-          if (v.idleGlideTarget !== null) {
-            if (v.waitSeconds < 35) {
-              v.waitSeconds += dt;
-              if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
-            } else {
-              v.pendingDockPierId = null;
-            }
-          } else {
-            const pid = v.pendingDockPierId;
-            v.pendingDockPierId = null;
-            this.finishVaporettoBoarding(v, pid);
-            if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
-          }
-        }
-        // Deferred physical wharf cargo loading: wait until berth glide reaches an actual `wharf` loading slot within 6.0 m!
-        if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.originWharfId && v.stagedOrders.length > 0) {
-          const origin = this.net.wharfById.get(v.originWharfId);
-          if (origin && v.nodeId === origin.canalNode) {
-            if (this.isPhysicallyAtWharfSlot(v, origin) && v.heldBerthKey === `wharf:${origin.id}`) {
-              this.loadStagedOrdersAtOrigin(v, origin.id, v.stagedOrders);
-              v.cargoPhase = 'to-dest';
-              v.dwellRemainingS = Math.min(60, v.cargoCrates * 4);
-              v.waitSeconds = 0;
-            } else if (v.waitSeconds < 35) {
-              if (v.idleGlideTarget === null) this.startBerthGlide(v, tide.lagoonLevelM);
-              v.waitSeconds += dt;
-              if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
-            } else {
-              // Return staged orders cleanly to pendingCargo rather than loading off-wharf!
-              this.pendingCargo.unshift(...v.stagedOrders);
-              v.stagedOrders = [];
-              v.cargoPhase = 'idle';
-              v.waitSeconds = 0;
-            }
-          }
-        }
-        // Deferred physical wharf cargo unloading: wait until berth glide reaches an actual `wharf` slot within 6.0 m!
-        if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-dest' && v.destWharfId && v.cargoCrates > 0) {
-          const dest = this.net.wharfById.get(v.destWharfId);
-          if (dest && v.nodeId === dest.canalNode) {
-            const destKey = `wharf:${dest.id}`;
-            if (v.heldBerthKey !== destKey) this.tryAcquireBerth(v, destKey, dest.berths);
-            if (this.isPhysicallyAtWharfSlot(v, dest) && v.heldBerthKey === destKey) {
-              this.deliverCargoAtDest(v, dest.id);
-              v.waitSeconds = 0;
-            } else {
-              if (v.idleGlideTarget === null) this.startBerthGlide(v, tide.lagoonLevelM);
-              v.waitSeconds += dt;
-              if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
-            }
-          }
-        }
-        // Veritas waste barges rest overnight (21:00–05:30) ONLY once back at their Tronchetto home hub,
-        // releasing BOTH their loading-quay berth reservation AND physical `wharf` slot onto a `wharfOvf` slip
-        // immediately after unloading (even during post-unload dwell) so active overnight cargo barges always dock
-        // at a real physical Tronchetto loading slot!
-        if (v.kind === 'wasteBarge' && (hour < 5.5 || hour > 21.0) && v.wasteBins === 0) {
-          const home = this.net.wharfById.get(v.homeId);
-          if (!home || v.nodeId === home.canalNode) {
-            const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
-            if (v.heldBerthKey || curSlot?.role === 'wharf') {
-              if (v.heldBerthKey) this.releaseBerth(v);
-              this.startBerthGlide(v, tide.lagoonLevelM);
-            }
-            v.dwellRemainingS = 120;
-            this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-            continue;
-          }
-        }
-        if (v.dwellRemainingS > 0) {
-          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-          continue;
-        }
-
-        // Gondolas rest late at night (23:30–08:30) or in heavy storms ONLY once back at their home stazio;
-        // keep 1 gondola actually docked at its home stazio for real visitor hails while displaced gondolas return immediately (F13)!
-        if (v.kind === 'gondola' && v.bookedPersonId === null) {
-          const homeStazio = this.net.stazioById.get(v.homeId);
-          const atHome = !homeStazio || v.nodeId === homeStazio.canalNode;
-          if (atHome) {
-            if (hour < 8.5 || hour > 23.5 || tide.weather.rain > 0.75) {
-              v.dwellRemainingS = 60;
-              this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-              continue;
-            }
-            const dockedSiblings = this.vessels.filter(
-              (g) =>
-                g.kind === 'gondola' &&
-                g.homeId === v.homeId &&
-                g.state === 'docked' &&
-                (!homeStazio || g.nodeId === homeStazio.canalNode),
-            );
-            const hasMoreIdleSibling = dockedSiblings.some(
-              (g) => g.id !== v.id && g.stopsCompleted < v.stopsCompleted && g.dwellRemainingS <= 5,
-            );
-            if (dockedSiblings.length <= 1 || hasMoreIdleSibling) {
-              v.dwellRemainingS = 35;
-              this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-              continue;
-            }
-          }
-        }
-
-        // F4 & F38 & R20: Once a leg is planned, preserve the route across traffic launch waits (honest FIFO & waitSeconds
-        // for ALL vessel classes!), AND verify every edge in a pre-planned route is still legal BEFORE casting off!
-        let hasPlannedRoute = (v.scheduledLegPending || v.kind !== 'vaporetto') && v.route.length > 0;
-        if (hasPlannedRoute) {
-          const stillLegal = v.route.every((re) =>
-            this.net.canPass(re.edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges),
-          );
-          if (!stillLegal) {
-            const targetPier = v.kind === 'vaporetto' ? this.net.pierById.get(v.stopIds[v.stopCursor]) : undefined;
-            const altRoute = targetPier
-              ? this.net.findRoute(v.nodeId, targetPier.canalNode, {
-                  airDraftM: spec.airDraftM,
-                  beamM: spec.beamM,
-                  lagoonLevelM: clearLvl,
-                  preferWide: true,
-                  closedEdges: this.closedEdges,
-                })
-              : null;
-            if (altRoute && altRoute.length > 0) {
-              v.route = altRoute;
-              v.routeIndex = 0;
-              v.edgeProgressM = 0;
-            } else {
-              // No legal path to the pending target while Regatta/tide blocks it: abort cleanly without entering closed edge!
-              v.route = [];
-              v.routeIndex = 0;
-              v.edgeProgressM = 0;
-              v.scheduledLegPending = false;
-              if (v.kind === 'vaporetto') v.direction = v.direction === 1 ? -1 : 1;
-              if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0) {
-                this.pendingCargo.unshift(...v.stagedOrders);
-                v.stagedOrders = [];
-                v.cargoPhase = 'idle';
-              }
-              hasPlannedRoute = false;
-            }
-          }
-        }
-        const plannedOk = hasPlannedRoute || this.planNextStop(v, clearLvl);
-        if (plannedOk) {
-          // If a caller/test reassigned `v.nodeId` far from `(v.x, v.y)` (> 120 m, impossible in normal transit),
-          // resync `v` into a valid open-water berth at `v.nodeId` before planning its departure chord.
-          const cnPos = this.net.nodes[v.nodeId];
-          if (cnPos && Math.hypot(v.x - cnPos.x, v.y - cnPos.y) > 120) {
-            this.placeAtBerth(v, undefined, tide.lagoonLevelM);
-          }
-          if (v.kind === 'vaporetto') v.scheduledLegPending = true;
-          // Verify departure plan, lane entry clearance, dynamic crossing gap, junction box token, edge legality & rio lock (F31, F37).
-          let depPlan = v.route.length > 0 ? this.buildDeparturePlan(v, tide.lagoonLevelM) : null;
-          // If a displaced non-vaporetto at a tight rio T-junction cannot geometrically peel onto `route[0]`,
-          // try alternate exit arms (up to 3 blocked edges) so it departs cleanly via an open arm instead of looping (R19)!
-          if (depPlan === null && v.kind !== 'vaporetto' && v.route.length > 0 && v.berthSlotId === -1) {
-            const destNode = v.route[v.route.length - 1].to;
-            const origRoute = v.route;
-            const avoidEdges = new Set(this.closedEdges);
-            avoidEdges.add(v.route[0].edgeId);
-            for (let attempt = 0; attempt < 3 && depPlan === null; attempt += 1) {
-              const altRoute = this.net.findRoute(v.nodeId, destNode, {
-                airDraftM: spec.airDraftM,
-                beamM: spec.beamM,
-                lagoonLevelM: clearLvl,
-                preferRio: v.kind === 'gondola',
-                closedEdges: avoidEdges,
-              });
-              if (!altRoute || altRoute.length === 0) break;
-              v.route = altRoute;
-              depPlan = this.buildDeparturePlan(v, tide.lagoonLevelM);
-              if (depPlan === null) avoidEdges.add(altRoute[0].edgeId);
-            }
-            if (depPlan === null) v.route = origRoute;
-          }
-          let targetDe = depPlan ? v.route[depPlan.targetRouteIndex] : v.route[0];
-          const baseLaunch = this.launchJunctionFor(v, v.route);
-          const launchZone = depPlan?.bypassZone ? -1 : baseLaunch.zoneId;
-          const launchExitDe = baseLaunch.exitDe;
-          // Check single-dir spur lock BEFORE tryAcquireJunction so a departing boat never loses its FIFO
-          // place in `junctionWaiters` by acquiring & rolling back the junction while an incoming boat clears the spur!
-          let rio0Blocked = false;
-          if (v.route.length > 0 && (!depPlan || depPlan.targetRouteIndex === 0) && this.isSingleDir(v.route[0].edge)) {
-            const rLock = this.rioLocks.get(v.route[0].edgeId);
-            const rDir: 1 | -1 = v.route[0].reversed ? -1 : 1;
-            if ((rLock && rLock.dir !== rDir) || this.rioHasUturningHolder(v.route[0].edgeId, v.id)) {
-              rio0Blocked = true;
-              if (launchZone !== -1) this.enqueueJunctionWaiter(v, launchZone);
-            }
-          }
-          const edge0Legal =
-            v.route.length === 0 ||
-            this.net.canPass(v.route[0].edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges);
-          // Always invoke isLaneEntryClear when merging near s=0 (preserves F4 negative-control hooks & entry clearance!)
-          let mergeBlockerId =
-            v.route.length > 0 && depPlan !== null
-              ? this.findMergeCorridorBlocker(v, targetDe, depPlan.mergeS, depPlan.waypoints, tide.lagoonLevelM)
-              : -2;
-          // If an open-quay direct merge chord clips a sibling gliding/berthed hull, immediately switch to a
-          // perpendicular waterward peel-out (Arsenale / Vallaresso / San Zaccaria) without slowing normal ticks.
-          if (mergeBlockerId !== -1 && depPlan !== null && depPlan.targetRouteIndex === 1 && depPlan.waypoints.length === 1) {
-            const peelPlan = this.buildDeparturePlan(v, tide.lagoonLevelM, true);
-            if (peelPlan !== null) {
-              const peelDe = v.route[peelPlan.targetRouteIndex];
-              const peelBlocker = this.findMergeCorridorBlocker(v, peelDe, peelPlan.mergeS, peelPlan.waypoints, tide.lagoonLevelM);
-              if (peelBlocker === -1) {
-                depPlan = peelPlan;
-                targetDe = peelDe;
-                mergeBlockerId = -1;
-              }
-            }
-          }
-          const entryClear =
-            v.route.length === 0 ||
-            (depPlan !== null &&
-              (depPlan.targetRouteIndex === 0 && depPlan.mergeS <= 1.0
-                ? this.isLaneEntryClear(v, v.route[0])
-                : this.isLaneEntryClear(v, v.route[0]) || this.findLaneEntryBlocker(v, v.route[0]) !== 9999) &&
-              mergeBlockerId === -1);
-          // Attach temporary mergeWaypoints so sweptZonePoses inside tryAcquireJunction reflects the true merge trajectory!
-          if (depPlan) {
-            v.mergeWaypoints = depPlan.waypoints;
-            v.mergeTargetS = depPlan.mergeS;
-          }
-          const canLaunch =
-            v.route.length === 0 ||
-            (edge0Legal &&
-              !rio0Blocked &&
-              entryClear &&
-              (launchZone === -1 || this.tryAcquireJunction(v, launchZone, launchExitDe)) &&
-              (depPlan!.targetRouteIndex !== 0 || !this.isSingleDir(v.route[0].edge) || this.acquireRioLock(v, v.route[0])));
-          if (!canLaunch) {
-            if (!depPlan || !edge0Legal) {
-              v.mergeWaypoints = [];
-              v.mergeTargetS = 0;
-            }
-            this.releaseJunction(v);
-            if (v.route.length > 0 && v.waitSeconds >= 4) {
-              let blockerId = this.findLaneEntryBlocker(v, v.route[0]);
-              if (blockerId === -1 && mergeBlockerId >= 0) blockerId = mergeBlockerId;
-              // If `depPlan === null`, find any stationary/idle non-vaporetto craft blocking the departure chord (route[0] OR direct spur route[1])!
-              if (blockerId === -1 && depPlan === null) {
-                const targets = [this.net.sampleDirected(v.route[0], 0, this.starboardOf(v.route[0]))];
-                if (v.route.length >= 2) {
-                  targets.push(this.net.sampleDirected(v.route[1], 0, this.starboardOf(v.route[1])));
-                }
-                chordBlockerSearch: for (const mp0 of targets) {
-                  const cdx = mp0.x - v.x;
-                  const cdy = mp0.y - v.y;
-                  const cSteps = Math.max(2, Math.ceil(Math.hypot(cdx, cdy) / 3.0));
-                  for (let k = 1; k <= cSteps; k += 1) {
-                    const t = k / cSteps;
-                    const px = v.x + cdx * t;
-                    const py = v.y + cdy * t;
-                    const ph = this.interpObbHeading(v.heading, mp0.heading, t);
-                    for (const u of this.vessels) {
-                      if (u.id === v.id || u.state === 'underway' || u.kind === 'vaporetto') continue;
-                      const su = specFor(u.kind);
-                      if (Math.abs(px - u.x) > 36 || Math.abs(py - u.y) > 36) continue;
-                      if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.35)) {
-                        blockerId = u.id;
-                        break chordBlockerSearch;
-                      }
-                    }
-                  }
-                }
-              }
-              const blocker = blockerId !== -1 ? this.vesselById.get(blockerId) : undefined;
-              if (
-                blocker &&
-                blocker.state === 'idle' &&
-                blocker.kind === 'waterTaxi' &&
-                blocker.bookedPersonId === null
-              ) {
-                this.evictIdleTaxiFromLane(blocker, tide.lagoonLevelM);
-              } else if (
-                blocker &&
-                (blocker.state === 'docked' || blocker.state === 'waiting-rio' || blocker.state === 'waiting-berth') &&
-                blocker.kind !== 'vaporetto' &&
-                (blocker.idleGlideTarget === null || v.waitSeconds % 8 === 4)
-              ) {
-                const blockerBusyTransfer =
-                  blocker.kind === 'cargoBarge' &&
-                  ((blocker.cargoPhase === 'to-origin' && blocker.stagedOrders.length > 0) ||
-                    (blocker.cargoPhase === 'to-dest' && blocker.cargoCrates > 0));
-                if (blocker.state === 'docked' && blocker.dwellRemainingS > 0 && !blockerBusyTransfer) {
-                  blocker.dwellRemainingS = 0;
-                }
-                this.startBerthGlide(blocker, tide.lagoonLevelM);
-              }
-            }
-            if (v.kind === 'vaporetto' || (v.route.length > 0 && edge0Legal && depPlan !== null)) {
-              // Unified FIFO launch queue & truthful waitSeconds for ALL vessel classes with a valid legal departure plan (F4, R20):
-              // prevents vaporetti from starving barges/taxis/gondolas at busy Tronchetto/Grand Canal hubs for >180 s!
-              if (launchZone !== -1) {
-                const zHolders = this.junctionLocks.get(launchZone);
-                const zWaiters = this.junctionWaiters.get(launchZone);
-                // If our merge corridor is blocked by a vessel already waiting on this exact zone (or queued
-                // directly behind one), immediately release our FIFO spot when the zone is empty so that waiter
-                // clears the stop-line in ~10 s instead of deadlocking both craft!
-                let blockedByZoneWaiter = false;
-                if (zWaiters && zWaiters.length > 0 && mergeBlockerId >= 0) {
-                  let bId = mergeBlockerId;
-                  for (let hop = 0; hop < 3 && bId >= 0; hop += 1) {
-                    if (zWaiters.includes(bId)) {
-                      blockedByZoneWaiter = true;
-                      break;
-                    }
-                    const bu = this.vesselById.get(bId);
-                    bId = bu ? bu.yieldingTo : -1;
-                  }
-                }
-                const blockerVessel = mergeBlockerId >= 0 ? this.vesselById.get(mergeBlockerId) : undefined;
-                const blockerIsClearing =
-                  blockerVessel !== undefined &&
-                  !blockedByZoneWaiter &&
-                  blockerVessel.state === 'underway' &&
-                  blockerVessel.groundSpeedMs > 0.35;
-                const waitingOnZone =
-                  depPlan !== null &&
-                  edge0Legal &&
-                  !rio0Blocked &&
-                  (entryClear || (zHolders !== undefined && zHolders.size > 0) || blockerIsClearing);
-                if (waitingOnZone && v.waitSeconds >= 1) {
-                  this.enqueueJunctionWaiter(v, launchZone);
-                } else {
-                  this.removeJunctionWaiter(v, launchZone);
-                }
-              }
-              v.waitSeconds += dt;
-              if (v.waitSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.waitSeconds;
-              v.dwellRemainingS = 0;
-              this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-              continue;
-            }
-            if (launchZone !== -1) this.removeJunctionWaiter(v, launchZone);
-            v.dwellRemainingS = 3;
-            v.route = [];
-            if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0) {
-              this.pendingCargo.unshift(...v.stagedOrders);
-              v.stagedOrders = [];
-              v.cargoPhase = 'idle';
-            }
-            this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-            continue;
-          }
-          if (v.route.length === 0) {
-            // Origin === destination (e.g. Tronchetto or Rialto Mercato wharf loading/unloading in place):
-            // Ensure BOTH active wharf berth ownership AND physical `wharf` slot mooring BEFORE loading!
-            const localBerth = this.berthForVessel(v);
-            if (localBerth && v.heldBerthKey !== localBerth.key && !this.tryAcquireBerth(v, localBerth.key, localBerth.cap)) {
-              if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0) {
-                this.pendingCargo.unshift(...v.stagedOrders);
-                v.stagedOrders = [];
-                v.cargoPhase = 'idle';
-              }
-              v.dwellRemainingS = 5;
-              this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-              continue;
-            }
-            if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0 && this.hasTerrainIndex) {
-              const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
-              const onPhysicalWharf = curSlot !== undefined && curSlot.role === 'wharf' && curSlot.nodeId === v.nodeId && v.idleGlideTarget === null;
-              if (!onPhysicalWharf) {
-                v.scheduledLegPending = false;
-                this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
-                continue;
-              }
-            }
-            v.scheduledLegPending = false;
-            this.completeArrival(v, secondsOfDay, tide.lagoonLevelM, true);
-            continue;
-          }
-          v.scheduledLegPending = false;
-          // On a narrow single-direction dead-end quay spur (when traversing route[0]), retain berth token until exiting spur!
-          const exitingDeadEndSpur =
-            depPlan!.targetRouteIndex === 0 && (this.net.adj[v.nodeId]?.length ?? 0) === 1 && this.isSingleDir(v.route[0].edge);
-          if (!exitingDeadEndSpur) this.releaseBerth(v);
-          this.auditEdgeEntry(v, v.route[0], tide);
-          if (depPlan!.targetRouteIndex === 1) {
-            v.nodeId = v.route[0].to;
-            this.auditEdgeEntry(v, v.route[1], tide);
-          }
-          v.routeIndex = depPlan!.targetRouteIndex;
-          v.edgeProgressM = depPlan!.mergeS;
-          v.yieldingTo = -1;
-          v.yieldSeconds = 0;
-          v.yieldHoldS = 0;
-          v.backRemainingM = 0;
-          v.backedThisCycle = 0;
-          v.stallSeconds = 0;
-          v.state = 'underway';
-          v.waitSeconds = 0;
-          // F37: Smoothly glide off the berth at strictly <= spec.maxSpeedMs * dt with truthful groundSpeedMs!
-          this.launchOntoLane(v, depPlan!.waypoints[depPlan!.waypoints.length - 1], dt, depPlan!.waypoints, depPlan!.mergeS);
-          this.stepMergeOntoLane(v, dt, tide);
-        } else {
-          // Idle empty freight/waste barge with no pending work yields BOTH its loading-quay berth lock AND
-          // its physical `wharf` slot into a `wharfOvf` layover slip at its home hub so incoming working freight
-          // always receives a real physical loading berth (`berthSlotId !== -1`)!
-          const isIdleEmptyBarge =
-            (v.kind === 'cargoBarge' && v.cargoCrates === 0 && v.stagedOrders.length === 0) ||
-            (v.kind === 'wasteBarge' && v.wasteBins === 0);
-          if (isIdleEmptyBarge) {
-            const home = this.net.wharfById.get(v.homeId);
-            const atHome = home !== undefined && v.nodeId === home.canalNode;
-            const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
-            const waiterWaiting = v.heldBerthKey ? (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0 : false;
-            if ((atHome && (v.heldBerthKey || curSlot?.role === 'wharf')) || waiterWaiting) {
-              if (v.heldBerthKey) this.releaseBerth(v);
-              this.startBerthGlide(v, tide.lagoonLevelM);
-            }
-          }
-          v.dwellRemainingS = 18;
-          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-        }
+        this.stepIdleOrDockedSecond(v, spec, timeS, secondsOfDay, dt, tide, clearLvl, hour);
         continue;
       }
 
       // ---- Waiting for a narrow rio token -------------------------------------------------
       if (v.state === 'waiting-rio') {
-        v.waitSeconds += dt;
-        if (v.waitSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.waitSeconds;
-        v.waterSpeedMs = 0;
-        v.groundSpeedMs = 0;
-        v.wakeIntensity = 0;
-        const de = v.route[v.routeIndex];
-        if (!de) {
-          v.state = 'docked';
-          v.dwellRemainingS = 10;
-          continue;
-        }
-        const { zoneId: rioLaunchZone, exitDe: rioLaunchExit } =
-          v.edgeProgressM <= 0.1
-            ? this.launchJunctionFor(v, v.route.slice(v.routeIndex))
-            : { zoneId: -1, exitDe: null };
-        // On tight narrow-rio corners (e.g. e273@0 entering Bacino Orseolo from n210, or e218@0 at n211), s=0 can have
-        // a stern corner touching the junction bank or a docked craft sitting behind `v` while s=3..12 m sits cleanly in
-        // open water — advance `rioReentryS` to the first clear open-water, bridge-clear point on `de` so merge never locks!
-        const rioGeoStop = this.edgeSafeStopS.get(this.deKey(de));
-        const rioMaxS =
-          rioGeoStop !== undefined && rioGeoStop > 2 ? Math.min(de.edge.length - 4, rioGeoStop) : Math.max(0, de.edge.length - 4);
-        let rioReentryS = v.edgeProgressM;
-        let rioReentryPose = this.net.sampleDirected(de, rioReentryS, this.starboardOf(de));
-        const reentryPoseBlocked = (px: number, py: number, ph: number): boolean => {
-          for (const u of this.vessels) {
-            if (u.id === v.id) continue;
-            const su = specFor(u.kind);
-            if (Math.abs(px - u.x) > 34 || Math.abs(py - u.y) > 34) continue;
-            if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.45)) {
-              return true;
-            }
-          }
-          return false;
-        };
-        const entryBlockedBehind =
-          v.waitSeconds >= 6 &&
-          this.isSingleDir(de.edge) &&
-          (v.edgeProgressM <= 0.1
-            ? !this.isLaneEntryClear(v, de)
-            : reentryPoseBlocked(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading));
-        if (
-          entryBlockedBehind ||
-          !this.canStartMerge(v, rioReentryPose, dt, tide.lagoonLevelM) ||
-          !this.isHullInOpenWater(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading, spec.lengthM, spec.beamM, 0.15) ||
-          !this.isHullClearOfBridges(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
-        ) {
-          for (const ds of [3, 6, 9, 12, -3, -6, -8]) {
-            const sTry = clamp(v.edgeProgressM + ds, 0, rioMaxS);
-            if (entryBlockedBehind && sTry <= Math.max(1.0, v.edgeProgressM + 0.5)) continue;
-            const pTry = this.net.sampleDirected(de, sTry, this.starboardOf(de));
-            if (
-              this.isHullInOpenWater(pTry.x, pTry.y, pTry.heading, spec.lengthM, spec.beamM, 0.15) &&
-              this.isHullClearOfBridges(pTry.x, pTry.y, pTry.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM) &&
-              this.canStartMerge(v, pTry, dt, tide.lagoonLevelM) &&
-              (!entryBlockedBehind ||
-                (!reentryPoseBlocked(pTry.x, pTry.y, pTry.heading) &&
-                  this.findMergeCorridorBlocker(v, de, sTry, [pTry], tide.lagoonLevelM) === -1))
-            ) {
-              rioReentryS = sTry;
-              rioReentryPose = pTry;
-              break;
-            }
-          }
-        }
-        // If waiting off-node (e.g. > 5 m up an adjacent curved rio), follow that canal centerline back to `de.from`
-        // before turning into `rioReentryPose` so curved-rio corners are never cut across stone buildings!
-        const rioWaypoints: { x: number; y: number; heading: number }[] = [];
-        const dReentry = Math.hypot(rioReentryPose.x - v.x, rioReentryPose.y - v.y);
-        if (dReentry > 5.0 && (v.edgeProgressM <= 1.0 || !this.canStartMerge(v, rioReentryPose, dt, tide.lagoonLevelM))) {
-          let bestAdj: DirectedEdge | null = null;
-          let bestS = 0;
-          let bestDist = 7.0;
-          for (const adjE of this.net.adj[de.from] ?? []) {
-            if (adjE.edgeId === de.edgeId) continue;
-            const sLimit = Math.min(adjE.edge.length, 48);
-            for (let s = 4; s <= sLimit; s += 4) {
-              const ap = this.net.sampleDirected(adjE, s, 0);
-              const d = Math.hypot(ap.x - v.x, ap.y - v.y);
-              if (d < bestDist) {
-                bestDist = d;
-                bestAdj = adjE;
-                bestS = s;
-              }
-            }
-          }
-          if (bestAdj && bestS >= 4) {
-            for (let s = Math.max(0, bestS - 8); s >= 0; s -= 8) {
-              const ap = this.net.sampleDirected(bestAdj, s, 0);
-              rioWaypoints.push({ x: ap.x, y: ap.y, heading: ap.heading + Math.PI });
-            }
-          }
-        }
-        rioWaypoints.push(rioReentryPose);
-        const midEdgeClear = (): boolean => {
-          if (rioReentryS <= 1.0 && v.edgeProgressM <= 0.1) return this.isLaneEntryClear(v, de);
-          if (v.edgeProgressM <= 0.1 && rioReentryS > 1.0) {
-            if (this.findMergeCorridorBlocker(v, de, rioReentryS, rioWaypoints, tide.lagoonLevelM) !== -1) return false;
-          } else {
-            const rp = this.net.sampleDirected(de, rioReentryS, this.starboardOf(de));
-            for (const u of this.vessels) {
-              if (u.id === v.id) continue;
-              const su = specFor(u.kind);
-              if (Math.abs(rp.x - u.x) > 34 || Math.abs(rp.y - u.y) > 34) continue;
-              if (hullsOverlap(rp.x, rp.y, rp.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.45)) {
-                return false;
-              }
-            }
-          }
-          // Wait until our next single-dir exit (if any) is also unblocked so we don't immediately re-enter the same cycle
-          const nextExit = v.routeIndex + 1 < v.route.length ? v.route[v.routeIndex + 1] : null;
-          if (nextExit && this.isSingleDir(nextExit.edge)) {
-            const nl = this.rioLocks.get(nextExit.edgeId);
-            const nd: 1 | -1 = nextExit.reversed ? -1 : 1;
-            if (nl && nl.dir !== nd) return false;
-          }
-          return true;
-        };
-        if (
-          this.net.canPass(de.edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges) &&
-          midEdgeClear() &&
-          this.canStartMerge(v, rioWaypoints[0], dt, tide.lagoonLevelM) &&
-          (rioLaunchZone === -1 || this.tryAcquireJunction(v, rioLaunchZone, rioLaunchExit)) &&
-          this.acquireRioLock(v, de)
-        ) {
-          v.edgeProgressM = rioReentryS;
-          this.launchOntoLane(v, rioReentryPose, dt, rioWaypoints, rioReentryS);
-          v.state = 'underway';
-          v.stallSeconds = 0;
-          this.stepMergeOntoLane(v, dt, tide);
-        } else {
-          if (rioLaunchZone !== -1 && v.heldJunctionZone === rioLaunchZone && v.state === 'waiting-rio') {
-            this.releaseJunction(v);
-          }
-          // Glide smoothly into waiting pocket ONLY when staying in waiting-rio this tick (never double-move!)
-          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-          if (v.waitSeconds > 70) {
-            // F37: Never teleport back to `v.nodeId` (`de.from`) when `v` pulled into a mid-edge waiting pocket
-            // (`v.edgeProgressM > 1.0`)! Mid-edge waiting craft reroute their remaining tail from `de.to` without jumping!
-            if (v.edgeProgressM > 1.0) {
-              const altClosed = new Set(this.closedEdges);
-              if (v.routeIndex + 1 < v.route.length) altClosed.add(v.route[v.routeIndex + 1].edgeId);
-              const endNode = v.route[v.route.length - 1].to;
-              let altTail = this.net.findRoute(de.to, endNode, {
-                airDraftM: spec.airDraftM,
-                beamM: spec.beamM,
-                lagoonLevelM: tide.lagoonLevelM,
-                preferWide: true,
-                closedEdges: altClosed,
-              });
-              if (!altTail && v.kind === 'gondola') {
-                const stazio = this.net.stazioById.get(v.homeId);
-                if (stazio) {
-                  altTail = this.net.findRoute(de.to, stazio.canalNode, {
-                    airDraftM: spec.airDraftM,
-                    beamM: spec.beamM,
-                    lagoonLevelM: tide.lagoonLevelM,
-                    preferWide: true,
-                    closedEdges: altClosed,
-                  });
-                }
-              }
-              if (altTail && altTail.length > 0) {
-                v.route = [...v.route.slice(0, v.routeIndex + 1), ...altTail];
-                this.totalBridgeReroutes += 1;
-              }
-            } else {
-              const altClosed = new Set(this.closedEdges);
-              altClosed.add(de.edgeId);
-              const endNode = v.route[v.route.length - 1].to;
-              const reroute = this.net.findRoute(v.nodeId, endNode, {
-                airDraftM: spec.airDraftM,
-                beamM: spec.beamM,
-                lagoonLevelM: tide.lagoonLevelM,
-                preferWide: true,
-                closedEdges: altClosed,
-              });
-              const rrJunc = reroute && reroute.length > 0 ? this.launchJunctionFor(v, reroute) : { zoneId: -1, exitDe: null };
-              const prevRoute = v.route;
-              const prevRi = v.routeIndex;
-              const prevProg = v.edgeProgressM;
-              if (reroute && reroute.length > 0) {
-                v.route = reroute;
-                v.routeIndex = 0;
-                v.edgeProgressM = 0;
-              }
-              if (
-                reroute &&
-                reroute.length > 0 &&
-                this.isLaneEntryClear(v, reroute[0]) &&
-                this.canStartMerge(
-                  v,
-                  this.net.sampleDirected(reroute[0], 0, this.starboardOf(reroute[0])),
-                  dt,
-                  tide.lagoonLevelM,
-                ) &&
-                (rrJunc.zoneId === -1 || this.tryAcquireJunction(v, rrJunc.zoneId, rrJunc.exitDe)) &&
-                (!this.isSingleDir(reroute[0].edge) || this.acquireRioLock(v, reroute[0]))
-              ) {
-                this.auditEdgeEntry(v, reroute[0], tide);
-                const pose = this.net.sampleDirected(reroute[0], 0, this.starboardOf(reroute[0]));
-                this.launchOntoLane(v, pose, dt, [pose], 0);
-                v.state = 'underway';
-                v.waitSeconds = 0;
-                this.stepMergeOntoLane(v, dt, tide);
-              } else {
-                if (reroute && reroute.length > 0) {
-                  this.releaseJunction(v);
-                  v.route = prevRoute;
-                  v.routeIndex = prevRi;
-                  v.edgeProgressM = prevProg;
-                }
-                if (v.waitSeconds > 90) {
-                  // F13: NEVER disembark a boarded rider > 75 m from land mid-lagoon!
-                  const riderAboard = v.bookedPersonId !== null && v.trackedPassengerIds.has(v.bookedPersonId);
-                  if (riderAboard && this.canalNodeShoreDist[v.nodeId] > 75) {
-                    const shoreRoute = this.findNearestShoreRoute(v, tide.lagoonLevelM);
-                    if (shoreRoute && shoreRoute.length > 0) {
-                      if (v.kind === 'waterTaxi') v.bookedDropoffNode = shoreRoute[shoreRoute.length - 1].to;
-                      v.activeFareEur = 0;
-                      v.route = shoreRoute;
-                      v.routeIndex = 0;
-                      v.edgeProgressM = 0;
-                      v.waitSeconds = 0;
-                    } else {
-                      this.releaseJunction(v);
-                      v.route = [];
-                      v.state = 'docked';
-                      v.dwellRemainingS = 10;
-                      v.waitSeconds = 0;
-                    }
-                  } else {
-                    if (v.kind === 'gondola' && v.bookedPersonId !== null) {
-                      const pid = v.bookedPersonId;
-                      this.alightTrackedPassenger(v, pid);
-                      v.bookedPersonId = null;
-                      v.activeFareEur = 0;
-                      this.cb.onGondolaDropoff?.(v, pid, v.nodeId, 0, false);
-                    } else if (v.kind === 'waterTaxi' && v.bookedPersonId !== null) {
-                      const pid = v.bookedPersonId;
-                      this.alightTrackedPassenger(v, pid);
-                      v.bookedPersonId = null;
-                      v.taxiPhase = 'idle';
-                      v.activeFareEur = 0;
-                      this.cb.onTaxiDropoff?.(v, pid, v.nodeId, 0, false);
-                    }
-                    if (v.cargoCrates === 0 && v.stagedOrders.length === 0) {
-                      this.releaseJunction(v);
-                      v.route = [];
-                      v.state = v.kind === 'waterTaxi' ? 'idle' : 'docked';
-                      this.startBerthGlide(v, tide.lagoonLevelM);
-                      v.dwellRemainingS = 15;
-                      v.waitSeconds = 0;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
+        this.stepWaitingRioSecond(v, spec, dt, tide, clearLvl);
         continue;
       }
 
       // ---- Waiting for a pier/wharf berth slot (strictly FIFO + off-fairway pocket!) ------
       if (v.state === 'waiting-berth') {
-        v.waitSeconds += dt;
-        if (v.waitSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.waitSeconds;
-        v.waterSpeedMs = 0;
-        v.groundSpeedMs = 0;
-        v.wakeIntensity = 0;
-        const berthInfo = this.berthForVessel(v);
-        const findClearReentry = (): { s: number; x: number; y: number; heading: number } | null => {
-          if (v.routeIndex >= v.route.length) return { s: 0, x: v.x, y: v.y, heading: v.heading };
-          const curDe = v.route[v.routeIndex];
-          const geoStop = this.edgeSafeStopS.get(this.deKey(curDe));
-          const maxS = geoStop !== undefined && geoStop > 2 ? Math.min(curDe.edge.length - 4, geoStop) : curDe.edge.length - 4;
-          const offsets = [0, -6, 6, -12, 12, -20, 20, -30, 30, -42, -55];
-          let bestReentry: { s: number; x: number; y: number; heading: number; dist: number } | null = null;
-          for (const ds of offsets) {
-            const s = clamp(v.edgeProgressM + ds, 0, Math.max(0, maxS));
-            const rp = this.net.sampleDirected(curDe, s, this.starboardOf(curDe));
-            const dToPocket = Math.hypot(rp.x - v.x, rp.y - v.y);
-            if (bestReentry && dToPocket >= bestReentry.dist) continue;
-            let ok = true;
-            // Verify glide chord from waiting pocket to lane stays in open water and clear of bridges (F0, F2, F37).
-            // Keep hull aligned parallel to canal (`rp.heading`) so a 23.8 m vaporetto crabs off the quay without
-            // swinging its stern 90° into the bank!
-            if (dToPocket > spec.maxSpeedMs * dt) {
-              const gSteps = Math.max(2, Math.ceil(dToPocket / 6));
-              for (let gs = 1; gs < gSteps; gs += 1) {
-                const frac = gs / gSteps;
-                const gx = v.x + (rp.x - v.x) * frac;
-                const gy = v.y + (rp.y - v.y) * frac;
-                if (
-                  !this.isHullInOpenWater(gx, gy, rp.heading, spec.lengthM, spec.beamM, 0.3) ||
-                  !this.isHullClearOfBridges(gx, gy, rp.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
-                ) {
-                  ok = false;
-                  break;
-                }
-              }
-            }
-            if (!ok) continue;
-            for (const u of this.vessels) {
-              if (u.id === v.id) continue;
-              const su = specFor(u.kind);
-              if (u.state === 'underway' && u.routeIndex < u.route.length) {
-                const uDe = u.route[u.routeIndex];
-                if (uDe.edgeId === curDe.edgeId && uDe.reversed === curDe.reversed) {
-                  const minSep = (spec.lengthM + su.lengthM) * 0.5 + 3.5;
-                  if (u.edgeProgressM >= s - minSep && u.edgeProgressM <= s + minSep) {
-                    ok = false;
-                    break;
-                  }
-                }
-              }
-              if (Math.abs(rp.x - u.x) > 36 || Math.abs(rp.y - u.y) > 36) continue;
-              if (hullsOverlap(rp.x, rp.y, rp.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.8)) {
-                ok = false;
-                break;
-              }
-            }
-            if (ok && this.canStartMerge(v, rp, dt, tide.lagoonLevelM)) {
-              bestReentry = { s, x: rp.x, y: rp.y, heading: rp.heading, dist: dToPocket };
-            }
-          }
-          return bestReentry;
-        };
-        const alreadyHeld = berthInfo ? v.heldBerthKey === berthInfo.key : true;
-        if (berthInfo && !alreadyHeld) this.enqueueBerthWaiter(v, berthInfo.key);
-        const berthReady = !berthInfo || alreadyHeld || this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap);
-        const reentry = berthReady ? findClearReentry() : null;
-        // If re-entering an internal edge of a multi-node junction zone (e.g. e37 inside zone 38), acquire that zone first!
-        const wbDe = v.routeIndex < v.route.length ? v.route[v.routeIndex] : null;
-        const wbZone =
-          wbDe && this.nodeZone[wbDe.from] !== -1 && this.nodeZone[wbDe.from] === this.nodeZone[wbDe.to]
-            ? this.nodeZone[wbDe.from]
-            : -1;
-        const wbExit = wbZone !== -1 ? this.zoneExitEdge(v, v.routeIndex, wbZone) : null;
-        if (berthReady && reentry && (wbZone === -1 || this.tryAcquireJunction(v, wbZone, wbExit))) {
-          v.waitSeconds = 0;
-          if (v.routeIndex < v.route.length) {
-            v.edgeProgressM = reentry.s;
-            // F37: NEVER teleport > maxSpeedMs from a waiting pocket onto the fairway in one tick!
-            this.launchOntoLane(v, reentry, dt, [reentry], reentry.s);
-            v.state = 'underway';
-            this.stepMergeOntoLane(v, dt, tide);
-          } else {
-            this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
-          }
-        } else {
-          // Glide smoothly into waiting pocket ONLY when remaining in waiting-berth this tick (never double-move!)
-          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
-        }
+        this.stepWaitingBerthSecond(v, spec, secondsOfDay, dt, tide);
         continue;
       }
 
-      // ---- Underway along route -----------------------------------------------------------
-      if (v.dockingTarget !== null) {
-        this.stepDockingApproach(v, dt, secondsOfDay, tide);
-        continue;
-      }
-
-      if (v.routeIndex >= v.route.length) {
-        const berthInfo = this.berthForVessel(v);
-        if (berthInfo && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
-          this.releaseRioLock(v);
-          this.enterWaitingBerth(v, berthInfo.key);
-        } else {
-          this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
-        }
-        continue;
-      }
-
-      // Dedicated off-fairway merge controller: runs BEFORE edge-advance loop so merging craft move strictly
-      // at <= spec.maxSpeedMs * dt without premature edge transitions or rio/berth releases (F37, F31).
-      if (v.mergingOntoLane) {
-        this.stepMergeOntoLane(v, dt, tide);
-        continue;
-      }
-
-      const de = v.route[v.routeIndex];
-      const edge = de.edge;
-
-      // Release held junction zone once the hull is geometrically clear of every other arm of that junction
-      if (v.heldJunctionZone !== -1) {
-        const fromZ = this.nodeZone[de.from];
-        const toZ = this.nodeZone[de.to];
-        const exitClearS = this.edgeSafeExitS.get(this.deKey(de)) ?? Math.min(edge.length * 0.65, spec.lengthM + 6);
-        if (toZ !== v.heldJunctionZone && (fromZ !== v.heldJunctionZone || v.edgeProgressM >= exitClearS)) {
-          this.releaseJunction(v);
-        }
-      }
-
-      // F31: If a vessel pre-acquired its destination pier berth while still upstream of its final quay spur
-      // and gets stalled/yielding in main-canal traffic while another craft is queued at that pier, release the
-      // pre-reserved berth so the queued boat docks immediately instead of waiting > 180 s!
-      if (
-        v.heldBerthKey &&
-        v.routeIndex < v.route.length - 1 &&
-        (v.yieldSeconds >= 8 || v.stallSeconds >= 12) &&
-        (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0
-      ) {
-        const destB = this.berthForVessel(v);
-        if (destB && destB.key === v.heldBerthKey) {
-          this.releaseBerth(v);
-        }
-      }
-
-      // Smooth continuous astern pull-back phase before holding clear of a busy junction (F31)
-      // ONLY hold `yieldHoldS` if we actually backed >= 4 m; if blocked behind, stay ready to sail when the other craft clears!
-      if (v.backRemainingM > 0) {
-        const step = Math.min(v.backRemainingM, spec.maxSpeedMs * 0.92 * dt, 4.2 * dt);
-        const backed = this.tryBackAstern(v, step, 14, backedThisTick);
-        if (backed) {
-          v.backRemainingM = Math.max(0, v.backRemainingM - step);
-          v.backedThisCycle += step;
-          if (v.backRemainingM <= 0) {
-            v.yieldHoldS = v.backedThisCycle >= 4 ? 10 : 0;
-            v.backedThisCycle = 0;
-            // Release held junction box whenever ANY vessel (narrow rio OR wide canal) backs astern behind its
-            // incoming stop-line so docked/crossing waiters on that zone can launch instead of deadlocking forever (R19, R20)!
-            if (v.heldJunctionZone !== -1 && v.routeIndex < v.route.length) {
-              const bDe = v.route[v.routeIndex];
-              const stopS = this.edgeSafeStopS.get(this.deKey(bDe));
-              if (
-                this.nodeZone[bDe.to] === v.heldJunctionZone &&
-                this.nodeZone[bDe.from] !== v.heldJunctionZone &&
-                (stopS === undefined || v.edgeProgressM <= stopS + 1.0)
-              ) {
-                this.releaseJunction(v);
-              }
-            }
-          }
-          v.wakeIntensity = 0;
-          continue;
-        }
-        // If astern pull-back is blocked behind, abort backing and fall through so `v` can still sail forward!
-        v.backRemainingM = 0;
-        v.backedThisCycle = 0;
-      }
-
-      // Hold clear astern briefly after backing out of a crossing so the stand-on vessel sails through cleanly (F31)
-      if (v.yieldHoldS > 0) {
-        v.yieldHoldS = Math.max(0, v.yieldHoldS - dt);
-        v.waterSpeedMs = 0;
-        v.groundSpeedMs = 0;
-        v.wakeIntensity = 0;
-        v.stallSeconds += dt;
-        if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
-        if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
-        continue;
-      }
-
-      // Dynamic bridge clearance (with unified rising-tide lookahead, R20) + Regatta closure check before consuming ANY distance on edge
-      if (v.edgeProgressM === 0) {
-        if (!this.net.canPass(edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges)) {
-          this.handleBlockedEdge(v, clearLvl);
-          continue;
-        }
-        if (this.isSingleDir(edge) && v.heldRioEdge !== de.edgeId) {
-          if (!this.acquireRioLock(v, de)) {
-            this.releaseJunction(v);
-            v.state = 'waiting-rio';
-            v.waitSeconds = 0;
-            this.placeAtWaitingPocket(v);
-            continue;
-          }
-        }
-      }
-
-      // Target cruising speed (gondolas glide leisurely in narrow rii and row briskly across open Grand Canal / Bacino junctions)
-      let targetSpeed = Math.min(spec.maxSpeedMs, edge.speedLimit);
-      if (v.kind === 'gondola' && edge.kind === 'rio') {
-        targetSpeed = Math.min(targetSpeed, 1.55);
-      }
-      if (v.kind === 'emergency') {
-        targetSpeed = Math.min(spec.maxSpeedMs, edge.speedLimit * 1.55);
-      } else if (v.kind === 'waterTaxi' && this.speedEnforcement === 'standard' && edge.kind !== 'rio') {
-        targetSpeed = Math.min(spec.maxSpeedMs, edge.speedLimit * (v.id % 3 === 0 ? 1.38 : 1.05));
-      } else if (this.speedEnforcement === 'strict') {
-        targetSpeed = Math.min(targetSpeed, edge.speedLimit * 0.92);
-      }
-
-      // Smooth approach braking toward destination (floor 1.2 m/s water speed prevents crawling at 0.4 m/s against peak tidal current)
-      const distLeftEdge = edge.length - v.edgeProgressM;
-      if (v.routeIndex === v.route.length - 1 && distLeftEdge < 20) {
-        targetSpeed = Math.min(targetSpeed, Math.max(1.2, (distLeftEdge / 20) * targetSpeed));
-      }
-
-      // Same-lane bow-to-stern spacing (off-fairway waiting-berth boats do NOT block passing highway traffic!)
-      this.scanLaneAhead(v, de, spec.lengthM, targetSpeed);
-      const maxAllowedProgress = LANE_AHEAD.maxAllowedProgress;
-      const minGap = LANE_AHEAD.minGap;
-      const leaderSpeed = LANE_AHEAD.leaderSpeed;
-      if (minGap < CONFIG.marine.safeSpacingM * 2) {
-        const factor = clamp((minGap - 5) / (CONFIG.marine.safeSpacingM * 1.8), 0, 1);
-        targetSpeed = Math.min(targetSpeed, leaderSpeed * 0.9 + factor * targetSpeed * 0.25);
-        if (minGap < 5.5) targetSpeed = 0;
-      }
-
-      const hydro = stepHydrodynamics({
-        kind: v.kind,
-        waterSpeedMs: v.waterSpeedMs,
-        targetSpeedMs: targetSpeed,
-        headingRad: v.heading,
-        currentVec,
-        edge,
-        waveHeightM: tide.waveHeightM,
-        timeS,
-        vesselId: v.id,
-        dt,
-      });
-
-      v.waterSpeedMs = hydro.waterSpeedMs;
-      v.groundSpeedMs = hydro.groundSpeedMs;
-      v.heaveM = hydro.heaveM;
-      v.pitchRad = hydro.pitchRad;
-      v.rollRad = hydro.rollRad;
-      v.wakeIntensity = clamp(hydro.wakeEnergy * 1.4, 0, 1);
-      // Record active edge geometry & speed limit so post-movement reconciliation computes wake energy,
-      // erosion, and Polizia Locale fines strictly from actual 1-tick world displacement (F45, Round 13).
-      this.tickEdgeWidth[vi] = edge.width;
-      this.tickShelter[vi] = edge.kind === 'rio' ? 0.25 : edge.kind === 'grand' ? 0.65 : 1.0;
-      this.tickEdgeSpeedLimit[vi] = edge.speedLimit;
-      this.tickPlannedGroundSpd[vi] = hydro.groundSpeedMs;
-
-      // Compute candidate advance along edge (clamped behind same-lane leader)
-      const prevX = v.x;
-      const prevY = v.y;
-      const prevRouteIdx = v.routeIndex;
-      const prevProgress = v.edgeProgressM;
-      const prevNode = v.nodeId;
-      const prevHeldRio = v.heldRioEdge;
-      let nextProgress = Math.min(maxAllowedProgress, v.edgeProgressM + v.groundSpeedMs * dt);
-
-      // Hold-off berth check: when approaching a destination pier/wharf (or its final dead-end spur),
-      // tuck off-fairway if the berth is already busy; if the pier sits at a junction zone, wait to LOCK
-      // the berth atomically WITH the junction token so the berth never sits locked empty while waiting for a junction!
-      const toZone = this.nodeZone[de.to];
-      const isLastEdge = v.routeIndex === v.route.length - 1;
-      const nextIsFinalSpur =
-        v.routeIndex === v.route.length - 2 &&
-        (v.route[v.routeIndex + 1].edge.length < 45 || (this.net.adj[v.route[v.routeIndex + 1].to]?.length ?? 0) === 1);
-      if (isLastEdge || nextIsFinalSpur) {
-        const holdOff = Math.min(de.edge.length * 0.78, Math.max(42, spec.lengthM + 18));
-        const geoStop = this.edgeSafeStopS.get(this.deKey(de));
-        let holdProg = Math.max(0, de.edge.length - holdOff);
-        if (geoStop !== undefined && geoStop > 18) holdProg = Math.min(holdProg, geoStop - 14);
-        if (holdOff >= 10 && v.edgeProgressM <= holdProg + 1.0 && nextProgress >= holdProg) {
-          const berthInfo = this.berthForVessel(v);
-          if (berthInfo && v.heldBerthKey !== berthInfo.key) {
-            if (toZone !== -1) {
-              if (!this.isBerthAvailable(v, berthInfo.key, berthInfo.cap)) {
-                this.enterWaitingBerth(v, berthInfo.key);
-                continue;
-              }
-            } else if (!this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
-              this.enterWaitingBerth(v, berthInfo.key);
-              continue;
-            }
-          }
-        }
-      }
-
-      // Multi-way junction interlocking ("Don't Block the Box", F31): before crossing the exact geometric
-      // clearance stop line `edgeSafeStopS` of a junction arm, acquire its FIFO token & verify exit lane is clear!
-      if (toZone !== -1 && v.heldJunctionZone !== toZone) {
-        const geoStop = this.edgeSafeStopS.get(this.deKey(de));
-        const boxStopProg =
-          geoStop !== undefined
-            ? Math.max(0.2, geoStop)
-            : Math.max(0.2, de.edge.length - Math.min(de.edge.length * 0.72, spec.lengthM + 15));
-        if (nextProgress >= boxStopProg) {
-          const berthInfo = isLastEdge || nextIsFinalSpur ? this.berthForVessel(v) : null;
-          if (berthInfo && v.heldBerthKey !== berthInfo.key && !this.isBerthAvailable(v, berthInfo.key, berthInfo.cap)) {
-            this.enterWaitingBerth(v, berthInfo.key);
-            continue;
-          }
-          const exitDe = this.zoneExitEdge(v, v.routeIndex + 1, toZone);
-          if (!this.tryAcquireJunction(v, toZone, exitDe)) {
-            // Wake/evict any stationary non-vaporetto craft sitting across `exitDe`'s lane entry (R19)!
-            if (v.stallSeconds >= 12 && exitDe && !this.canEnterExit(v, exitDe)) {
-              const exitBlkId = this.findLaneEntryBlocker(v, exitDe);
-              const exitBlk = exitBlkId !== -1 ? this.vesselById.get(exitBlkId) : undefined;
-              if (exitBlk && exitBlk.kind !== 'vaporetto') {
-                if (exitBlk.state === 'idle' && exitBlk.kind === 'waterTaxi' && exitBlk.bookedPersonId === null) {
-                  this.evictIdleTaxiFromLane(exitBlk, tide.lagoonLevelM);
-                } else if (exitBlk.state === 'docked' || exitBlk.state === 'waiting-rio' || exitBlk.state === 'waiting-berth') {
-                  if (exitBlk.state === 'docked' && exitBlk.dwellRemainingS > 0) exitBlk.dwellRemainingS = 0;
-                  if (exitBlk.idleGlideTarget === null || v.stallSeconds % 10 === 2) {
-                    this.startBerthGlide(exitBlk, tide.lagoonLevelM);
-                  }
-                }
-              }
-            }
-            // If blocked >= 45 s waiting for a congested single-direction rio exit, try rerouting around it first;
-            // if we are in a multi-gondola rio swap cycle (we hold `v.heldRioEdge` while `exitDe` is held by another
-            // stalled craft or blocked by a parked craft at `de.to`), reverse the convoy in place (0.00 m jump, R19)!
-            if (v.stallSeconds >= 45 && exitDe && this.isSingleDir(exitDe.edge) && !this.canEnterExit(v, exitDe)) {
-              const altClosed = new Set(this.closedEdges);
-              altClosed.add(exitDe.edgeId);
-              if (this.isSingleDir(de.edge)) altClosed.add(de.edgeId);
-              // Exclude EVERY currently opposing-held single-dir rio leaving `de.to` so rerouting never bounces between two blocked rii!
-              for (const adjOut of this.net.adj[de.to] ?? []) {
-                if (!this.isSingleDir(adjOut.edge)) continue;
-                const al = this.rioLocks.get(adjOut.edgeId);
-                const ad: 1 | -1 = adjOut.reversed ? -1 : 1;
-                if (al && al.dir !== ad) altClosed.add(adjOut.edgeId);
-              }
-              const endNode = v.route[v.route.length - 1].to;
-              let altTail = this.net.findRoute(de.to, endNode, {
-                airDraftM: spec.airDraftM,
-                beamM: spec.beamM,
-                lagoonLevelM: tide.lagoonLevelM,
-                preferWide: v.kind !== 'gondola',
-                preferRio: v.kind === 'gondola',
-                closedEdges: altClosed,
-              });
-              if (!altTail && v.kind === 'gondola') {
-                const stazio = this.net.stazioById.get(v.homeId);
-                if (stazio) {
-                  altTail = this.net.findRoute(de.to, stazio.canalNode, {
-                    airDraftM: spec.airDraftM,
-                    beamM: spec.beamM,
-                    lagoonLevelM: tide.lagoonLevelM,
-                    preferWide: true,
-                    closedEdges: altClosed,
-                  });
-                }
-              }
-              if (altTail && altTail.length > 0) {
-                v.route = [...v.route.slice(0, v.routeIndex + 1), ...altTail];
-                this.totalBridgeReroutes += 1;
-              } else if (v.stallSeconds >= 50 && v.heldRioEdge !== -1) {
-                const exLock = this.rioLocks.get(exitDe.edgeId);
-                const exDir: 1 | -1 = exitDe.reversed ? -1 : 1;
-                let shouldReverse = false;
-                if (exLock && exLock.dir !== exDir) {
-                  for (const hid of exLock.holders) {
-                    const hu = this.vesselById.get(hid);
-                    if (hu && hu.stallSeconds >= 15) {
-                      shouldReverse = true;
-                      break;
-                    }
-                  }
-                  if (v.stallSeconds >= 75) shouldReverse = true;
-                } else if (v.stallSeconds >= 70 && !this.canEnterExit(v, exitDe)) {
-                  // Stationary/docked blocker in `exitDe` with no opposing rio lock: back out in place to break mutual hold (R19)!
-                  shouldReverse = true;
-                }
-                if (shouldReverse) {
-                  if (this.reverseStalledRioConvoy(v, de, toZone, tide.lagoonLevelM)) {
-                    continue;
-                  }
-                }
-              }
-            }
-            v.waterSpeedMs = 0;
-            v.groundSpeedMs = 0;
-            v.wakeIntensity = 0;
-            v.stallSeconds += dt;
-            if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
-            if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
-            continue;
-          }
-          if (berthInfo && v.heldBerthKey !== berthInfo.key && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
-            this.releaseJunction(v);
-            this.enterWaitingBerth(v, berthInfo.key);
-            continue;
-          }
-        }
-      }
-
-      // Edge transition loop: EVERY transition verifies canPass, rio lock & lane entry BEFORE consuming distance!
-      let blockedTransition = false;
-      while (v.routeIndex < v.route.length && nextProgress >= v.route[v.routeIndex].edge.length) {
-        const finished = v.route[v.routeIndex];
-        const rem = nextProgress - finished.edge.length;
-        // Before turning onto a dead-end final quay spur (degree-1 pier tip), acquire destination berth FIRST!
-        const nextEdgeCand = v.route[v.routeIndex + 1];
-        const isFinalSpur =
-          v.routeIndex + 1 === v.route.length - 1 &&
-          (nextEdgeCand.edge.length < 45 || (this.net.adj[nextEdgeCand.to]?.length ?? 0) === 1);
-        if (isFinalSpur) {
-          const berthInfo = this.berthForVessel(v);
-          if (berthInfo && v.heldBerthKey !== berthInfo.key && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
-            v.routeIndex = prevRouteIdx;
-            v.edgeProgressM = prevProgress;
-            v.nodeId = prevNode;
-            this.enterWaitingBerth(v, berthInfo.key);
-            blockedTransition = true;
-            break;
-          }
-        }
-        // If we held our departure pier's berth token while exiting its dead-end quay spur, release it now!
-        if (v.routeIndex === 0 && (this.net.adj[finished.from]?.length ?? 0) === 1 && v.heldBerthKey) {
-          const destBerth = this.berthForVessel(v);
-          if (!destBerth || destBerth.key !== v.heldBerthKey) this.releaseBerth(v);
-        }
-        v.nodeId = finished.to;
-        if (this.grandfatheredClosedEdge.get(v.id) === finished.edge.id) {
-          this.grandfatheredClosedEdge.delete(v.id);
-        }
-        if (this.isSingleDir(finished.edge)) this.releaseRioLock(v);
-        v.routeIndex += 1;
-
-        if (v.routeIndex >= v.route.length) {
-          nextProgress = 0;
-          break;
-        }
-
-        const nextDe = v.route[v.routeIndex];
-        // F2/R20 fix: ALWAYS check live + rising-tide lookahead bridge clearance & Regatta closure BEFORE entering nextDe!
-        if (!this.net.canPass(nextDe.edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges)) {
-          v.edgeProgressM = 0;
-          this.handleBlockedEdge(v, clearLvl);
-          blockedTransition = true;
-          break;
-        }
-        // F1 fix: if nextDe entry is momentarily occupied, stay cleanly on previous edge (able to yield/back astern!)
-        // Only enter waiting-rio for narrow single-direction rii!
-        const entryBlockerId = this.findLaneEntryBlocker(v, nextDe);
-        if (entryBlockerId !== -1) {
-          if (this.isSingleDir(nextDe.edge)) {
-            this.releaseJunction(v);
-            v.edgeProgressM = 0;
-            nextProgress = 0;
-            v.waterSpeedMs = 0;
-            v.groundSpeedMs = 0;
-            v.state = 'waiting-rio';
-            v.waitSeconds = 0;
-            this.placeAtWaitingPocket(v);
-          } else {
-            // Stay in our current lane on finished edge; lower-priority vessel backs continuously clear of the junction!
-            if (v.heldRioEdge !== prevHeldRio) {
-              this.releaseRioLock(v);
-              if (prevHeldRio !== -1 && prevRouteIdx < v.route.length) {
-                this.acquireRioLock(v, v.route[prevRouteIdx]);
-              }
-            }
-            v.routeIndex = prevRouteIdx;
-            v.edgeProgressM = prevProgress;
-            v.nodeId = prevNode;
-            v.waterSpeedMs = 0;
-            v.groundSpeedMs = 0;
-            v.yieldingTo = entryBlockerId;
-            v.yieldSeconds += dt;
-            if (v.yieldSeconds > this.maxYieldSeconds) this.maxYieldSeconds = v.yieldSeconds;
-            v.stallSeconds += dt;
-            if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
-            if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
-            const entryBlocker = this.vesselById.get(entryBlockerId);
-            if (
-              entryBlocker &&
-              entryBlocker.state === 'idle' &&
-              entryBlocker.kind === 'waterTaxi' &&
-              entryBlocker.bookedPersonId === null &&
-              entryBlocker.idleGlideTarget === null
-            ) {
-              this.evictIdleTaxiFromLane(entryBlocker, tide.lagoonLevelM, nextDe.edgeId);
-            }
-            const blockerClearing = entryBlocker ? entryBlocker.yieldHoldS > 0 || entryBlocker.backRemainingM > 0 : false;
-            const standOn = entryBlocker ? hasRightOfWay(v, entryBlocker) : false;
-            const shouldBack =
-              !blockerClearing &&
-              ((!standOn && v.yieldSeconds >= 2) || v.yieldSeconds >= 7) &&
-              prevProgress >= 4.0;
-            if (shouldBack) {
-              // Pull smoothly 18 m astern from the junction node; hold 10 s ONLY if pull-back actually succeeds!
-              v.backRemainingM = Math.min(18, prevProgress);
-              v.backedThisCycle = 0;
-              v.yieldSeconds = 0;
-            }
-          }
-          blockedTransition = true;
-          break;
-        }
-        if (this.isSingleDir(nextDe.edge) && !this.acquireRioLock(v, nextDe)) {
-          this.releaseJunction(v);
-          v.edgeProgressM = 0;
-          nextProgress = 0;
-          v.state = 'waiting-rio';
-          v.waitSeconds = 0;
-          this.placeAtWaitingPocket(v);
-          blockedTransition = true;
-          break;
-        }
-        nextProgress = rem;
-      }
-
-      if (blockedTransition) continue;
-
-      // Compute candidate world pose and yield cleanly to stand-on vessels at crossings
-      if (v.routeIndex < v.route.length) {
-        const curDe = v.route[v.routeIndex];
-        let pose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
-        const maxStep = Math.max(0, spec.maxSpeedMs * dt - 1e-5);
-        let stepDist = Math.hypot(pose.x - prevX, pose.y - prevY);
-        // F37: Keep EVERY underway step strictly <= spec.maxSpeedMs * dt (zero 5 mm slop)!
-        // 1. On a sharp curved bend within the same edge, clamp `nextProgress` via binary search.
-        if (v.routeIndex === prevRouteIdx && stepDist > maxStep) {
-          const p0 = this.net.sampleDirected(curDe, prevProgress, this.starboardOf(curDe));
-          if (Math.hypot(p0.x - prevX, p0.y - prevY) <= maxStep - 1e-5) {
-            let lo = prevProgress;
-            let hi = nextProgress;
-            for (let it = 0; it < 14; it += 1) {
-              const mid = (lo + hi) * 0.5;
-              const pm = this.net.sampleDirected(curDe, mid, this.starboardOf(curDe));
-              if (Math.hypot(pm.x - prevX, pm.y - prevY) <= maxStep - 1e-5) lo = mid;
-              else hi = mid;
-            }
-            nextProgress = lo;
-            pose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
-            stepDist = Math.hypot(pose.x - prevX, pose.y - prevY);
-          }
-        }
-        // 2. Across an edge-to-edge junction lane offset (e.g. wide-canal T-junction e65 -> e37, 15.4 m apart),
-        //    glide smoothly across the junction using `stepMergeOntoLane` instead of jumping in 1 tick (F37)!
-        if (stepDist > maxStep) {
-          const wps: { x: number; y: number; heading: number }[] = [];
-          const chordClear = (() => {
-            const steps = Math.max(2, Math.ceil(stepDist / 3.0));
-            for (let k = 1; k <= steps; k += 1) {
-              const t = k / steps;
-              const cx = prevX + (pose.x - prevX) * t;
-              const cy = prevY + (pose.y - prevY) * t;
-              const ch = this.interpObbHeading(v.heading, pose.heading, t);
-              if (
-                !this.isHullInOpenWater(cx, cy, ch, spec.lengthM, spec.beamM, 0.2) ||
-                !this.isHullClearOfBridges(cx, cy, ch, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
-              ) {
-                return false;
-              }
-            }
-            return true;
-          })();
-          if (!chordClear) {
-            const cn = this.net.nodes[curDe.from];
-            if (cn && Math.hypot(cn.x - prevX, cn.y - prevY) > 2 && Math.hypot(cn.x - pose.x, cn.y - pose.y) > 2) {
-              wps.push({ x: cn.x, y: cn.y, heading: pose.heading });
-            }
-          }
-          wps.push(pose);
-          if (this.canStartMerge(v, wps[0], dt, tide.lagoonLevelM)) {
-            if (v.routeIndex > prevRouteIdx) {
-              for (let ri = prevRouteIdx + 1; ri <= v.routeIndex; ri += 1) {
-                this.auditEdgeEntry(v, v.route[ri], tide);
-              }
-            }
-            v.yieldingTo = -1;
-            v.yieldSeconds = 0;
-            v.edgeProgressM = nextProgress;
-            this.launchOntoLane(v, pose, dt, wps, nextProgress);
-            this.tickPlannedGroundSpd[vi] = -1;
-            this.stepMergeOntoLane(v, dt, tide);
-            if (Math.hypot(v.x - prevX, v.y - prevY) < 0.05 * dt) {
-              v.stallSeconds += dt;
-              if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
-              if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
-            } else {
-              v.stallSeconds = 0;
-            }
-            continue;
-          }
-          // Blocked on first junction-crossing glide step: roll back cleanly just like a normal yield
-          if (v.heldRioEdge !== prevHeldRio) {
-            this.releaseRioLock(v);
-            if (prevHeldRio !== -1 && prevRouteIdx < v.route.length) {
-              this.acquireRioLock(v, v.route[prevRouteIdx]);
-            }
-          }
-          v.routeIndex = prevRouteIdx;
-          v.edgeProgressM = prevProgress;
-          v.nodeId = prevNode;
-          v.waterSpeedMs = 0;
-          v.groundSpeedMs = 0;
-          v.yieldSeconds += dt;
-          v.stallSeconds += dt;
-          if (v.yieldSeconds > this.maxYieldSeconds) this.maxYieldSeconds = v.yieldSeconds;
-          if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
-          if (v.yieldSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.yieldSeconds;
-          if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
-          continue;
-        }
-        const dh = angleDiff(pose.heading, v.heading);
-        let candHeading = v.heading + dh * Math.min(1, dt * 8.0);
-        let blockerId = this.findYieldBlocker(v, pose.x, pose.y, candHeading);
-        if (blockerId !== -1 && Math.abs(dh) > 0.35) {
-          // If a large single-tick heading swing (e.g. exiting an astern berth merge) sweeps into an adjacent
-          // moored craft, glide forward at a smaller turn step or steady heading until clear to swing (R20).
-          for (const sh of [v.heading + clamp(dh, -0.7 * dt, 0.7 * dt), v.heading]) {
-            if (
-              this.findYieldBlocker(v, pose.x, pose.y, sh) === -1 &&
-              this.isHullInOpenWater(pose.x, pose.y, sh, spec.lengthM, spec.beamM, 0.08) &&
-              this.isHullClearOfBridges(pose.x, pose.y, sh, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
-            ) {
-              candHeading = sh;
-              blockerId = -1;
-              break;
-            }
-          }
-        }
-        if (blockerId !== -1 && curDe.edge.width >= 22) {
-          // On wide two-way canals (e.g. Grand Canal edge 20 beside a moored vaporetto pier), pass smoothly
-          // toward mid-channel around a stationary docked vessel instead of backing up and deadlocking (R20).
-          const blkDocked = this.vesselById.get(blockerId);
-          if (blkDocked && blkDocked.state === 'docked') {
-            const baseLat = this.starboardOf(curDe);
-            for (const latAlt of [Math.max(0, baseLat - 3.5), 0, -2.5]) {
-              const altPose = this.net.sampleDirected(curDe, nextProgress, latAlt);
-              const altDist = Math.hypot(altPose.x - prevX, altPose.y - prevY);
-              if (altDist > maxStep - 1e-5) continue;
-              const altDh = angleDiff(altPose.heading, v.heading);
-              const altH = v.heading + altDh * Math.min(1, dt * 8.0);
-              if (
-                this.findYieldBlocker(v, altPose.x, altPose.y, altH) === -1 &&
-                this.isHullInOpenWater(altPose.x, altPose.y, altH, spec.lengthM, spec.beamM, 0.12) &&
-                this.isHullClearOfBridges(altPose.x, altPose.y, altH, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
-              ) {
-                pose = altPose;
-                candHeading = altH;
-                blockerId = -1;
-                break;
-              }
-            }
-          }
-        }
-        if (blockerId !== -1) {
-          v.yieldingTo = blockerId;
-          v.yieldSeconds += dt;
-          if (v.yieldSeconds > this.maxYieldSeconds) this.maxYieldSeconds = v.yieldSeconds;
-          if (v.yieldSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.yieldSeconds;
-          // Roll back edge transition AND rio lock atomically if transition was rejected by yield check
-          if (v.heldRioEdge !== prevHeldRio) {
-            this.releaseRioLock(v);
-            if (prevHeldRio !== -1 && prevRouteIdx < v.route.length) {
-              this.acquireRioLock(v, v.route[prevRouteIdx]);
-            }
-          }
-          v.routeIndex = prevRouteIdx;
-          v.edgeProgressM = prevProgress;
-          v.nodeId = prevNode;
-          v.waterSpeedMs = 0;
-          v.groundSpeedMs = 0;
-
-          // Real maritime "macchine indietro" (atomic chain-astern) if mutually locked at a crossing!
-          // Give-way vessel backs out first and holds clear for 6 s so stand-on vessel sails through without pinwheel oscillation!
-          const blocker = this.vesselById.get(blockerId);
-          if (
-            blocker &&
-            blocker.state === 'idle' &&
-            blocker.kind === 'waterTaxi' &&
-            blocker.bookedPersonId === null &&
-            blocker.idleGlideTarget === null
-          ) {
-            this.evictIdleTaxiFromLane(blocker, tide.lagoonLevelM, curDe.edgeId);
-          } else if (
-            blocker &&
-            (blocker.state === 'waiting-rio' ||
-              blocker.state === 'waiting-berth' ||
-              (blocker.state === 'docked' && blocker.kind !== 'vaporetto')) &&
-            v.yieldSeconds >= 3 &&
-            (blocker.idleGlideTarget === null || v.yieldSeconds % 5 === 4)
-          ) {
-            // Smoothly glide/retarget a waiting/docked craft clear of an oncoming underway vessel at <= maxSpeedMs (F31, F37)
-            if (blocker.state === 'docked' && blocker.dwellRemainingS > 0) blocker.dwellRemainingS = 0;
-            this.startBerthGlide(blocker, tide.lagoonLevelM);
-          }
-          const blockerClearing = blocker ? blocker.yieldHoldS > 0 || blocker.backRemainingM > 0 : false;
-          const mutualLock = blocker && (blocker.yieldingTo === v.id || blocker.yieldSeconds >= 3 || v.yieldSeconds >= 4);
-          const standOn = blocker ? hasRightOfWay(v, blocker) : false;
-          const shouldBack =
-            blocker &&
-            !blockerClearing &&
-            mutualLock &&
-            ((!standOn && v.yieldSeconds >= 3) || v.yieldSeconds >= 8) &&
-            prevProgress >= 4.0;
-          // Polite "macchine indietro" when `v` cannot clear because a cross-edge non-holder `blocker` is stalled
-          // outside a junction box blocking `v`'s exit (`v.heldJunctionZone !== -1` OR `prevProgress < 4.0`),
-          // rate-limited to once per 15 s so `blocker` can NEVER be frozen in a back-astern loop (F31)!
-          const blockerDe = blocker && blocker.routeIndex < blocker.route.length ? blocker.route[blocker.routeIndex] : null;
-          const crossEdge = blockerDe === null || blockerDe.edgeId !== curDe.edgeId;
-          const holderBlockedByWaiter =
-            v.heldJunctionZone !== -1 &&
-            blocker !== undefined &&
-            blocker.state === 'underway' &&
-            !blocker.mergingOntoLane &&
-            blocker.heldJunctionZone === -1 &&
-            blocker.stallSeconds >= 6 &&
-            blocker.edgeProgressM >= 4.0 &&
-            crossEdge &&
-            v.yieldSeconds < 16;
-          const politeBackBlocker =
-            blocker &&
-            blocker.state === 'underway' &&
-            !blocker.mergingOntoLane &&
-            !blockerClearing &&
-            crossEdge &&
-            (prevProgress < 4.0 || holderBlockedByWaiter) &&
-            blocker.edgeProgressM >= 4.0 &&
-            blocker.stallSeconds >= 6 &&
-            blocker.heldJunctionZone === -1 &&
-            v.yieldSeconds >= 6 &&
-            v.yieldSeconds % 15 === 6;
-          if (politeBackBlocker) {
-            blocker.backRemainingM = Math.min(18, blocker.edgeProgressM);
-            blocker.backedThisCycle = 0;
-            blocker.yieldSeconds = 0;
-          } else if (
-            v.heldRioEdge !== -1 &&
-            blocker &&
-            (blocker.state === 'docked' || blocker.state === 'waiting-rio') &&
-            blocker.kind !== 'vaporetto' &&
-            v.stallSeconds >= 25 &&
-            this.reverseStalledRioConvoy(v, curDe, this.nodeZone[curDe.to], tide.lagoonLevelM, true)
-          ) {
-            // Reversed cleanly in place onto `revDe` to release `curDe`'s rio lock for the parked junction craft (R19)!
-          } else if (shouldBack && !holderBlockedByWaiter) {
-            if (
-              v.heldRioEdge !== -1 &&
-              blocker &&
-              (blocker.state === 'docked' || blocker.state === 'waiting-rio') &&
-              blocker.kind !== 'vaporetto'
-            ) {
-              // Do not yo-yo 18 m back-and-forth against a parked craft on a narrow rio; let stallSeconds reach 25 s and reverse cleanly!
-            } else {
-              v.backRemainingM = Math.min(18, prevProgress);
-              v.backedThisCycle = 0;
-              v.yieldSeconds = 0;
-            }
-          }
-        } else {
-          if (v.routeIndex > prevRouteIdx) {
-            for (let ri = prevRouteIdx + 1; ri <= v.routeIndex; ri += 1) {
-              this.auditEdgeEntry(v, v.route[ri], tide);
-            }
-          }
-          v.yieldingTo = -1;
-          v.yieldSeconds = 0;
-          v.edgeProgressM = nextProgress;
-          v.x = pose.x;
-          v.y = pose.y;
-          v.heading = candHeading;
-          v.rollRad += clamp(dh * 0.18, -0.08, 0.08);
-        }
-        // F31: Track underway stall timer whenever a vessel makes < 0.05 m/s progress (catches hidden same-lane jams!)
-        if (Math.hypot(v.x - prevX, v.y - prevY) < 0.05 * dt) {
-          v.stallSeconds += dt;
-          if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
-          if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
-        } else {
-          v.stallSeconds = 0;
-        }
-      } else {
-        // Reached destination node: hold locks & smoothly execute underway final docking pull-in into off-fairway berth!
-        v.stallSeconds = 0;
-        const berthInfo = this.berthForVessel(v);
-        if (berthInfo && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
-          this.releaseRioLock(v);
-          // Hold clear in off-fairway waiting pocket without jumping into an already-occupied spot
-          v.route = [de];
-          v.routeIndex = 0;
-          v.edgeProgressM = Math.max(0, de.edge.length - 1);
-          this.enterWaitingBerth(v, berthInfo.key);
-        } else {
-          v.edgeProgressM = 0;
-          this.tickPlannedGroundSpd[vi] = -1;
-          this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
-        }
-      }
+      this.stepUnderwaySecond(v, vi, spec, timeS, secondsOfDay, dt, tide, clearLvl, currentVec, backedThisTick);
     }
 
     // Reconcile reported groundSpeedMs, waterSpeedMs, wakeIntensity, totalWakeEnergy, wake erosion, and
@@ -8057,6 +6662,1552 @@ export class MarineSim {
 
     // Independent per-tick physical hull collision, berth capacity & edge legality audit
     this.auditInvariants(tide);
+  }
+
+  /** An idle or docked craft: its second of `beginSecond`. A method of its own, statements unchanged, so that the engine optimises it apart
+   *  from the other vessel states; `return` here is the vessel loop's `continue`. */
+  private stepIdleOrDockedSecond(v: Vessel, spec: ReturnType<typeof specFor>, timeS: number, secondsOfDay: number, dt: number, tide: TideSim, clearLvl: number, hour: number): void {
+    v.waterSpeedMs = 0;
+    v.groundSpeedMs = 0;
+    v.wakeIntensity = Math.max(0, v.wakeIntensity - dt * 0.4);
+    const phase = timeS * 1.6 + v.id * 1.9;
+    v.heaveM = Math.sin(phase) * tide.waveHeightM * 0.25;
+    v.rollRad = Math.cos(phase * 0.9) * tide.waveHeightM * 0.08;
+    v.pitchRad = 0;
+
+    if (v.state === 'idle') {
+      this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+      return;
+    }
+
+    // Brisk turnaround when another craft is already queued off our pier/wharf berth OR quay spur junction (F31)
+    if (v.heldBerthKey !== null) {
+      let queued = (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) >= 1;
+      if (!queued && v.kind === 'vaporetto') {
+        const adjN = this.net.adj[v.nodeId];
+        if (adjN && adjN.length === 1) {
+          const jz = this.nodeZone[adjN[0].to];
+          if (jz !== -1 && (this.junctionWaiters.get(jz)?.length ?? 0) >= 1) queued = true;
+        }
+      }
+      if (queued) {
+        const capDwell = v.kind === 'vaporetto' ? 4 : 25;
+        if (v.dwellRemainingS > capDwell) v.dwellRemainingS = capDwell;
+      }
+    }
+    v.dwellRemainingS -= dt;
+    // Idle empty freight/waste barges yield their active loading-quay berth reservation immediately when
+    // another barge is waiting in `berthWaiters` (prevents parked empty craft from starving freight for hours!).
+    if (
+      v.heldBerthKey &&
+      ((v.kind === 'cargoBarge' && v.cargoCrates === 0 && v.stagedOrders.length === 0) ||
+        (v.kind === 'wasteBarge' && v.wasteBins === 0)) &&
+      (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0
+    ) {
+      this.releaseBerth(v);
+      // Physically glide off the active loading quay slot into an overflow slip so incoming loaded freight
+      // gets a real physical `wharf` berth slot (never forcing `berthSlotId = -1`!).
+      this.startBerthGlide(v, tide.lagoonLevelM);
+    }
+    // Wait for a vaporetto's berth glide to finish alongside its pontoon before boarding (F0).
+    // If an external obstruction blocks the glide past 35 s, cancel boarding rather than boarding mid-water!
+    if (v.kind === 'vaporetto' && v.pendingDockPierId !== null) {
+      if (v.idleGlideTarget !== null) {
+        if (v.waitSeconds < 35) {
+          v.waitSeconds += dt;
+          if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
+        } else {
+          v.pendingDockPierId = null;
+        }
+      } else {
+        const pid = v.pendingDockPierId;
+        v.pendingDockPierId = null;
+        this.finishVaporettoBoarding(v, pid);
+        if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
+      }
+    }
+    // Deferred physical wharf cargo loading: wait until berth glide reaches an actual `wharf` loading slot within 6.0 m!
+    if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.originWharfId && v.stagedOrders.length > 0) {
+      const origin = this.net.wharfById.get(v.originWharfId);
+      if (origin && v.nodeId === origin.canalNode) {
+        if (this.isPhysicallyAtWharfSlot(v, origin) && v.heldBerthKey === `wharf:${origin.id}`) {
+          this.loadStagedOrdersAtOrigin(v, origin.id, v.stagedOrders);
+          v.cargoPhase = 'to-dest';
+          v.dwellRemainingS = Math.min(60, v.cargoCrates * 4);
+          v.waitSeconds = 0;
+        } else if (v.waitSeconds < 35) {
+          if (v.idleGlideTarget === null) this.startBerthGlide(v, tide.lagoonLevelM);
+          v.waitSeconds += dt;
+          if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
+        } else {
+          // Return staged orders cleanly to pendingCargo rather than loading off-wharf!
+          this.pendingCargo.unshift(...v.stagedOrders);
+          v.stagedOrders = [];
+          v.cargoPhase = 'idle';
+          v.waitSeconds = 0;
+        }
+      }
+    }
+    // Deferred physical wharf cargo unloading: wait until berth glide reaches an actual `wharf` slot within 6.0 m!
+    if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-dest' && v.destWharfId && v.cargoCrates > 0) {
+      const dest = this.net.wharfById.get(v.destWharfId);
+      if (dest && v.nodeId === dest.canalNode) {
+        const destKey = `wharf:${dest.id}`;
+        if (v.heldBerthKey !== destKey) this.tryAcquireBerth(v, destKey, dest.berths);
+        if (this.isPhysicallyAtWharfSlot(v, dest) && v.heldBerthKey === destKey) {
+          this.deliverCargoAtDest(v, dest.id);
+          v.waitSeconds = 0;
+        } else {
+          if (v.idleGlideTarget === null) this.startBerthGlide(v, tide.lagoonLevelM);
+          v.waitSeconds += dt;
+          if (v.dwellRemainingS < 4) v.dwellRemainingS = 4;
+        }
+      }
+    }
+    // Veritas waste barges rest overnight (21:00–05:30) ONLY once back at their Tronchetto home hub,
+    // releasing BOTH their loading-quay berth reservation AND physical `wharf` slot onto a `wharfOvf` slip
+    // immediately after unloading (even during post-unload dwell) so active overnight cargo barges always dock
+    // at a real physical Tronchetto loading slot!
+    if (v.kind === 'wasteBarge' && (hour < 5.5 || hour > 21.0) && v.wasteBins === 0) {
+      const home = this.net.wharfById.get(v.homeId);
+      if (!home || v.nodeId === home.canalNode) {
+        const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
+        if (v.heldBerthKey || curSlot?.role === 'wharf') {
+          if (v.heldBerthKey) this.releaseBerth(v);
+          this.startBerthGlide(v, tide.lagoonLevelM);
+        }
+        v.dwellRemainingS = 120;
+        this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+        return;
+      }
+    }
+    if (v.dwellRemainingS > 0) {
+      this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+      return;
+    }
+
+    // Gondolas rest late at night (23:30–08:30) or in heavy storms ONLY once back at their home stazio;
+    // keep 1 gondola actually docked at its home stazio for real visitor hails while displaced gondolas return immediately (F13)!
+    if (v.kind === 'gondola' && v.bookedPersonId === null) {
+      const homeStazio = this.net.stazioById.get(v.homeId);
+      const atHome = !homeStazio || v.nodeId === homeStazio.canalNode;
+      if (atHome) {
+        if (hour < 8.5 || hour > 23.5 || tide.weather.rain > 0.75) {
+          v.dwellRemainingS = 60;
+          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+          return;
+        }
+        const dockedSiblings = this.vessels.filter(
+          (g) =>
+            g.kind === 'gondola' &&
+            g.homeId === v.homeId &&
+            g.state === 'docked' &&
+            (!homeStazio || g.nodeId === homeStazio.canalNode),
+        );
+        const hasMoreIdleSibling = dockedSiblings.some(
+          (g) => g.id !== v.id && g.stopsCompleted < v.stopsCompleted && g.dwellRemainingS <= 5,
+        );
+        if (dockedSiblings.length <= 1 || hasMoreIdleSibling) {
+          v.dwellRemainingS = 35;
+          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+          return;
+        }
+      }
+    }
+
+    // F4 & F38 & R20: Once a leg is planned, preserve the route across traffic launch waits (honest FIFO & waitSeconds
+    // for ALL vessel classes!), AND verify every edge in a pre-planned route is still legal BEFORE casting off!
+    let hasPlannedRoute = (v.scheduledLegPending || v.kind !== 'vaporetto') && v.route.length > 0;
+    if (hasPlannedRoute) {
+      const stillLegal = v.route.every((re) =>
+        this.net.canPass(re.edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges),
+      );
+      if (!stillLegal) {
+        const targetPier = v.kind === 'vaporetto' ? this.net.pierById.get(v.stopIds[v.stopCursor]) : undefined;
+        const altRoute = targetPier
+          ? this.net.findRoute(v.nodeId, targetPier.canalNode, {
+              airDraftM: spec.airDraftM,
+              beamM: spec.beamM,
+              lagoonLevelM: clearLvl,
+              preferWide: true,
+              closedEdges: this.closedEdges,
+            })
+          : null;
+        if (altRoute && altRoute.length > 0) {
+          v.route = altRoute;
+          v.routeIndex = 0;
+          v.edgeProgressM = 0;
+        } else {
+          // No legal path to the pending target while Regatta/tide blocks it: abort cleanly without entering closed edge!
+          v.route = [];
+          v.routeIndex = 0;
+          v.edgeProgressM = 0;
+          v.scheduledLegPending = false;
+          if (v.kind === 'vaporetto') v.direction = v.direction === 1 ? -1 : 1;
+          if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0) {
+            this.pendingCargo.unshift(...v.stagedOrders);
+            v.stagedOrders = [];
+            v.cargoPhase = 'idle';
+          }
+          hasPlannedRoute = false;
+        }
+      }
+    }
+    const plannedOk = hasPlannedRoute || this.planNextStop(v, clearLvl);
+    if (plannedOk) {
+      // If a caller/test reassigned `v.nodeId` far from `(v.x, v.y)` (> 120 m, impossible in normal transit),
+      // resync `v` into a valid open-water berth at `v.nodeId` before planning its departure chord.
+      const cnPos = this.net.nodes[v.nodeId];
+      if (cnPos && Math.hypot(v.x - cnPos.x, v.y - cnPos.y) > 120) {
+        this.placeAtBerth(v, undefined, tide.lagoonLevelM);
+      }
+      if (v.kind === 'vaporetto') v.scheduledLegPending = true;
+      // Verify departure plan, lane entry clearance, dynamic crossing gap, junction box token, edge legality & rio lock (F31, F37).
+      let depPlan = v.route.length > 0 ? this.buildDeparturePlan(v, tide.lagoonLevelM) : null;
+      // If a displaced non-vaporetto at a tight rio T-junction cannot geometrically peel onto `route[0]`,
+      // try alternate exit arms (up to 3 blocked edges) so it departs cleanly via an open arm instead of looping (R19)!
+      if (depPlan === null && v.kind !== 'vaporetto' && v.route.length > 0 && v.berthSlotId === -1) {
+        const destNode = v.route[v.route.length - 1].to;
+        const origRoute = v.route;
+        const avoidEdges = new Set(this.closedEdges);
+        avoidEdges.add(v.route[0].edgeId);
+        for (let attempt = 0; attempt < 3 && depPlan === null; attempt += 1) {
+          const altRoute = this.net.findRoute(v.nodeId, destNode, {
+            airDraftM: spec.airDraftM,
+            beamM: spec.beamM,
+            lagoonLevelM: clearLvl,
+            preferRio: v.kind === 'gondola',
+            closedEdges: avoidEdges,
+          });
+          if (!altRoute || altRoute.length === 0) break;
+          v.route = altRoute;
+          depPlan = this.buildDeparturePlan(v, tide.lagoonLevelM);
+          if (depPlan === null) avoidEdges.add(altRoute[0].edgeId);
+        }
+        if (depPlan === null) v.route = origRoute;
+      }
+      let targetDe = depPlan ? v.route[depPlan.targetRouteIndex] : v.route[0];
+      const baseLaunch = this.launchJunctionFor(v, v.route);
+      const launchZone = depPlan?.bypassZone ? -1 : baseLaunch.zoneId;
+      const launchExitDe = baseLaunch.exitDe;
+      // Check single-dir spur lock BEFORE tryAcquireJunction so a departing boat never loses its FIFO
+      // place in `junctionWaiters` by acquiring & rolling back the junction while an incoming boat clears the spur!
+      let rio0Blocked = false;
+      if (v.route.length > 0 && (!depPlan || depPlan.targetRouteIndex === 0) && this.isSingleDir(v.route[0].edge)) {
+        const rLock = this.rioLocks.get(v.route[0].edgeId);
+        const rDir: 1 | -1 = v.route[0].reversed ? -1 : 1;
+        if ((rLock && rLock.dir !== rDir) || this.rioHasUturningHolder(v.route[0].edgeId, v.id)) {
+          rio0Blocked = true;
+          if (launchZone !== -1) this.enqueueJunctionWaiter(v, launchZone);
+        }
+      }
+      const edge0Legal =
+        v.route.length === 0 ||
+        this.net.canPass(v.route[0].edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges);
+      // Always invoke isLaneEntryClear when merging near s=0 (preserves F4 negative-control hooks & entry clearance!)
+      let mergeBlockerId =
+        v.route.length > 0 && depPlan !== null
+          ? this.findMergeCorridorBlocker(v, targetDe, depPlan.mergeS, depPlan.waypoints, tide.lagoonLevelM)
+          : -2;
+      // If an open-quay direct merge chord clips a sibling gliding/berthed hull, immediately switch to a
+      // perpendicular waterward peel-out (Arsenale / Vallaresso / San Zaccaria) without slowing normal ticks.
+      if (mergeBlockerId !== -1 && depPlan !== null && depPlan.targetRouteIndex === 1 && depPlan.waypoints.length === 1) {
+        const peelPlan = this.buildDeparturePlan(v, tide.lagoonLevelM, true);
+        if (peelPlan !== null) {
+          const peelDe = v.route[peelPlan.targetRouteIndex];
+          const peelBlocker = this.findMergeCorridorBlocker(v, peelDe, peelPlan.mergeS, peelPlan.waypoints, tide.lagoonLevelM);
+          if (peelBlocker === -1) {
+            depPlan = peelPlan;
+            targetDe = peelDe;
+            mergeBlockerId = -1;
+          }
+        }
+      }
+      const entryClear =
+        v.route.length === 0 ||
+        (depPlan !== null &&
+          (depPlan.targetRouteIndex === 0 && depPlan.mergeS <= 1.0
+            ? this.isLaneEntryClear(v, v.route[0])
+            : this.isLaneEntryClear(v, v.route[0]) || this.findLaneEntryBlocker(v, v.route[0]) !== 9999) &&
+          mergeBlockerId === -1);
+      // Attach temporary mergeWaypoints so sweptZonePoses inside tryAcquireJunction reflects the true merge trajectory!
+      if (depPlan) {
+        v.mergeWaypoints = depPlan.waypoints;
+        v.mergeTargetS = depPlan.mergeS;
+      }
+      const canLaunch =
+        v.route.length === 0 ||
+        (edge0Legal &&
+          !rio0Blocked &&
+          entryClear &&
+          (launchZone === -1 || this.tryAcquireJunction(v, launchZone, launchExitDe)) &&
+          (depPlan!.targetRouteIndex !== 0 || !this.isSingleDir(v.route[0].edge) || this.acquireRioLock(v, v.route[0])));
+      if (!canLaunch) {
+        if (!depPlan || !edge0Legal) {
+          v.mergeWaypoints = [];
+          v.mergeTargetS = 0;
+        }
+        this.releaseJunction(v);
+        if (v.route.length > 0 && v.waitSeconds >= 4) {
+          let blockerId = this.findLaneEntryBlocker(v, v.route[0]);
+          if (blockerId === -1 && mergeBlockerId >= 0) blockerId = mergeBlockerId;
+          // If `depPlan === null`, find any stationary/idle non-vaporetto craft blocking the departure chord (route[0] OR direct spur route[1])!
+          if (blockerId === -1 && depPlan === null) {
+            const targets = [this.net.sampleDirected(v.route[0], 0, this.starboardOf(v.route[0]))];
+            if (v.route.length >= 2) {
+              targets.push(this.net.sampleDirected(v.route[1], 0, this.starboardOf(v.route[1])));
+            }
+            chordBlockerSearch: for (const mp0 of targets) {
+              const cdx = mp0.x - v.x;
+              const cdy = mp0.y - v.y;
+              const cSteps = Math.max(2, Math.ceil(Math.hypot(cdx, cdy) / 3.0));
+              for (let k = 1; k <= cSteps; k += 1) {
+                const t = k / cSteps;
+                const px = v.x + cdx * t;
+                const py = v.y + cdy * t;
+                const ph = this.interpObbHeading(v.heading, mp0.heading, t);
+                for (const u of this.vessels) {
+                  if (u.id === v.id || u.state === 'underway' || u.kind === 'vaporetto') continue;
+                  const su = specFor(u.kind);
+                  if (Math.abs(px - u.x) > 36 || Math.abs(py - u.y) > 36) continue;
+                  if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.35)) {
+                    blockerId = u.id;
+                    break chordBlockerSearch;
+                  }
+                }
+              }
+            }
+          }
+          const blocker = blockerId !== -1 ? this.vesselById.get(blockerId) : undefined;
+          if (
+            blocker &&
+            blocker.state === 'idle' &&
+            blocker.kind === 'waterTaxi' &&
+            blocker.bookedPersonId === null
+          ) {
+            this.evictIdleTaxiFromLane(blocker, tide.lagoonLevelM);
+          } else if (
+            blocker &&
+            (blocker.state === 'docked' || blocker.state === 'waiting-rio' || blocker.state === 'waiting-berth') &&
+            blocker.kind !== 'vaporetto' &&
+            (blocker.idleGlideTarget === null || v.waitSeconds % 8 === 4)
+          ) {
+            const blockerBusyTransfer =
+              blocker.kind === 'cargoBarge' &&
+              ((blocker.cargoPhase === 'to-origin' && blocker.stagedOrders.length > 0) ||
+                (blocker.cargoPhase === 'to-dest' && blocker.cargoCrates > 0));
+            if (blocker.state === 'docked' && blocker.dwellRemainingS > 0 && !blockerBusyTransfer) {
+              blocker.dwellRemainingS = 0;
+            }
+            this.startBerthGlide(blocker, tide.lagoonLevelM);
+          }
+        }
+        if (v.kind === 'vaporetto' || (v.route.length > 0 && edge0Legal && depPlan !== null)) {
+          // Unified FIFO launch queue & truthful waitSeconds for ALL vessel classes with a valid legal departure plan (F4, R20):
+          // prevents vaporetti from starving barges/taxis/gondolas at busy Tronchetto/Grand Canal hubs for >180 s!
+          if (launchZone !== -1) {
+            const zHolders = this.junctionLocks.get(launchZone);
+            const zWaiters = this.junctionWaiters.get(launchZone);
+            // If our merge corridor is blocked by a vessel already waiting on this exact zone (or queued
+            // directly behind one), immediately release our FIFO spot when the zone is empty so that waiter
+            // clears the stop-line in ~10 s instead of deadlocking both craft!
+            let blockedByZoneWaiter = false;
+            if (zWaiters && zWaiters.length > 0 && mergeBlockerId >= 0) {
+              let bId = mergeBlockerId;
+              for (let hop = 0; hop < 3 && bId >= 0; hop += 1) {
+                if (zWaiters.includes(bId)) {
+                  blockedByZoneWaiter = true;
+                  break;
+                }
+                const bu = this.vesselById.get(bId);
+                bId = bu ? bu.yieldingTo : -1;
+              }
+            }
+            const blockerVessel = mergeBlockerId >= 0 ? this.vesselById.get(mergeBlockerId) : undefined;
+            const blockerIsClearing =
+              blockerVessel !== undefined &&
+              !blockedByZoneWaiter &&
+              blockerVessel.state === 'underway' &&
+              blockerVessel.groundSpeedMs > 0.35;
+            const waitingOnZone =
+              depPlan !== null &&
+              edge0Legal &&
+              !rio0Blocked &&
+              (entryClear || (zHolders !== undefined && zHolders.size > 0) || blockerIsClearing);
+            if (waitingOnZone && v.waitSeconds >= 1) {
+              this.enqueueJunctionWaiter(v, launchZone);
+            } else {
+              this.removeJunctionWaiter(v, launchZone);
+            }
+          }
+          v.waitSeconds += dt;
+          if (v.waitSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.waitSeconds;
+          v.dwellRemainingS = 0;
+          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+          return;
+        }
+        if (launchZone !== -1) this.removeJunctionWaiter(v, launchZone);
+        v.dwellRemainingS = 3;
+        v.route = [];
+        if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0) {
+          this.pendingCargo.unshift(...v.stagedOrders);
+          v.stagedOrders = [];
+          v.cargoPhase = 'idle';
+        }
+        this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+        return;
+      }
+      if (v.route.length === 0) {
+        // Origin === destination (e.g. Tronchetto or Rialto Mercato wharf loading/unloading in place):
+        // Ensure BOTH active wharf berth ownership AND physical `wharf` slot mooring BEFORE loading!
+        const localBerth = this.berthForVessel(v);
+        if (localBerth && v.heldBerthKey !== localBerth.key && !this.tryAcquireBerth(v, localBerth.key, localBerth.cap)) {
+          if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0) {
+            this.pendingCargo.unshift(...v.stagedOrders);
+            v.stagedOrders = [];
+            v.cargoPhase = 'idle';
+          }
+          v.dwellRemainingS = 5;
+          this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+          return;
+        }
+        if (v.kind === 'cargoBarge' && v.cargoPhase === 'to-origin' && v.stagedOrders.length > 0 && this.hasTerrainIndex) {
+          const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
+          const onPhysicalWharf = curSlot !== undefined && curSlot.role === 'wharf' && curSlot.nodeId === v.nodeId && v.idleGlideTarget === null;
+          if (!onPhysicalWharf) {
+            v.scheduledLegPending = false;
+            this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
+            return;
+          }
+        }
+        v.scheduledLegPending = false;
+        this.completeArrival(v, secondsOfDay, tide.lagoonLevelM, true);
+        return;
+      }
+      v.scheduledLegPending = false;
+      // On a narrow single-direction dead-end quay spur (when traversing route[0]), retain berth token until exiting spur!
+      const exitingDeadEndSpur =
+        depPlan!.targetRouteIndex === 0 && (this.net.adj[v.nodeId]?.length ?? 0) === 1 && this.isSingleDir(v.route[0].edge);
+      if (!exitingDeadEndSpur) this.releaseBerth(v);
+      this.auditEdgeEntry(v, v.route[0], tide);
+      if (depPlan!.targetRouteIndex === 1) {
+        v.nodeId = v.route[0].to;
+        this.auditEdgeEntry(v, v.route[1], tide);
+      }
+      v.routeIndex = depPlan!.targetRouteIndex;
+      v.edgeProgressM = depPlan!.mergeS;
+      v.yieldingTo = -1;
+      v.yieldSeconds = 0;
+      v.yieldHoldS = 0;
+      v.backRemainingM = 0;
+      v.backedThisCycle = 0;
+      v.stallSeconds = 0;
+      v.state = 'underway';
+      v.waitSeconds = 0;
+      // F37: Smoothly glide off the berth at strictly <= spec.maxSpeedMs * dt with truthful groundSpeedMs!
+      this.launchOntoLane(v, depPlan!.waypoints[depPlan!.waypoints.length - 1], dt, depPlan!.waypoints, depPlan!.mergeS);
+      this.stepMergeOntoLane(v, dt, tide);
+    } else {
+      // Idle empty freight/waste barge with no pending work yields BOTH its loading-quay berth lock AND
+      // its physical `wharf` slot into a `wharfOvf` layover slip at its home hub so incoming working freight
+      // always receives a real physical loading berth (`berthSlotId !== -1`)!
+      const isIdleEmptyBarge =
+        (v.kind === 'cargoBarge' && v.cargoCrates === 0 && v.stagedOrders.length === 0) ||
+        (v.kind === 'wasteBarge' && v.wasteBins === 0);
+      if (isIdleEmptyBarge) {
+        const home = this.net.wharfById.get(v.homeId);
+        const atHome = home !== undefined && v.nodeId === home.canalNode;
+        const curSlot = v.berthSlotId !== -1 ? this.berthSlotById.get(v.berthSlotId) : undefined;
+        const waiterWaiting = v.heldBerthKey ? (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0 : false;
+        if ((atHome && (v.heldBerthKey || curSlot?.role === 'wharf')) || waiterWaiting) {
+          if (v.heldBerthKey) this.releaseBerth(v);
+          this.startBerthGlide(v, tide.lagoonLevelM);
+        }
+      }
+      v.dwellRemainingS = 18;
+      this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+    }
+    return;
+  }
+
+  /** A craft waiting for a narrow rio token: its second of `beginSecond`. A method of its own, statements unchanged, so that the engine optimises it apart
+   *  from the other vessel states; `return` here is the vessel loop's `continue`. */
+  private stepWaitingRioSecond(v: Vessel, spec: ReturnType<typeof specFor>, dt: number, tide: TideSim, clearLvl: number): void {
+    v.waitSeconds += dt;
+    if (v.waitSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.waitSeconds;
+    v.waterSpeedMs = 0;
+    v.groundSpeedMs = 0;
+    v.wakeIntensity = 0;
+    const de = v.route[v.routeIndex];
+    if (!de) {
+      v.state = 'docked';
+      v.dwellRemainingS = 10;
+      return;
+    }
+    const { zoneId: rioLaunchZone, exitDe: rioLaunchExit } =
+      v.edgeProgressM <= 0.1
+        ? this.launchJunctionFor(v, v.route.slice(v.routeIndex))
+        : { zoneId: -1, exitDe: null };
+    // On tight narrow-rio corners (e.g. e273@0 entering Bacino Orseolo from n210, or e218@0 at n211), s=0 can have
+    // a stern corner touching the junction bank or a docked craft sitting behind `v` while s=3..12 m sits cleanly in
+    // open water — advance `rioReentryS` to the first clear open-water, bridge-clear point on `de` so merge never locks!
+    const rioGeoStop = this.edgeSafeStopS.get(this.deKey(de));
+    const rioMaxS =
+      rioGeoStop !== undefined && rioGeoStop > 2 ? Math.min(de.edge.length - 4, rioGeoStop) : Math.max(0, de.edge.length - 4);
+    let rioReentryS = v.edgeProgressM;
+    let rioReentryPose = this.net.sampleDirected(de, rioReentryS, this.starboardOf(de));
+    const reentryPoseBlocked = (px: number, py: number, ph: number): boolean => {
+      for (const u of this.vessels) {
+        if (u.id === v.id) continue;
+        const su = specFor(u.kind);
+        if (Math.abs(px - u.x) > 34 || Math.abs(py - u.y) > 34) continue;
+        if (hullsOverlap(px, py, ph, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.45)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const entryBlockedBehind =
+      v.waitSeconds >= 6 &&
+      this.isSingleDir(de.edge) &&
+      (v.edgeProgressM <= 0.1
+        ? !this.isLaneEntryClear(v, de)
+        : reentryPoseBlocked(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading));
+    if (
+      entryBlockedBehind ||
+      !this.canStartMerge(v, rioReentryPose, dt, tide.lagoonLevelM) ||
+      !this.isHullInOpenWater(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading, spec.lengthM, spec.beamM, 0.15) ||
+      !this.isHullClearOfBridges(rioReentryPose.x, rioReentryPose.y, rioReentryPose.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
+    ) {
+      for (const ds of [3, 6, 9, 12, -3, -6, -8]) {
+        const sTry = clamp(v.edgeProgressM + ds, 0, rioMaxS);
+        if (entryBlockedBehind && sTry <= Math.max(1.0, v.edgeProgressM + 0.5)) continue;
+        const pTry = this.net.sampleDirected(de, sTry, this.starboardOf(de));
+        if (
+          this.isHullInOpenWater(pTry.x, pTry.y, pTry.heading, spec.lengthM, spec.beamM, 0.15) &&
+          this.isHullClearOfBridges(pTry.x, pTry.y, pTry.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM) &&
+          this.canStartMerge(v, pTry, dt, tide.lagoonLevelM) &&
+          (!entryBlockedBehind ||
+            (!reentryPoseBlocked(pTry.x, pTry.y, pTry.heading) &&
+              this.findMergeCorridorBlocker(v, de, sTry, [pTry], tide.lagoonLevelM) === -1))
+        ) {
+          rioReentryS = sTry;
+          rioReentryPose = pTry;
+          break;
+        }
+      }
+    }
+    // If waiting off-node (e.g. > 5 m up an adjacent curved rio), follow that canal centerline back to `de.from`
+    // before turning into `rioReentryPose` so curved-rio corners are never cut across stone buildings!
+    const rioWaypoints: { x: number; y: number; heading: number }[] = [];
+    const dReentry = Math.hypot(rioReentryPose.x - v.x, rioReentryPose.y - v.y);
+    if (dReentry > 5.0 && (v.edgeProgressM <= 1.0 || !this.canStartMerge(v, rioReentryPose, dt, tide.lagoonLevelM))) {
+      let bestAdj: DirectedEdge | null = null;
+      let bestS = 0;
+      let bestDist = 7.0;
+      for (const adjE of this.net.adj[de.from] ?? []) {
+        if (adjE.edgeId === de.edgeId) continue;
+        const sLimit = Math.min(adjE.edge.length, 48);
+        for (let s = 4; s <= sLimit; s += 4) {
+          const ap = this.net.sampleDirected(adjE, s, 0);
+          const d = Math.hypot(ap.x - v.x, ap.y - v.y);
+          if (d < bestDist) {
+            bestDist = d;
+            bestAdj = adjE;
+            bestS = s;
+          }
+        }
+      }
+      if (bestAdj && bestS >= 4) {
+        for (let s = Math.max(0, bestS - 8); s >= 0; s -= 8) {
+          const ap = this.net.sampleDirected(bestAdj, s, 0);
+          rioWaypoints.push({ x: ap.x, y: ap.y, heading: ap.heading + Math.PI });
+        }
+      }
+    }
+    rioWaypoints.push(rioReentryPose);
+    const midEdgeClear = (): boolean => {
+      if (rioReentryS <= 1.0 && v.edgeProgressM <= 0.1) return this.isLaneEntryClear(v, de);
+      if (v.edgeProgressM <= 0.1 && rioReentryS > 1.0) {
+        if (this.findMergeCorridorBlocker(v, de, rioReentryS, rioWaypoints, tide.lagoonLevelM) !== -1) return false;
+      } else {
+        const rp = this.net.sampleDirected(de, rioReentryS, this.starboardOf(de));
+        for (const u of this.vessels) {
+          if (u.id === v.id) continue;
+          const su = specFor(u.kind);
+          if (Math.abs(rp.x - u.x) > 34 || Math.abs(rp.y - u.y) > 34) continue;
+          if (hullsOverlap(rp.x, rp.y, rp.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.45)) {
+            return false;
+          }
+        }
+      }
+      // Wait until our next single-dir exit (if any) is also unblocked so we don't immediately re-enter the same cycle
+      const nextExit = v.routeIndex + 1 < v.route.length ? v.route[v.routeIndex + 1] : null;
+      if (nextExit && this.isSingleDir(nextExit.edge)) {
+        const nl = this.rioLocks.get(nextExit.edgeId);
+        const nd: 1 | -1 = nextExit.reversed ? -1 : 1;
+        if (nl && nl.dir !== nd) return false;
+      }
+      return true;
+    };
+    if (
+      this.net.canPass(de.edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges) &&
+      midEdgeClear() &&
+      this.canStartMerge(v, rioWaypoints[0], dt, tide.lagoonLevelM) &&
+      (rioLaunchZone === -1 || this.tryAcquireJunction(v, rioLaunchZone, rioLaunchExit)) &&
+      this.acquireRioLock(v, de)
+    ) {
+      v.edgeProgressM = rioReentryS;
+      this.launchOntoLane(v, rioReentryPose, dt, rioWaypoints, rioReentryS);
+      v.state = 'underway';
+      v.stallSeconds = 0;
+      this.stepMergeOntoLane(v, dt, tide);
+    } else {
+      if (rioLaunchZone !== -1 && v.heldJunctionZone === rioLaunchZone && v.state === 'waiting-rio') {
+        this.releaseJunction(v);
+      }
+      // Glide smoothly into waiting pocket ONLY when staying in waiting-rio this tick (never double-move!)
+      this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+      if (v.waitSeconds > 70) {
+        // F37: Never teleport back to `v.nodeId` (`de.from`) when `v` pulled into a mid-edge waiting pocket
+        // (`v.edgeProgressM > 1.0`)! Mid-edge waiting craft reroute their remaining tail from `de.to` without jumping!
+        if (v.edgeProgressM > 1.0) {
+          const altClosed = new Set(this.closedEdges);
+          if (v.routeIndex + 1 < v.route.length) altClosed.add(v.route[v.routeIndex + 1].edgeId);
+          const endNode = v.route[v.route.length - 1].to;
+          let altTail = this.net.findRoute(de.to, endNode, {
+            airDraftM: spec.airDraftM,
+            beamM: spec.beamM,
+            lagoonLevelM: tide.lagoonLevelM,
+            preferWide: true,
+            closedEdges: altClosed,
+          });
+          if (!altTail && v.kind === 'gondola') {
+            const stazio = this.net.stazioById.get(v.homeId);
+            if (stazio) {
+              altTail = this.net.findRoute(de.to, stazio.canalNode, {
+                airDraftM: spec.airDraftM,
+                beamM: spec.beamM,
+                lagoonLevelM: tide.lagoonLevelM,
+                preferWide: true,
+                closedEdges: altClosed,
+              });
+            }
+          }
+          if (altTail && altTail.length > 0) {
+            v.route = [...v.route.slice(0, v.routeIndex + 1), ...altTail];
+            this.totalBridgeReroutes += 1;
+          }
+        } else {
+          const altClosed = new Set(this.closedEdges);
+          altClosed.add(de.edgeId);
+          const endNode = v.route[v.route.length - 1].to;
+          const reroute = this.net.findRoute(v.nodeId, endNode, {
+            airDraftM: spec.airDraftM,
+            beamM: spec.beamM,
+            lagoonLevelM: tide.lagoonLevelM,
+            preferWide: true,
+            closedEdges: altClosed,
+          });
+          const rrJunc = reroute && reroute.length > 0 ? this.launchJunctionFor(v, reroute) : { zoneId: -1, exitDe: null };
+          const prevRoute = v.route;
+          const prevRi = v.routeIndex;
+          const prevProg = v.edgeProgressM;
+          if (reroute && reroute.length > 0) {
+            v.route = reroute;
+            v.routeIndex = 0;
+            v.edgeProgressM = 0;
+          }
+          if (
+            reroute &&
+            reroute.length > 0 &&
+            this.isLaneEntryClear(v, reroute[0]) &&
+            this.canStartMerge(
+              v,
+              this.net.sampleDirected(reroute[0], 0, this.starboardOf(reroute[0])),
+              dt,
+              tide.lagoonLevelM,
+            ) &&
+            (rrJunc.zoneId === -1 || this.tryAcquireJunction(v, rrJunc.zoneId, rrJunc.exitDe)) &&
+            (!this.isSingleDir(reroute[0].edge) || this.acquireRioLock(v, reroute[0]))
+          ) {
+            this.auditEdgeEntry(v, reroute[0], tide);
+            const pose = this.net.sampleDirected(reroute[0], 0, this.starboardOf(reroute[0]));
+            this.launchOntoLane(v, pose, dt, [pose], 0);
+            v.state = 'underway';
+            v.waitSeconds = 0;
+            this.stepMergeOntoLane(v, dt, tide);
+          } else {
+            if (reroute && reroute.length > 0) {
+              this.releaseJunction(v);
+              v.route = prevRoute;
+              v.routeIndex = prevRi;
+              v.edgeProgressM = prevProg;
+            }
+            if (v.waitSeconds > 90) {
+              // F13: NEVER disembark a boarded rider > 75 m from land mid-lagoon!
+              const riderAboard = v.bookedPersonId !== null && v.trackedPassengerIds.has(v.bookedPersonId);
+              if (riderAboard && this.canalNodeShoreDist[v.nodeId] > 75) {
+                const shoreRoute = this.findNearestShoreRoute(v, tide.lagoonLevelM);
+                if (shoreRoute && shoreRoute.length > 0) {
+                  if (v.kind === 'waterTaxi') v.bookedDropoffNode = shoreRoute[shoreRoute.length - 1].to;
+                  v.activeFareEur = 0;
+                  v.route = shoreRoute;
+                  v.routeIndex = 0;
+                  v.edgeProgressM = 0;
+                  v.waitSeconds = 0;
+                } else {
+                  this.releaseJunction(v);
+                  v.route = [];
+                  v.state = 'docked';
+                  v.dwellRemainingS = 10;
+                  v.waitSeconds = 0;
+                }
+              } else {
+                if (v.kind === 'gondola' && v.bookedPersonId !== null) {
+                  const pid = v.bookedPersonId;
+                  this.alightTrackedPassenger(v, pid);
+                  v.bookedPersonId = null;
+                  v.activeFareEur = 0;
+                  this.cb.onGondolaDropoff?.(v, pid, v.nodeId, 0, false);
+                } else if (v.kind === 'waterTaxi' && v.bookedPersonId !== null) {
+                  const pid = v.bookedPersonId;
+                  this.alightTrackedPassenger(v, pid);
+                  v.bookedPersonId = null;
+                  v.taxiPhase = 'idle';
+                  v.activeFareEur = 0;
+                  this.cb.onTaxiDropoff?.(v, pid, v.nodeId, 0, false);
+                }
+                if (v.cargoCrates === 0 && v.stagedOrders.length === 0) {
+                  this.releaseJunction(v);
+                  v.route = [];
+                  v.state = v.kind === 'waterTaxi' ? 'idle' : 'docked';
+                  this.startBerthGlide(v, tide.lagoonLevelM);
+                  v.dwellRemainingS = 15;
+                  v.waitSeconds = 0;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  /** A craft waiting for a pier or wharf berth slot: its second of `beginSecond`. A method of its own, statements unchanged, so that the engine optimises it apart
+   *  from the other vessel states; `return` here is the vessel loop's `continue`. */
+  private stepWaitingBerthSecond(v: Vessel, spec: ReturnType<typeof specFor>, secondsOfDay: number, dt: number, tide: TideSim): void {
+    v.waitSeconds += dt;
+    if (v.waitSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.waitSeconds;
+    v.waterSpeedMs = 0;
+    v.groundSpeedMs = 0;
+    v.wakeIntensity = 0;
+    const berthInfo = this.berthForVessel(v);
+    const findClearReentry = (): { s: number; x: number; y: number; heading: number } | null => {
+      if (v.routeIndex >= v.route.length) return { s: 0, x: v.x, y: v.y, heading: v.heading };
+      const curDe = v.route[v.routeIndex];
+      const geoStop = this.edgeSafeStopS.get(this.deKey(curDe));
+      const maxS = geoStop !== undefined && geoStop > 2 ? Math.min(curDe.edge.length - 4, geoStop) : curDe.edge.length - 4;
+      const offsets = [0, -6, 6, -12, 12, -20, 20, -30, 30, -42, -55];
+      let bestReentry: { s: number; x: number; y: number; heading: number; dist: number } | null = null;
+      for (const ds of offsets) {
+        const s = clamp(v.edgeProgressM + ds, 0, Math.max(0, maxS));
+        const rp = this.net.sampleDirected(curDe, s, this.starboardOf(curDe));
+        const dToPocket = Math.hypot(rp.x - v.x, rp.y - v.y);
+        if (bestReentry && dToPocket >= bestReentry.dist) continue;
+        let ok = true;
+        // Verify glide chord from waiting pocket to lane stays in open water and clear of bridges (F0, F2, F37).
+        // Keep hull aligned parallel to canal (`rp.heading`) so a 23.8 m vaporetto crabs off the quay without
+        // swinging its stern 90° into the bank!
+        if (dToPocket > spec.maxSpeedMs * dt) {
+          const gSteps = Math.max(2, Math.ceil(dToPocket / 6));
+          for (let gs = 1; gs < gSteps; gs += 1) {
+            const frac = gs / gSteps;
+            const gx = v.x + (rp.x - v.x) * frac;
+            const gy = v.y + (rp.y - v.y) * frac;
+            if (
+              !this.isHullInOpenWater(gx, gy, rp.heading, spec.lengthM, spec.beamM, 0.3) ||
+              !this.isHullClearOfBridges(gx, gy, rp.heading, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
+            ) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (!ok) continue;
+        for (const u of this.vessels) {
+          if (u.id === v.id) continue;
+          const su = specFor(u.kind);
+          if (u.state === 'underway' && u.routeIndex < u.route.length) {
+            const uDe = u.route[u.routeIndex];
+            if (uDe.edgeId === curDe.edgeId && uDe.reversed === curDe.reversed) {
+              const minSep = (spec.lengthM + su.lengthM) * 0.5 + 3.5;
+              if (u.edgeProgressM >= s - minSep && u.edgeProgressM <= s + minSep) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (Math.abs(rp.x - u.x) > 36 || Math.abs(rp.y - u.y) > 36) continue;
+          if (hullsOverlap(rp.x, rp.y, rp.heading, spec.lengthM, spec.beamM, u.x, u.y, u.heading, su.lengthM, su.beamM, 0.8)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && this.canStartMerge(v, rp, dt, tide.lagoonLevelM)) {
+          bestReentry = { s, x: rp.x, y: rp.y, heading: rp.heading, dist: dToPocket };
+        }
+      }
+      return bestReentry;
+    };
+    const alreadyHeld = berthInfo ? v.heldBerthKey === berthInfo.key : true;
+    if (berthInfo && !alreadyHeld) this.enqueueBerthWaiter(v, berthInfo.key);
+    const berthReady = !berthInfo || alreadyHeld || this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap);
+    const reentry = berthReady ? findClearReentry() : null;
+    // If re-entering an internal edge of a multi-node junction zone (e.g. e37 inside zone 38), acquire that zone first!
+    const wbDe = v.routeIndex < v.route.length ? v.route[v.routeIndex] : null;
+    const wbZone =
+      wbDe && this.nodeZone[wbDe.from] !== -1 && this.nodeZone[wbDe.from] === this.nodeZone[wbDe.to]
+        ? this.nodeZone[wbDe.from]
+        : -1;
+    const wbExit = wbZone !== -1 ? this.zoneExitEdge(v, v.routeIndex, wbZone) : null;
+    if (berthReady && reentry && (wbZone === -1 || this.tryAcquireJunction(v, wbZone, wbExit))) {
+      v.waitSeconds = 0;
+      if (v.routeIndex < v.route.length) {
+        v.edgeProgressM = reentry.s;
+        // F37: NEVER teleport > maxSpeedMs from a waiting pocket onto the fairway in one tick!
+        this.launchOntoLane(v, reentry, dt, [reentry], reentry.s);
+        v.state = 'underway';
+        this.stepMergeOntoLane(v, dt, tide);
+      } else {
+        this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
+      }
+    } else {
+      // Glide smoothly into waiting pocket ONLY when remaining in waiting-berth this tick (never double-move!)
+      this.stepIdleGlide(v, dt, tide.lagoonLevelM);
+    }
+    return;
+  }
+
+  /** A craft underway along its route: its second of `beginSecond`. A method of its own, statements unchanged, so that the engine optimises it apart
+   *  from the other vessel states; `return` here is the vessel loop's `continue`. */
+  private stepUnderwaySecond(v: Vessel, vi: number, spec: ReturnType<typeof specFor>, timeS: number, secondsOfDay: number, dt: number, tide: TideSim, clearLvl: number, currentVec: ReturnType<TideSim['currentVector']>, backedThisTick: Set<number>): void {
+
+    // ---- Underway along route -----------------------------------------------------------
+    if (v.dockingTarget !== null) {
+      this.stepDockingApproach(v, dt, secondsOfDay, tide);
+      return;
+    }
+
+    if (v.routeIndex >= v.route.length) {
+      const berthInfo = this.berthForVessel(v);
+      if (berthInfo && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
+        this.releaseRioLock(v);
+        this.enterWaitingBerth(v, berthInfo.key);
+      } else {
+        this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
+      }
+      return;
+    }
+
+    // Dedicated off-fairway merge controller: runs BEFORE edge-advance loop so merging craft move strictly
+    // at <= spec.maxSpeedMs * dt without premature edge transitions or rio/berth releases (F37, F31).
+    if (v.mergingOntoLane) {
+      this.stepMergeOntoLane(v, dt, tide);
+      return;
+    }
+
+    const de = v.route[v.routeIndex];
+    const edge = de.edge;
+
+    // Release held junction zone once the hull is geometrically clear of every other arm of that junction
+    if (v.heldJunctionZone !== -1) {
+      const fromZ = this.nodeZone[de.from];
+      const toZ = this.nodeZone[de.to];
+      const exitClearS = this.edgeSafeExitS.get(this.deKey(de)) ?? Math.min(edge.length * 0.65, spec.lengthM + 6);
+      if (toZ !== v.heldJunctionZone && (fromZ !== v.heldJunctionZone || v.edgeProgressM >= exitClearS)) {
+        this.releaseJunction(v);
+      }
+    }
+
+    // F31: If a vessel pre-acquired its destination pier berth while still upstream of its final quay spur
+    // and gets stalled/yielding in main-canal traffic while another craft is queued at that pier, release the
+    // pre-reserved berth so the queued boat docks immediately instead of waiting > 180 s!
+    if (
+      v.heldBerthKey &&
+      v.routeIndex < v.route.length - 1 &&
+      (v.yieldSeconds >= 8 || v.stallSeconds >= 12) &&
+      (this.berthWaiters.get(v.heldBerthKey)?.length ?? 0) > 0
+    ) {
+      const destB = this.berthForVessel(v);
+      if (destB && destB.key === v.heldBerthKey) {
+        this.releaseBerth(v);
+      }
+    }
+
+    // Smooth continuous astern pull-back phase before holding clear of a busy junction (F31)
+    // ONLY hold `yieldHoldS` if we actually backed >= 4 m; if blocked behind, stay ready to sail when the other craft clears!
+    if (v.backRemainingM > 0) {
+      const step = Math.min(v.backRemainingM, spec.maxSpeedMs * 0.92 * dt, 4.2 * dt);
+      const backed = this.tryBackAstern(v, step, 14, backedThisTick);
+      if (backed) {
+        v.backRemainingM = Math.max(0, v.backRemainingM - step);
+        v.backedThisCycle += step;
+        if (v.backRemainingM <= 0) {
+          v.yieldHoldS = v.backedThisCycle >= 4 ? 10 : 0;
+          v.backedThisCycle = 0;
+          // Release held junction box whenever ANY vessel (narrow rio OR wide canal) backs astern behind its
+          // incoming stop-line so docked/crossing waiters on that zone can launch instead of deadlocking forever (R19, R20)!
+          if (v.heldJunctionZone !== -1 && v.routeIndex < v.route.length) {
+            const bDe = v.route[v.routeIndex];
+            const stopS = this.edgeSafeStopS.get(this.deKey(bDe));
+            if (
+              this.nodeZone[bDe.to] === v.heldJunctionZone &&
+              this.nodeZone[bDe.from] !== v.heldJunctionZone &&
+              (stopS === undefined || v.edgeProgressM <= stopS + 1.0)
+            ) {
+              this.releaseJunction(v);
+            }
+          }
+        }
+        v.wakeIntensity = 0;
+        return;
+      }
+      // If astern pull-back is blocked behind, abort backing and fall through so `v` can still sail forward!
+      v.backRemainingM = 0;
+      v.backedThisCycle = 0;
+    }
+
+    // Hold clear astern briefly after backing out of a crossing so the stand-on vessel sails through cleanly (F31)
+    if (v.yieldHoldS > 0) {
+      v.yieldHoldS = Math.max(0, v.yieldHoldS - dt);
+      v.waterSpeedMs = 0;
+      v.groundSpeedMs = 0;
+      v.wakeIntensity = 0;
+      v.stallSeconds += dt;
+      if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
+      if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
+      return;
+    }
+
+    // Dynamic bridge clearance (with unified rising-tide lookahead, R20) + Regatta closure check before consuming ANY distance on edge
+    if (v.edgeProgressM === 0) {
+      if (!this.net.canPass(edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges)) {
+        this.handleBlockedEdge(v, clearLvl);
+        return;
+      }
+      if (this.isSingleDir(edge) && v.heldRioEdge !== de.edgeId) {
+        if (!this.acquireRioLock(v, de)) {
+          this.releaseJunction(v);
+          v.state = 'waiting-rio';
+          v.waitSeconds = 0;
+          this.placeAtWaitingPocket(v);
+          return;
+        }
+      }
+    }
+
+    // Target cruising speed (gondolas glide leisurely in narrow rii and row briskly across open Grand Canal / Bacino junctions)
+    let targetSpeed = Math.min(spec.maxSpeedMs, edge.speedLimit);
+    if (v.kind === 'gondola' && edge.kind === 'rio') {
+      targetSpeed = Math.min(targetSpeed, 1.55);
+    }
+    if (v.kind === 'emergency') {
+      targetSpeed = Math.min(spec.maxSpeedMs, edge.speedLimit * 1.55);
+    } else if (v.kind === 'waterTaxi' && this.speedEnforcement === 'standard' && edge.kind !== 'rio') {
+      targetSpeed = Math.min(spec.maxSpeedMs, edge.speedLimit * (v.id % 3 === 0 ? 1.38 : 1.05));
+    } else if (this.speedEnforcement === 'strict') {
+      targetSpeed = Math.min(targetSpeed, edge.speedLimit * 0.92);
+    }
+
+    // Smooth approach braking toward destination (floor 1.2 m/s water speed prevents crawling at 0.4 m/s against peak tidal current)
+    const distLeftEdge = edge.length - v.edgeProgressM;
+    if (v.routeIndex === v.route.length - 1 && distLeftEdge < 20) {
+      targetSpeed = Math.min(targetSpeed, Math.max(1.2, (distLeftEdge / 20) * targetSpeed));
+    }
+
+    // Same-lane bow-to-stern spacing (off-fairway waiting-berth boats do NOT block passing highway traffic!)
+    this.scanLaneAhead(v, de, spec.lengthM, targetSpeed);
+    const maxAllowedProgress = LANE_AHEAD.maxAllowedProgress;
+    const minGap = LANE_AHEAD.minGap;
+    const leaderSpeed = LANE_AHEAD.leaderSpeed;
+    if (minGap < CONFIG.marine.safeSpacingM * 2) {
+      const factor = clamp((minGap - 5) / (CONFIG.marine.safeSpacingM * 1.8), 0, 1);
+      targetSpeed = Math.min(targetSpeed, leaderSpeed * 0.9 + factor * targetSpeed * 0.25);
+      if (minGap < 5.5) targetSpeed = 0;
+    }
+
+    const hydro = stepHydrodynamics({
+      kind: v.kind,
+      waterSpeedMs: v.waterSpeedMs,
+      targetSpeedMs: targetSpeed,
+      headingRad: v.heading,
+      currentVec,
+      edge,
+      waveHeightM: tide.waveHeightM,
+      timeS,
+      vesselId: v.id,
+      dt,
+    });
+
+    v.waterSpeedMs = hydro.waterSpeedMs;
+    v.groundSpeedMs = hydro.groundSpeedMs;
+    v.heaveM = hydro.heaveM;
+    v.pitchRad = hydro.pitchRad;
+    v.rollRad = hydro.rollRad;
+    v.wakeIntensity = clamp(hydro.wakeEnergy * 1.4, 0, 1);
+    // Record active edge geometry & speed limit so post-movement reconciliation computes wake energy,
+    // erosion, and Polizia Locale fines strictly from actual 1-tick world displacement (F45, Round 13).
+    this.tickEdgeWidth[vi] = edge.width;
+    this.tickShelter[vi] = edge.kind === 'rio' ? 0.25 : edge.kind === 'grand' ? 0.65 : 1.0;
+    this.tickEdgeSpeedLimit[vi] = edge.speedLimit;
+    this.tickPlannedGroundSpd[vi] = hydro.groundSpeedMs;
+
+    // Compute candidate advance along edge (clamped behind same-lane leader)
+    const prevX = v.x;
+    const prevY = v.y;
+    const prevRouteIdx = v.routeIndex;
+    const prevProgress = v.edgeProgressM;
+    const prevNode = v.nodeId;
+    const prevHeldRio = v.heldRioEdge;
+    let nextProgress = Math.min(maxAllowedProgress, v.edgeProgressM + v.groundSpeedMs * dt);
+
+    // Hold-off berth check: when approaching a destination pier/wharf (or its final dead-end spur),
+    // tuck off-fairway if the berth is already busy; if the pier sits at a junction zone, wait to LOCK
+    // the berth atomically WITH the junction token so the berth never sits locked empty while waiting for a junction!
+    const toZone = this.nodeZone[de.to];
+    const isLastEdge = v.routeIndex === v.route.length - 1;
+    const nextIsFinalSpur =
+      v.routeIndex === v.route.length - 2 &&
+      (v.route[v.routeIndex + 1].edge.length < 45 || (this.net.adj[v.route[v.routeIndex + 1].to]?.length ?? 0) === 1);
+    if (isLastEdge || nextIsFinalSpur) {
+      const holdOff = Math.min(de.edge.length * 0.78, Math.max(42, spec.lengthM + 18));
+      const geoStop = this.edgeSafeStopS.get(this.deKey(de));
+      let holdProg = Math.max(0, de.edge.length - holdOff);
+      if (geoStop !== undefined && geoStop > 18) holdProg = Math.min(holdProg, geoStop - 14);
+      if (holdOff >= 10 && v.edgeProgressM <= holdProg + 1.0 && nextProgress >= holdProg) {
+        const berthInfo = this.berthForVessel(v);
+        if (berthInfo && v.heldBerthKey !== berthInfo.key) {
+          if (toZone !== -1) {
+            if (!this.isBerthAvailable(v, berthInfo.key, berthInfo.cap)) {
+              this.enterWaitingBerth(v, berthInfo.key);
+              return;
+            }
+          } else if (!this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
+            this.enterWaitingBerth(v, berthInfo.key);
+            return;
+          }
+        }
+      }
+    }
+
+    // Multi-way junction interlocking ("Don't Block the Box", F31): before crossing the exact geometric
+    // clearance stop line `edgeSafeStopS` of a junction arm, acquire its FIFO token & verify exit lane is clear!
+    if (toZone !== -1 && v.heldJunctionZone !== toZone) {
+      const geoStop = this.edgeSafeStopS.get(this.deKey(de));
+      const boxStopProg =
+        geoStop !== undefined
+          ? Math.max(0.2, geoStop)
+          : Math.max(0.2, de.edge.length - Math.min(de.edge.length * 0.72, spec.lengthM + 15));
+      if (nextProgress >= boxStopProg) {
+        const berthInfo = isLastEdge || nextIsFinalSpur ? this.berthForVessel(v) : null;
+        if (berthInfo && v.heldBerthKey !== berthInfo.key && !this.isBerthAvailable(v, berthInfo.key, berthInfo.cap)) {
+          this.enterWaitingBerth(v, berthInfo.key);
+          return;
+        }
+        const exitDe = this.zoneExitEdge(v, v.routeIndex + 1, toZone);
+        if (!this.tryAcquireJunction(v, toZone, exitDe)) {
+          // Wake/evict any stationary non-vaporetto craft sitting across `exitDe`'s lane entry (R19)!
+          if (v.stallSeconds >= 12 && exitDe && !this.canEnterExit(v, exitDe)) {
+            const exitBlkId = this.findLaneEntryBlocker(v, exitDe);
+            const exitBlk = exitBlkId !== -1 ? this.vesselById.get(exitBlkId) : undefined;
+            if (exitBlk && exitBlk.kind !== 'vaporetto') {
+              if (exitBlk.state === 'idle' && exitBlk.kind === 'waterTaxi' && exitBlk.bookedPersonId === null) {
+                this.evictIdleTaxiFromLane(exitBlk, tide.lagoonLevelM);
+              } else if (exitBlk.state === 'docked' || exitBlk.state === 'waiting-rio' || exitBlk.state === 'waiting-berth') {
+                if (exitBlk.state === 'docked' && exitBlk.dwellRemainingS > 0) exitBlk.dwellRemainingS = 0;
+                if (exitBlk.idleGlideTarget === null || v.stallSeconds % 10 === 2) {
+                  this.startBerthGlide(exitBlk, tide.lagoonLevelM);
+                }
+              }
+            }
+          }
+          // If blocked >= 45 s waiting for a congested single-direction rio exit, try rerouting around it first;
+          // if we are in a multi-gondola rio swap cycle (we hold `v.heldRioEdge` while `exitDe` is held by another
+          // stalled craft or blocked by a parked craft at `de.to`), reverse the convoy in place (0.00 m jump, R19)!
+          if (v.stallSeconds >= 45 && exitDe && this.isSingleDir(exitDe.edge) && !this.canEnterExit(v, exitDe)) {
+            const altClosed = new Set(this.closedEdges);
+            altClosed.add(exitDe.edgeId);
+            if (this.isSingleDir(de.edge)) altClosed.add(de.edgeId);
+            // Exclude EVERY currently opposing-held single-dir rio leaving `de.to` so rerouting never bounces between two blocked rii!
+            for (const adjOut of this.net.adj[de.to] ?? []) {
+              if (!this.isSingleDir(adjOut.edge)) continue;
+              const al = this.rioLocks.get(adjOut.edgeId);
+              const ad: 1 | -1 = adjOut.reversed ? -1 : 1;
+              if (al && al.dir !== ad) altClosed.add(adjOut.edgeId);
+            }
+            const endNode = v.route[v.route.length - 1].to;
+            let altTail = this.net.findRoute(de.to, endNode, {
+              airDraftM: spec.airDraftM,
+              beamM: spec.beamM,
+              lagoonLevelM: tide.lagoonLevelM,
+              preferWide: v.kind !== 'gondola',
+              preferRio: v.kind === 'gondola',
+              closedEdges: altClosed,
+            });
+            if (!altTail && v.kind === 'gondola') {
+              const stazio = this.net.stazioById.get(v.homeId);
+              if (stazio) {
+                altTail = this.net.findRoute(de.to, stazio.canalNode, {
+                  airDraftM: spec.airDraftM,
+                  beamM: spec.beamM,
+                  lagoonLevelM: tide.lagoonLevelM,
+                  preferWide: true,
+                  closedEdges: altClosed,
+                });
+              }
+            }
+            if (altTail && altTail.length > 0) {
+              v.route = [...v.route.slice(0, v.routeIndex + 1), ...altTail];
+              this.totalBridgeReroutes += 1;
+            } else if (v.stallSeconds >= 50 && v.heldRioEdge !== -1) {
+              const exLock = this.rioLocks.get(exitDe.edgeId);
+              const exDir: 1 | -1 = exitDe.reversed ? -1 : 1;
+              let shouldReverse = false;
+              if (exLock && exLock.dir !== exDir) {
+                for (const hid of exLock.holders) {
+                  const hu = this.vesselById.get(hid);
+                  if (hu && hu.stallSeconds >= 15) {
+                    shouldReverse = true;
+                    break;
+                  }
+                }
+                if (v.stallSeconds >= 75) shouldReverse = true;
+              } else if (v.stallSeconds >= 70 && !this.canEnterExit(v, exitDe)) {
+                // Stationary/docked blocker in `exitDe` with no opposing rio lock: back out in place to break mutual hold (R19)!
+                shouldReverse = true;
+              }
+              if (shouldReverse) {
+                if (this.reverseStalledRioConvoy(v, de, toZone, tide.lagoonLevelM)) {
+                  return;
+                }
+              }
+            }
+          }
+          v.waterSpeedMs = 0;
+          v.groundSpeedMs = 0;
+          v.wakeIntensity = 0;
+          v.stallSeconds += dt;
+          if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
+          if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
+          return;
+        }
+        if (berthInfo && v.heldBerthKey !== berthInfo.key && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
+          this.releaseJunction(v);
+          this.enterWaitingBerth(v, berthInfo.key);
+          return;
+        }
+      }
+    }
+
+    // Edge transition loop: EVERY transition verifies canPass, rio lock & lane entry BEFORE consuming distance!
+    let blockedTransition = false;
+    while (v.routeIndex < v.route.length && nextProgress >= v.route[v.routeIndex].edge.length) {
+      const finished = v.route[v.routeIndex];
+      const rem = nextProgress - finished.edge.length;
+      // Before turning onto a dead-end final quay spur (degree-1 pier tip), acquire destination berth FIRST!
+      const nextEdgeCand = v.route[v.routeIndex + 1];
+      const isFinalSpur =
+        v.routeIndex + 1 === v.route.length - 1 &&
+        (nextEdgeCand.edge.length < 45 || (this.net.adj[nextEdgeCand.to]?.length ?? 0) === 1);
+      if (isFinalSpur) {
+        const berthInfo = this.berthForVessel(v);
+        if (berthInfo && v.heldBerthKey !== berthInfo.key && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
+          v.routeIndex = prevRouteIdx;
+          v.edgeProgressM = prevProgress;
+          v.nodeId = prevNode;
+          this.enterWaitingBerth(v, berthInfo.key);
+          blockedTransition = true;
+          break;
+        }
+      }
+      // If we held our departure pier's berth token while exiting its dead-end quay spur, release it now!
+      if (v.routeIndex === 0 && (this.net.adj[finished.from]?.length ?? 0) === 1 && v.heldBerthKey) {
+        const destBerth = this.berthForVessel(v);
+        if (!destBerth || destBerth.key !== v.heldBerthKey) this.releaseBerth(v);
+      }
+      v.nodeId = finished.to;
+      if (this.grandfatheredClosedEdge.get(v.id) === finished.edge.id) {
+        this.grandfatheredClosedEdge.delete(v.id);
+      }
+      if (this.isSingleDir(finished.edge)) this.releaseRioLock(v);
+      v.routeIndex += 1;
+
+      if (v.routeIndex >= v.route.length) {
+        nextProgress = 0;
+        break;
+      }
+
+      const nextDe = v.route[v.routeIndex];
+      // F2/R20 fix: ALWAYS check live + rising-tide lookahead bridge clearance & Regatta closure BEFORE entering nextDe!
+      if (!this.net.canPass(nextDe.edge, spec.airDraftM, spec.beamM, clearLvl, this.closedEdges)) {
+        v.edgeProgressM = 0;
+        this.handleBlockedEdge(v, clearLvl);
+        blockedTransition = true;
+        break;
+      }
+      // F1 fix: if nextDe entry is momentarily occupied, stay cleanly on previous edge (able to yield/back astern!)
+      // Only enter waiting-rio for narrow single-direction rii!
+      const entryBlockerId = this.findLaneEntryBlocker(v, nextDe);
+      if (entryBlockerId !== -1) {
+        if (this.isSingleDir(nextDe.edge)) {
+          this.releaseJunction(v);
+          v.edgeProgressM = 0;
+          nextProgress = 0;
+          v.waterSpeedMs = 0;
+          v.groundSpeedMs = 0;
+          v.state = 'waiting-rio';
+          v.waitSeconds = 0;
+          this.placeAtWaitingPocket(v);
+        } else {
+          // Stay in our current lane on finished edge; lower-priority vessel backs continuously clear of the junction!
+          if (v.heldRioEdge !== prevHeldRio) {
+            this.releaseRioLock(v);
+            if (prevHeldRio !== -1 && prevRouteIdx < v.route.length) {
+              this.acquireRioLock(v, v.route[prevRouteIdx]);
+            }
+          }
+          v.routeIndex = prevRouteIdx;
+          v.edgeProgressM = prevProgress;
+          v.nodeId = prevNode;
+          v.waterSpeedMs = 0;
+          v.groundSpeedMs = 0;
+          v.yieldingTo = entryBlockerId;
+          v.yieldSeconds += dt;
+          if (v.yieldSeconds > this.maxYieldSeconds) this.maxYieldSeconds = v.yieldSeconds;
+          v.stallSeconds += dt;
+          if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
+          if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
+          const entryBlocker = this.vesselById.get(entryBlockerId);
+          if (
+            entryBlocker &&
+            entryBlocker.state === 'idle' &&
+            entryBlocker.kind === 'waterTaxi' &&
+            entryBlocker.bookedPersonId === null &&
+            entryBlocker.idleGlideTarget === null
+          ) {
+            this.evictIdleTaxiFromLane(entryBlocker, tide.lagoonLevelM, nextDe.edgeId);
+          }
+          const blockerClearing = entryBlocker ? entryBlocker.yieldHoldS > 0 || entryBlocker.backRemainingM > 0 : false;
+          const standOn = entryBlocker ? hasRightOfWay(v, entryBlocker) : false;
+          const shouldBack =
+            !blockerClearing &&
+            ((!standOn && v.yieldSeconds >= 2) || v.yieldSeconds >= 7) &&
+            prevProgress >= 4.0;
+          if (shouldBack) {
+            // Pull smoothly 18 m astern from the junction node; hold 10 s ONLY if pull-back actually succeeds!
+            v.backRemainingM = Math.min(18, prevProgress);
+            v.backedThisCycle = 0;
+            v.yieldSeconds = 0;
+          }
+        }
+        blockedTransition = true;
+        break;
+      }
+      if (this.isSingleDir(nextDe.edge) && !this.acquireRioLock(v, nextDe)) {
+        this.releaseJunction(v);
+        v.edgeProgressM = 0;
+        nextProgress = 0;
+        v.state = 'waiting-rio';
+        v.waitSeconds = 0;
+        this.placeAtWaitingPocket(v);
+        blockedTransition = true;
+        break;
+      }
+      nextProgress = rem;
+    }
+
+    if (blockedTransition) return;
+
+    // Compute candidate world pose and yield cleanly to stand-on vessels at crossings
+    if (v.routeIndex < v.route.length) {
+      const curDe = v.route[v.routeIndex];
+      let pose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
+      const maxStep = Math.max(0, spec.maxSpeedMs * dt - 1e-5);
+      let stepDist = Math.hypot(pose.x - prevX, pose.y - prevY);
+      // F37: Keep EVERY underway step strictly <= spec.maxSpeedMs * dt (zero 5 mm slop)!
+      // 1. On a sharp curved bend within the same edge, clamp `nextProgress` via binary search.
+      if (v.routeIndex === prevRouteIdx && stepDist > maxStep) {
+        const p0 = this.net.sampleDirected(curDe, prevProgress, this.starboardOf(curDe));
+        if (Math.hypot(p0.x - prevX, p0.y - prevY) <= maxStep - 1e-5) {
+          let lo = prevProgress;
+          let hi = nextProgress;
+          for (let it = 0; it < 14; it += 1) {
+            const mid = (lo + hi) * 0.5;
+            const pm = this.net.sampleDirected(curDe, mid, this.starboardOf(curDe));
+            if (Math.hypot(pm.x - prevX, pm.y - prevY) <= maxStep - 1e-5) lo = mid;
+            else hi = mid;
+          }
+          nextProgress = lo;
+          pose = this.net.sampleDirected(curDe, nextProgress, this.starboardOf(curDe));
+          stepDist = Math.hypot(pose.x - prevX, pose.y - prevY);
+        }
+      }
+      // 2. Across an edge-to-edge junction lane offset (e.g. wide-canal T-junction e65 -> e37, 15.4 m apart),
+      //    glide smoothly across the junction using `stepMergeOntoLane` instead of jumping in 1 tick (F37)!
+      if (stepDist > maxStep) {
+        const wps: { x: number; y: number; heading: number }[] = [];
+        const chordClear = (() => {
+          const steps = Math.max(2, Math.ceil(stepDist / 3.0));
+          for (let k = 1; k <= steps; k += 1) {
+            const t = k / steps;
+            const cx = prevX + (pose.x - prevX) * t;
+            const cy = prevY + (pose.y - prevY) * t;
+            const ch = this.interpObbHeading(v.heading, pose.heading, t);
+            if (
+              !this.isHullInOpenWater(cx, cy, ch, spec.lengthM, spec.beamM, 0.2) ||
+              !this.isHullClearOfBridges(cx, cy, ch, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
+            ) {
+              return false;
+            }
+          }
+          return true;
+        })();
+        if (!chordClear) {
+          const cn = this.net.nodes[curDe.from];
+          if (cn && Math.hypot(cn.x - prevX, cn.y - prevY) > 2 && Math.hypot(cn.x - pose.x, cn.y - pose.y) > 2) {
+            wps.push({ x: cn.x, y: cn.y, heading: pose.heading });
+          }
+        }
+        wps.push(pose);
+        if (this.canStartMerge(v, wps[0], dt, tide.lagoonLevelM)) {
+          if (v.routeIndex > prevRouteIdx) {
+            for (let ri = prevRouteIdx + 1; ri <= v.routeIndex; ri += 1) {
+              this.auditEdgeEntry(v, v.route[ri], tide);
+            }
+          }
+          v.yieldingTo = -1;
+          v.yieldSeconds = 0;
+          v.edgeProgressM = nextProgress;
+          this.launchOntoLane(v, pose, dt, wps, nextProgress);
+          this.tickPlannedGroundSpd[vi] = -1;
+          this.stepMergeOntoLane(v, dt, tide);
+          if (Math.hypot(v.x - prevX, v.y - prevY) < 0.05 * dt) {
+            v.stallSeconds += dt;
+            if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
+            if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
+          } else {
+            v.stallSeconds = 0;
+          }
+          return;
+        }
+        // Blocked on first junction-crossing glide step: roll back cleanly just like a normal yield
+        if (v.heldRioEdge !== prevHeldRio) {
+          this.releaseRioLock(v);
+          if (prevHeldRio !== -1 && prevRouteIdx < v.route.length) {
+            this.acquireRioLock(v, v.route[prevRouteIdx]);
+          }
+        }
+        v.routeIndex = prevRouteIdx;
+        v.edgeProgressM = prevProgress;
+        v.nodeId = prevNode;
+        v.waterSpeedMs = 0;
+        v.groundSpeedMs = 0;
+        v.yieldSeconds += dt;
+        v.stallSeconds += dt;
+        if (v.yieldSeconds > this.maxYieldSeconds) this.maxYieldSeconds = v.yieldSeconds;
+        if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
+        if (v.yieldSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.yieldSeconds;
+        if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
+        return;
+      }
+      const dh = angleDiff(pose.heading, v.heading);
+      let candHeading = v.heading + dh * Math.min(1, dt * 8.0);
+      let blockerId = this.findYieldBlocker(v, pose.x, pose.y, candHeading);
+      if (blockerId !== -1 && Math.abs(dh) > 0.35) {
+        // If a large single-tick heading swing (e.g. exiting an astern berth merge) sweeps into an adjacent
+        // moored craft, glide forward at a smaller turn step or steady heading until clear to swing (R20).
+        for (const sh of [v.heading + clamp(dh, -0.7 * dt, 0.7 * dt), v.heading]) {
+          if (
+            this.findYieldBlocker(v, pose.x, pose.y, sh) === -1 &&
+            this.isHullInOpenWater(pose.x, pose.y, sh, spec.lengthM, spec.beamM, 0.08) &&
+            this.isHullClearOfBridges(pose.x, pose.y, sh, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
+          ) {
+            candHeading = sh;
+            blockerId = -1;
+            break;
+          }
+        }
+      }
+      if (blockerId !== -1 && curDe.edge.width >= 22) {
+        // On wide two-way canals (e.g. Grand Canal edge 20 beside a moored vaporetto pier), pass smoothly
+        // toward mid-channel around a stationary docked vessel instead of backing up and deadlocking (R20).
+        const blkDocked = this.vesselById.get(blockerId);
+        if (blkDocked && blkDocked.state === 'docked') {
+          const baseLat = this.starboardOf(curDe);
+          for (const latAlt of [Math.max(0, baseLat - 3.5), 0, -2.5]) {
+            const altPose = this.net.sampleDirected(curDe, nextProgress, latAlt);
+            const altDist = Math.hypot(altPose.x - prevX, altPose.y - prevY);
+            if (altDist > maxStep - 1e-5) continue;
+            const altDh = angleDiff(altPose.heading, v.heading);
+            const altH = v.heading + altDh * Math.min(1, dt * 8.0);
+            if (
+              this.findYieldBlocker(v, altPose.x, altPose.y, altH) === -1 &&
+              this.isHullInOpenWater(altPose.x, altPose.y, altH, spec.lengthM, spec.beamM, 0.12) &&
+              this.isHullClearOfBridges(altPose.x, altPose.y, altH, spec.lengthM, spec.beamM, spec.airDraftM, tide.lagoonLevelM)
+            ) {
+              pose = altPose;
+              candHeading = altH;
+              blockerId = -1;
+              break;
+            }
+          }
+        }
+      }
+      if (blockerId !== -1) {
+        v.yieldingTo = blockerId;
+        v.yieldSeconds += dt;
+        if (v.yieldSeconds > this.maxYieldSeconds) this.maxYieldSeconds = v.yieldSeconds;
+        if (v.yieldSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.yieldSeconds;
+        // Roll back edge transition AND rio lock atomically if transition was rejected by yield check
+        if (v.heldRioEdge !== prevHeldRio) {
+          this.releaseRioLock(v);
+          if (prevHeldRio !== -1 && prevRouteIdx < v.route.length) {
+            this.acquireRioLock(v, v.route[prevRouteIdx]);
+          }
+        }
+        v.routeIndex = prevRouteIdx;
+        v.edgeProgressM = prevProgress;
+        v.nodeId = prevNode;
+        v.waterSpeedMs = 0;
+        v.groundSpeedMs = 0;
+
+        // Real maritime "macchine indietro" (atomic chain-astern) if mutually locked at a crossing!
+        // Give-way vessel backs out first and holds clear for 6 s so stand-on vessel sails through without pinwheel oscillation!
+        const blocker = this.vesselById.get(blockerId);
+        if (
+          blocker &&
+          blocker.state === 'idle' &&
+          blocker.kind === 'waterTaxi' &&
+          blocker.bookedPersonId === null &&
+          blocker.idleGlideTarget === null
+        ) {
+          this.evictIdleTaxiFromLane(blocker, tide.lagoonLevelM, curDe.edgeId);
+        } else if (
+          blocker &&
+          (blocker.state === 'waiting-rio' ||
+            blocker.state === 'waiting-berth' ||
+            (blocker.state === 'docked' && blocker.kind !== 'vaporetto')) &&
+          v.yieldSeconds >= 3 &&
+          (blocker.idleGlideTarget === null || v.yieldSeconds % 5 === 4)
+        ) {
+          // Smoothly glide/retarget a waiting/docked craft clear of an oncoming underway vessel at <= maxSpeedMs (F31, F37)
+          if (blocker.state === 'docked' && blocker.dwellRemainingS > 0) blocker.dwellRemainingS = 0;
+          this.startBerthGlide(blocker, tide.lagoonLevelM);
+        }
+        const blockerClearing = blocker ? blocker.yieldHoldS > 0 || blocker.backRemainingM > 0 : false;
+        const mutualLock = blocker && (blocker.yieldingTo === v.id || blocker.yieldSeconds >= 3 || v.yieldSeconds >= 4);
+        const standOn = blocker ? hasRightOfWay(v, blocker) : false;
+        const shouldBack =
+          blocker &&
+          !blockerClearing &&
+          mutualLock &&
+          ((!standOn && v.yieldSeconds >= 3) || v.yieldSeconds >= 8) &&
+          prevProgress >= 4.0;
+        // Polite "macchine indietro" when `v` cannot clear because a cross-edge non-holder `blocker` is stalled
+        // outside a junction box blocking `v`'s exit (`v.heldJunctionZone !== -1` OR `prevProgress < 4.0`),
+        // rate-limited to once per 15 s so `blocker` can NEVER be frozen in a back-astern loop (F31)!
+        const blockerDe = blocker && blocker.routeIndex < blocker.route.length ? blocker.route[blocker.routeIndex] : null;
+        const crossEdge = blockerDe === null || blockerDe.edgeId !== curDe.edgeId;
+        const holderBlockedByWaiter =
+          v.heldJunctionZone !== -1 &&
+          blocker !== undefined &&
+          blocker.state === 'underway' &&
+          !blocker.mergingOntoLane &&
+          blocker.heldJunctionZone === -1 &&
+          blocker.stallSeconds >= 6 &&
+          blocker.edgeProgressM >= 4.0 &&
+          crossEdge &&
+          v.yieldSeconds < 16;
+        const politeBackBlocker =
+          blocker &&
+          blocker.state === 'underway' &&
+          !blocker.mergingOntoLane &&
+          !blockerClearing &&
+          crossEdge &&
+          (prevProgress < 4.0 || holderBlockedByWaiter) &&
+          blocker.edgeProgressM >= 4.0 &&
+          blocker.stallSeconds >= 6 &&
+          blocker.heldJunctionZone === -1 &&
+          v.yieldSeconds >= 6 &&
+          v.yieldSeconds % 15 === 6;
+        if (politeBackBlocker) {
+          blocker.backRemainingM = Math.min(18, blocker.edgeProgressM);
+          blocker.backedThisCycle = 0;
+          blocker.yieldSeconds = 0;
+        } else if (
+          v.heldRioEdge !== -1 &&
+          blocker &&
+          (blocker.state === 'docked' || blocker.state === 'waiting-rio') &&
+          blocker.kind !== 'vaporetto' &&
+          v.stallSeconds >= 25 &&
+          this.reverseStalledRioConvoy(v, curDe, this.nodeZone[curDe.to], tide.lagoonLevelM, true)
+        ) {
+          // Reversed cleanly in place onto `revDe` to release `curDe`'s rio lock for the parked junction craft (R19)!
+        } else if (shouldBack && !holderBlockedByWaiter) {
+          if (
+            v.heldRioEdge !== -1 &&
+            blocker &&
+            (blocker.state === 'docked' || blocker.state === 'waiting-rio') &&
+            blocker.kind !== 'vaporetto'
+          ) {
+            // Do not yo-yo 18 m back-and-forth against a parked craft on a narrow rio; let stallSeconds reach 25 s and reverse cleanly!
+          } else {
+            v.backRemainingM = Math.min(18, prevProgress);
+            v.backedThisCycle = 0;
+            v.yieldSeconds = 0;
+          }
+        }
+      } else {
+        if (v.routeIndex > prevRouteIdx) {
+          for (let ri = prevRouteIdx + 1; ri <= v.routeIndex; ri += 1) {
+            this.auditEdgeEntry(v, v.route[ri], tide);
+          }
+        }
+        v.yieldingTo = -1;
+        v.yieldSeconds = 0;
+        v.edgeProgressM = nextProgress;
+        v.x = pose.x;
+        v.y = pose.y;
+        v.heading = candHeading;
+        v.rollRad += clamp(dh * 0.18, -0.08, 0.08);
+      }
+      // F31: Track underway stall timer whenever a vessel makes < 0.05 m/s progress (catches hidden same-lane jams!)
+      if (Math.hypot(v.x - prevX, v.y - prevY) < 0.05 * dt) {
+        v.stallSeconds += dt;
+        if (v.stallSeconds > this.maxStallSeconds) this.maxStallSeconds = v.stallSeconds;
+        if (v.stallSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.stallSeconds;
+      } else {
+        v.stallSeconds = 0;
+      }
+    } else {
+      // Reached destination node: hold locks & smoothly execute underway final docking pull-in into off-fairway berth!
+      v.stallSeconds = 0;
+      const berthInfo = this.berthForVessel(v);
+      if (berthInfo && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
+        this.releaseRioLock(v);
+        // Hold clear in off-fairway waiting pocket without jumping into an already-occupied spot
+        v.route = [de];
+        v.routeIndex = 0;
+        v.edgeProgressM = Math.max(0, de.edge.length - 1);
+        this.enterWaitingBerth(v, berthInfo.key);
+      } else {
+        v.edgeProgressM = 0;
+        this.tickPlannedGroundSpd[vi] = -1;
+        this.beginDockingApproach(v, secondsOfDay, tide.lagoonLevelM);
+      }
+    }
   }
 
   /** Build verified 10 Hz kinematic trajectory plans after people.beginSecond() finishes mutating hails/bookings,

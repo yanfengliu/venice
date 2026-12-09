@@ -1,6 +1,7 @@
 // Start-up equivalence. The start-up speed work (street path search, pontoon placement, lane sampling, the berth,
-// rail and shore-distance indexes) must not change a single simulation result, so this file pins the results of the
-// simulation as it was before that work and checks every index against the plain scan it replaced.
+// rail, shore-distance and terrain indexes, the open-water hull shortcut) must not change a single simulation
+// result, so this file pins the results of the simulation as it was before that work and checks every index
+// against the plain scan it replaced.
 //
 // How the pinned values were derived: from the unmodified simulation at commit 107b3ce (the parent of the start-up
 // work), by running the app's own start sequence (src/app/main.ts, createSimAt) for each seed, clock and weather:
@@ -25,7 +26,9 @@ import { resolvePontoons, vaporettoHullPontoonDistance, vaporettoHullPontoonGapE
 import { clamp } from '../src/sim/behaviour/geometry.ts';
 import { DEFERRED_PATH, WalkNet } from '../src/sim/city/walk-net.ts';
 import { CONFIG } from '../src/sim/config.ts';
+import { hullsOverlap } from '../src/sim/marine/marine.ts';
 import { CanalNet, type DirectedEdge } from '../src/sim/marine/net.ts';
+import { specFor } from '../src/sim/marine/physics.ts';
 import { Rng } from '../src/sim/rng.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
@@ -497,5 +500,196 @@ describe('each start-up index gives the answer of the plain computation it repla
     }
     expect(fouled).toBeGreaterThan(500);
     expect(bad).toBe(0);
+  });
+
+  it('answers the open-water hull test exactly as the point-by-point scan did, and reads the same terrain lists', () => {
+    const sim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - WARM_S, weather: 'clear', moseMode: 'auto' });
+    type Pole = { x: number; y: number; r: number };
+    type Pontoon = { x: number; y: number; heading: number; lengthM: number; widthM: number };
+    const marine = sim.marine as unknown as {
+      hasTerrainIndex: boolean;
+      pontoons: readonly Pontoon[];
+      pontoonGrid: Map<number, Pontoon[]>;
+      poleGrid: Map<number, Pole[]>;
+      poles: Pole[];
+      buildingGrid: Map<number, unknown[]>;
+      islandGrid: Map<number, unknown[]>;
+      cutoutGrid: Map<number, unknown[]>;
+      allBerthSlots: { x: number; y: number }[];
+      terrainCell: (gx: number, gy: number) => Record<'buildings' | 'islands' | 'cutouts' | 'pontoons' | 'poles', unknown> | null;
+      isPointInOpenWater: (x: number, y: number, pad: number) => boolean;
+      isHullInOpenWater: (x: number, y: number, h: number, len: number, beam: number, pad?: number) => boolean;
+    };
+    expect(marine.hasTerrainIndex).toBe(true);
+
+    // The cell table hands out the very lists the 80 m grids hold, for every cell it covers; outside it says so.
+    const grids = [
+      ['buildings', marine.buildingGrid],
+      ['islands', marine.islandGrid],
+      ['cutouts', marine.cutoutGrid],
+      ['pontoons', marine.pontoonGrid],
+      ['poles', marine.poleGrid],
+    ] as const;
+    let covered = 0;
+    let filled = 0;
+    for (let gx = -60; gx <= 60; gx += 1) {
+      for (let gy = -50; gy <= 50; gy += 1) {
+        const cell = marine.terrainCell(gx, gy);
+        if (cell === null) continue;
+        covered += 1;
+        const key = ((gx + 4096) << 13) | (gy + 4096);
+        for (const [field, grid] of grids) {
+          expect(cell[field]).toBe(grid.get(key));
+          if (cell[field] !== undefined) filled += 1;
+        }
+      }
+    }
+    expect(covered).toBe(96 * 80);
+    expect(filled).toBeGreaterThan(1000);
+    // Every list of every grid is reachable through the table: no part of Venice lies outside it.
+    for (const [, grid] of grids) {
+      for (const key of grid.keys()) {
+        expect(marine.terrainCell((key >> 13) - 4096, (key & 8191) - 4096)).not.toBeNull();
+      }
+    }
+    expect(marine.terrainCell(NaN, 0)).toBeNull();
+    expect(marine.terrainCell(0, Infinity)).toBeNull();
+
+    // The hull test as it was at commit 107b3ce: pontoons, mooring poles, the four corners, then every sample point.
+    const reference = (x: number, y: number, heading: number, lengthM: number, beamM: number, bldgPad = 0.45): boolean => {
+      const pontoonPad = Math.max(0.25, bldgPad);
+      const gKey = ((Math.floor(x / 80) + 4096) << 13) | (Math.floor(y / 80) + 4096);
+      const pList = marine.pontoonGrid.get(gKey);
+      if (pList) {
+        for (let i = 0; i < pList.length; i += 1) {
+          const p = pList[i];
+          if (Math.abs(x - p.x) > 30 || Math.abs(y - p.y) > 30) continue;
+          if (hullsOverlap(x, y, heading, lengthM, beamM, p.x, p.y, p.heading, p.lengthM, p.widthM, pontoonPad)) return false;
+        }
+      }
+      const reachP = lengthM * 0.5 + beamM * 0.5 + 2.0;
+      const plList = reachP <= 24 ? marine.poleGrid.get(gKey) : marine.poles;
+      if (plList && plList.length > 0) {
+        const cP = Math.cos(heading);
+        const sP = Math.sin(heading);
+        const hlP = lengthM * 0.5 + 0.2;
+        const hbP = beamM * 0.5 + 0.2;
+        for (let i = 0; i < plList.length; i += 1) {
+          const pl = plList[i];
+          const dx = pl.x - x;
+          const dy = pl.y - y;
+          if (Math.abs(dx) > reachP || Math.abs(dy) > reachP) continue;
+          const lx = dx * cP + dy * sP;
+          const ly = -dx * sP + dy * cP;
+          const cx = clamp(lx, -hlP, hlP);
+          const cy = clamp(ly, -hbP, hbP);
+          const rTot = pl.r + 0.25;
+          if ((lx - cx) * (lx - cx) + (ly - cy) * (ly - cy) < rTot * rTot) return false;
+        }
+      }
+      const hl = lengthM * 0.5 + 0.15;
+      const hb = beamM * 0.5 + 0.15;
+      const c = Math.cos(heading);
+      const s = Math.sin(heading);
+      const effPad = Math.max(bldgPad, 0.45);
+      if (
+        !marine.isPointInOpenWater(x + c * hl - s * hb, y + s * hl + c * hb, effPad) ||
+        !marine.isPointInOpenWater(x + c * hl + s * hb, y + s * hl - c * hb, effPad) ||
+        !marine.isPointInOpenWater(x - c * hl - s * hb, y - s * hl + c * hb, effPad) ||
+        !marine.isPointInOpenWater(x - c * hl + s * hb, y - s * hl - c * hb, effPad)
+      ) {
+        return false;
+      }
+      const lSteps = Math.max(6, Math.ceil((hl * 2) / 1.6));
+      for (let li = 0; li <= lSteps; li += 1) {
+        const fl = -hl + (li / lSteps) * (hl * 2);
+        for (const fb of [-hb, -hb * 0.5, 0, hb * 0.5, hb]) {
+          if (!marine.isPointInOpenWater(x + c * fl - s * fb, y + s * fl + c * fb, effPad)) return false;
+        }
+      }
+      return true;
+    };
+    const rng = new Rng(29);
+    const hulls: [number, number][] = [[23.8, 4.2], [14.5, 3.4], [11.5, 1.7], [10.8, 1.4], [9.6, 2.5], [60, 12], [3, 1], [0, 0]];
+    const pads = [0.45, 0.45, 0.35, 0.2, 0.9, 1.0, 1.0000001, 1.5, 0, -1];
+    const nodes = layout.canals.nodes;
+    let bad = 0;
+    let wet = 0;
+    let dry = 0;
+    for (let i = 0; i < 40_000; i += 1) {
+      let x: number;
+      let y: number;
+      const mode = i % 8;
+      if (mode <= 3) {
+        // On and around canal water.
+        const nd = nodes[rng.int(0, nodes.length - 1)];
+        const spread = [6, 25, 80, 250][mode];
+        x = nd.x + rng.range(-spread, spread);
+        y = nd.y + rng.range(-spread, spread);
+      } else if (mode === 4) {
+        const slot = marine.allBerthSlots[rng.int(0, marine.allBerthSlots.length - 1)];
+        x = slot.x + rng.range(-8, 8);
+        y = slot.y + rng.range(-8, 8);
+      } else if (mode === 5) {
+        const p = marine.pontoons[rng.int(0, marine.pontoons.length - 1)];
+        x = p.x + rng.range(-35, 35);
+        y = p.y + rng.range(-35, 35);
+      } else if (mode === 6) {
+        // Along the rim of the 4 m water grid (x from -2,600 to 2,800, y from -1,800 to 1,900).
+        const side = rng.int(0, 3);
+        x = side === 0 ? -2600 + rng.range(-40, 40) : side === 1 ? 2800 + rng.range(-40, 40) : rng.range(-2600, 2800);
+        y = side === 2 ? -1800 + rng.range(-40, 40) : side === 3 ? 1900 + rng.range(-40, 40) : rng.range(-1800, 1900);
+      } else {
+        x = rng.range(-3200, 3400);
+        y = rng.range(-2400, 2500);
+      }
+      const heading = rng.chance(0.2) ? rng.int(-4, 4) * (Math.PI / 4) : rng.range(-6, 6);
+      const [len, beam] = hulls[rng.int(0, hulls.length - 1)];
+      const pad = pads[rng.int(0, pads.length - 1)];
+      const want = reference(x, y, heading, len, beam, pad);
+      if (want) wet += 1;
+      else dry += 1;
+      if (marine.isHullInOpenWater(x, y, heading, len, beam, pad) !== want) bad += 1;
+    }
+    // The default pad, values that are not numbers, and sizes below zero (a hull of unbounded length never returns
+    // from either version).
+    const n0 = nodes[0];
+    const edgeCases: [number, number, number, number, number, number?][] = [
+      [n0.x, n0.y, 0, 23.8, 4.2], [NaN, n0.y, 0, 23.8, 4.2, 0.45], [n0.x, NaN, 0, 23.8, 4.2, 0.45], [n0.x, n0.y, NaN, 23.8, 4.2, 0.45],
+      [n0.x, n0.y, Infinity, 23.8, 4.2, 0.45], [Infinity, n0.y, 0, 23.8, 4.2, 0.45], [n0.x, -Infinity, 0, 23.8, 4.2, 0.45],
+      [n0.x, n0.y, 0, NaN, 4.2, 0.45], [n0.x, n0.y, 0, 23.8, NaN, 0.45], [n0.x, n0.y, 0, 23.8, 4.2, NaN],
+      [n0.x, n0.y, 0.3, -23.8, 4.2, 0.45], [n0.x, n0.y, 0.3, 23.8, -4.2, 0.45], [n0.x, n0.y, 0.3, -23.8, -4.2, 0.45],
+      [n0.x, n0.y, 0.3, -0.2, -0.2, 0.45], [n0.x, n0.y, 0.3, -0.4, 0.1, 0.45], [n0.x, n0.y, 0.3, 5000, 4.2, 0.45],
+      [n0.x, n0.y, 0.3, 23.8, 4.2, Infinity], [n0.x, n0.y, 0.3, 23.8, 4.2, -Infinity],
+      [-2600, -1800, 0, 4, 2, 0.45], [2800, 1900, 0, 4, 2, 0.45], [2799.999, 1899.999, 0, 0, 0, 0.45], [-2600, 0, Math.PI / 2, 10, 2, 0.45],
+    ];
+    for (const [x, y, heading, len, beam, pad] of edgeCases) {
+      if (marine.isHullInOpenWater(x, y, heading, len, beam, pad) !== reference(x, y, heading, len, beam, pad)) bad += 1;
+    }
+    expect(wet).toBeGreaterThan(5000);
+    expect(dry).toBeGreaterThan(5000);
+    expect(bad).toBe(0);
+  });
+
+  it('gives every vessel class its own numbers in one record layout, and every vessel the same fields', () => {
+    // `specFor` hands out copies of the class records in one layout: the copies must hold the configured numbers.
+    const kinds = Object.keys(CONFIG.marine.classes) as (keyof typeof CONFIG.marine.classes)[];
+    expect(kinds.length).toBe(7);
+    const fields = ['lengthM', 'beamM', 'airDraftM', 'massKg', 'maxSpeedMs', 'accelMs2', 'wakeFactor'] as const;
+    for (const kind of kinds) {
+      const spec = specFor(kind);
+      expect(Object.keys(spec)).toEqual([...fields]);
+      for (const field of fields) expect(same(spec[field], CONFIG.marine.classes[kind][field])).toBe(true);
+    }
+    // One list of fields in one order for all vessels, at birth and after an hour of cargo runs and line service
+    // (a field added to only some vessels would give those a layout of their own again).
+    const sim = new Sim(layout, { seed: 7, startTime: 11.5 * 3600 - WARM_S, weather: 'clear', moseMode: 'auto' });
+    const fieldLists = (): Set<string> => new Set(sim.marine.vessels.map((v) => Object.keys(v).join(',')));
+    expect(fieldLists().size).toBe(1);
+    sim.warmUp(3600);
+    expect(new Set(sim.marine.vessels.map((v) => v.kind)).size).toBe(7);
+    expect(sim.marine.vessels.some((v) => v.cargoCommodity !== undefined)).toBe(true);
+    expect(sim.marine.vessels.some((v) => v.line !== undefined)).toBe(true);
+    expect(fieldLists().size).toBe(1);
   });
 });
