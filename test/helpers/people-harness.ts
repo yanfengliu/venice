@@ -7,7 +7,7 @@ import { createHash, type Hash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as THREE from 'three';
-import { PeopleLayer, type CrowdView } from '../../src/render/dynamic/people-layer.ts';
+import { CameraCrowdView, PeopleLayer, type CrowdView } from '../../src/render/dynamic/people-layer.ts';
 import { decodeModel, type Model, type ModelInfo } from '../../src/render/models/library.ts';
 import { buildHumanoidMotionAtlas, type HumanoidMotionAtlas } from '../../src/render/models/motions.ts';
 import type { Layout } from '../../src/shared/layout.ts';
@@ -54,11 +54,9 @@ export function frustumOf(camera: THREE.PerspectiveCamera): THREE.Frustum {
   return new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
 }
 
-/** The `CrowdView` a camera gives: its six frustum planes (three.js normals already point inward) and its position. */
+/** The `CrowdView` a camera gives, made the way the app makes it (src/app/main.ts): its six frustum planes and its position. */
 export function crowdViewFrom(camera: THREE.PerspectiveCamera, detailDistance: number): CrowdView {
-  const planes: number[] = [];
-  for (const pl of frustumOf(camera).planes) planes.push(pl.normal.x, pl.normal.y, pl.normal.z, pl.constant);
-  return { planes, camX: camera.position.x, camY: camera.position.y, camZ: camera.position.z, detailDistance };
+  return new CameraCrowdView(detailDistance).read(camera);
 }
 
 /** A view that culls nothing and keeps everyone on the full pose: it must change nothing at all. */

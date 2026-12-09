@@ -5,7 +5,14 @@
 
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { crowdGroundElevation, crowdGroundElevationIsIndexed, PeopleLayer, type CrowdView } from '../src/render/dynamic/people-layer.ts';
+import {
+  CameraCrowdView,
+  CROWD_DETAIL_DISTANCE_M,
+  crowdGroundElevation,
+  crowdGroundElevationIsIndexed,
+  PeopleLayer,
+  type CrowdView,
+} from '../src/render/dynamic/people-layer.ts';
 import { elevationAt } from '../src/shared/sestieri.ts';
 import { CONFIG } from '../src/sim/config.ts';
 import type { Person } from '../src/sim/people/people.ts';
@@ -308,6 +315,69 @@ describe('PeopleLayer with a camera view', async () => {
       if (a[slot.index * 16 + 12] === b[ref.index * 16 + 12] && a[slot.index * 16 + 14] === b[ref.index * 16 + 14]) same += 1;
     }
     expect(same / slotsV.size, 'share of people standing exactly where the layer with no view has them').toBeGreaterThan(0.98);
+  });
+});
+
+describe('the camera view the app gives the crowd', () => {
+  it('holds the planes and the position of the camera as it stands now', () => {
+    // The rule it is checked against: a point is in view exactly when the camera projects it into the unit cube.
+    // The projection is done through a second camera given the same pose, so a view read from stale matrices
+    // cannot agree with it.
+    const camera = new THREE.PerspectiveCamera(42, 2560 / 1440, 3.0, 20_000);
+    const ref = new THREE.PerspectiveCamera();
+    const view = new CameraCrowdView();
+    expect(view.detailDistance).toBe(CROWD_DETAIL_DISTANCE_M);
+    expect(new CameraCrowdView(120).detailDistance).toBe(120);
+    let seed = 20261209;
+    const next = (): number => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed / 4294967296;
+    };
+    const point = new THREE.Vector3();
+    const ndc = new THREE.Vector3();
+    let inside = 0;
+    let outside = 0;
+    for (let pose = 0; pose < 60; pose += 1) {
+      // Moved the way the app's controller moves it: position and orientation set, matrices left for the reader
+      const tx = -400 + next() * 800;
+      const tz = -400 + next() * 800;
+      camera.position.set(tx - 1200 + next() * 2400, 12 + next() * 1400, tz - 1200 + next() * 2400);
+      camera.lookAt(tx, 2, tz);
+      if (pose % 3 === 1) {
+        camera.aspect = pose % 2 === 0 ? 1470 / 956 : 2560 / 1440;
+        camera.fov = 30 + next() * 30;
+        camera.updateProjectionMatrix();
+      }
+      expect(view.read(camera)).toBe(view);
+      expect([view.camX, view.camY, view.camZ]).toEqual([camera.position.x, camera.position.y, camera.position.z]);
+      ref.copy(camera);
+      ref.updateMatrixWorld(true);
+      for (let k = 0; k < 500; k += 1) {
+        const wide = k % 2 === 0 ? 4000 : 500;
+        point.set(tx - wide / 2 + next() * wide, next() * 60, tz - wide / 2 + next() * wide);
+        let least = Infinity;
+        for (let i = 0; i < 24; i += 4) {
+          least = Math.min(least, view.planes[i] * point.x + view.planes[i + 1] * point.y + view.planes[i + 2] * point.z + view.planes[i + 3]);
+        }
+        ndc.copy(point).project(ref);
+        const worst = Math.max(Math.abs(ndc.x), Math.abs(ndc.y), Math.abs(ndc.z));
+        if (Math.abs(worst - 1) < 1e-4 || Math.abs(least) < 0.05) continue;
+        if (least > 0 !== worst < 1) throw new Error(`pose ${pose}: point (${point.x}, ${point.y}, ${point.z}) is ${worst < 1 ? 'in' : 'out of'} the camera's view but ${least} m inside the planes`);
+        if (worst < 1) inside += 1;
+        else outside += 1;
+      }
+    }
+    expect(inside).toBeGreaterThan(2000);
+    expect(outside).toBeGreaterThan(2000);
+    // A camera carried by something else is read where it really is
+    const carrier = new THREE.Group();
+    carrier.position.set(100, 5, -40);
+    carrier.add(camera);
+    carrier.updateMatrixWorld(true);
+    view.read(camera);
+    expect(view.camX).toBeCloseTo(camera.position.x + 100, 9);
+    expect(view.camY).toBeCloseTo(camera.position.y + 5, 9);
+    expect(view.camZ).toBeCloseTo(camera.position.z - 40, 9);
   });
 });
 

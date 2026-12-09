@@ -652,6 +652,45 @@ export interface CrowdView {
   readonly detailDistance: number;
 }
 
+/** People farther than this from the camera are drawn on the far pose (metres). Through the app's 42-degree lens a
+ *  person this far away stands about nine pixels tall on a 1440-pixel-high window: too small to show the length of
+ *  a stride, the clearance from a parapet or the fit of a shadow to the ground. */
+export const CROWD_DETAIL_DISTANCE_M = 350;
+
+/** The `CrowdView` of a three.js camera, refilled every frame without allocating. */
+export class CameraCrowdView implements CrowdView {
+  readonly planes = new Float64Array(24);
+  camX = 0;
+  camY = 0;
+  camZ = 0;
+  detailDistance: number;
+  private readonly frustum = new THREE.Frustum();
+  private readonly viewProjection = new THREE.Matrix4();
+
+  constructor(detailDistance: number = CROWD_DETAIL_DISTANCE_M) {
+    this.detailDistance = detailDistance;
+  }
+
+  /** Reads the camera where it stands now. Call it once the camera has moved for the frame, before `PeopleLayer.update`. */
+  read(camera: THREE.PerspectiveCamera): this {
+    camera.updateMatrixWorld();
+    this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.viewProjection);
+    for (let i = 0; i < 6; i += 1) {
+      const plane = this.frustum.planes[i];
+      this.planes[i * 4] = plane.normal.x;
+      this.planes[i * 4 + 1] = plane.normal.y;
+      this.planes[i * 4 + 2] = plane.normal.z;
+      this.planes[i * 4 + 3] = plane.constant;
+    }
+    const m = camera.matrixWorld.elements;
+    this.camX = m[12];
+    this.camY = m[13];
+    this.camZ = m[14];
+    return this;
+  }
+}
+
 export class PeopleLayer {
   readonly group = new THREE.Group();
   readonly crowdMeshes: THREE.InstancedMesh[] = [];
