@@ -27,7 +27,7 @@ import { CONFIG } from '../config.ts';
 import type { Rng } from '../rng.ts';
 import type { TideSim } from '../water/tide.ts';
 import { CanalNet, type DirectedEdge } from './net.ts';
-import { specFor, stepHydrodynamics, waveAttitude, type VesselClass } from './physics.ts';
+import { specFor, stepHydrodynamics, wakeEnergyFor, wakeIntensityFor, waveAttitude, type VesselClass } from './physics.ts';
 
 const HASH_F64 = new Float64Array(1);
 const HASH_U32 = new Uint32Array(HASH_F64.buffer);
@@ -5910,7 +5910,7 @@ export class MarineSim {
       v.heading = chosen.h;
       v.groundSpeedMs = moved / Math.max(0.01, dt);
       v.waterSpeedMs = Math.min(spec.maxSpeedMs, v.groundSpeedMs);
-      v.wakeIntensity = clamp(spec.wakeFactor * Math.max(0, v.waterSpeedMs - 0.6) ** 2 * 0.15, 0, 1);
+      v.wakeIntensity = wakeIntensityFor(v.kind, v.waterSpeedMs);
       v.yieldingTo = -1;
       v.yieldSeconds = 0;
       v.stallSeconds = 0;
@@ -6180,7 +6180,7 @@ export class MarineSim {
       v.heading = chosen.h;
       v.groundSpeedMs = moved / Math.max(0.01, dt);
       v.waterSpeedMs = Math.min(spec.maxSpeedMs, v.groundSpeedMs);
-      v.wakeIntensity = clamp(spec.wakeFactor * Math.max(0, v.waterSpeedMs - 0.6) ** 2 * 0.12, 0, 1);
+      v.wakeIntensity = wakeIntensityFor(v.kind, v.waterSpeedMs);
       v.yieldingTo = -1;
       v.yieldSeconds = 0;
       v.stallSeconds = 0;
@@ -6663,10 +6663,8 @@ export class MarineSim {
         this.internalWaterSpeed[i] = nextInternal;
         v.waterSpeedMs = dispWaterSpd;
         this.reportedWaterSpeed[i] = dispWaterSpd;
-        const excess = Math.max(0, dispWaterSpd - 0.6);
-        const widthFactor = 1 / Math.sqrt(Math.max(6, this.tickEdgeWidth[i]));
-        const wakeEnergy = spec.wakeFactor * excess * excess * widthFactor * dt;
-        v.wakeIntensity = clamp(wakeEnergy * 1.4, 0, 1);
+        const wakeEnergy = wakeEnergyFor(v.kind, dispWaterSpd, this.tickEdgeWidth[i], dt);
+        v.wakeIntensity = wakeIntensityFor(v.kind, dispWaterSpd);
         if (wakeEnergy > 0) {
           this.totalWakeEnergy += wakeEnergy;
           if (wakeEnergy > 0.25) {
@@ -7683,7 +7681,7 @@ export class MarineSim {
     v.heaveM = hydro.heaveM;
     v.pitchRad = hydro.pitchRad;
     v.rollRad = hydro.rollRad;
-    v.wakeIntensity = clamp(hydro.wakeEnergy * 1.4, 0, 1);
+    v.wakeIntensity = wakeIntensityFor(v.kind, hydro.waterSpeedMs);
     // Record active edge geometry & speed limit so post-movement reconciliation computes wake energy,
     // erosion, and Polizia Locale fines strictly from actual 1-tick world displacement (F45, Round 13).
     this.tickEdgeWidth[vi] = edge.width;

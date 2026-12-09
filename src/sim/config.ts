@@ -11,20 +11,42 @@ export const CONFIG = {
   daySeconds: 86_400,
 
   // ---- Water, Tide & MOSE physics ---------------------------------------------------------
+  // Every level is in metres above ZMPS (Zero Mareografico di Punta della Salute, 1897), the datum of Venice's tide
+  // gauges, forecasts and street heights: Piazza San Marco, the lowest ground in the city, lies at +0.82 m.
   tide: {
-    /** Mean baseline lagoon level above ZMPS (metres) on a spring-tide autumn day. */
-    meanLevelM: 0.34,
-    /** Principal lunar semi-diurnal M2 amplitude (m) and period (s). */
-    m2AmpM: 0.32,
-    m2PeriodS: 12.4206 * 3600,
-    /** Principal solar semi-diurnal S2 amplitude (m) and period (s). */
-    s2AmpM: 0.14,
-    s2PeriodS: 12.0 * 3600,
-    /** Luni-solar diurnal K1 amplitude (m) and period (s). */
-    k1AmpM: 0.16,
-    k1PeriodS: 23.9345 * 3600,
-    /** Phase alignment (s) so morning high tide peaks around ~09:30–10:15. */
-    phaseOffsetS: 2.5 * 3600,
+    /**
+     * Mean sea level the astronomical tide swings about (A0 of the official tables). 0.26 m is the 1999-2008 mean that
+     * Venice's official astronomical predictions used from 2010 (Cordella et al. 2011, below). The 2023 tables use
+     * 0.33 m, the 2007-2021 mean: with it the spring tides of late September 2023 reach +0.84 to +0.85 m and would wet
+     * the Piazza with no surge at all. With 0.26 m no high water of 2023 passes +0.79 m (test/tide.test.ts).
+     */
+    meanLevelM: 0.26,
+    /**
+     * The simulation's midnight in the constituents' clock: hours from 1 Jan 2023 00:00 CET to 29 Sep 2023 00:00 CEST
+     * (day of year 272, the sun's day in src/shared/sun.ts; the simulation's clock is CEST). That day is a full moon,
+     * so the first days bring spring tides, neap tides follow a week later and springs return with the new moon.
+     */
+    epochHours: 271 * 24 - 1,
+    /**
+     * The eight harmonic constituents of the astronomical tide at Punta della Salute, each adding
+     * `ampM * cos(speedDegPerH * t - phaseDeg)` with `t` in hours from 1 Jan 2023 00:00 CET. The numbers are table 3
+     * ("adattamento delle costanti armoniche ... per il 2023": the 2005-2019 constants with that year's nodal
+     * corrections) of Comune di Venezia CPSM, ISPRA and CNR-ISMAR, "Previsioni delle altezze di marea per il bacino San
+     * Marco ... Valori astronomici 2023". With A0 = 0.33 m they give that volume's September 2023 graph to 1 cm and a
+     * few minutes (test/tide.test.ts). The method, and why these eight constituents suffice in the Adriatic, are in
+     * M. Cordella, L. Zampato, F. Pastore, A. Tomasin, P. Canestrelli and M. Ferla, "Le tavole annuali di marea per
+     * Venezia", Atti dell'Istituto Veneto di Scienze, Lettere ed Arti CLXIX (2010-2011).
+     */
+    constituents: [
+      { name: 'M2', ampM: 0.228, phaseDeg: 168.0, speedDegPerH: 28.9841042 },
+      { name: 'S2', ampM: 0.136, phaseDeg: 324.9, speedDegPerH: 30.0 },
+      { name: 'N2', ampM: 0.037, phaseDeg: 254.0, speedDegPerH: 28.4397295 },
+      { name: 'K2', ampM: 0.052, phaseDeg: 126.6, speedDegPerH: 30.0821373 },
+      { name: 'K1', ampM: 0.19, phaseDeg: 84.3, speedDegPerH: 15.0410686 },
+      { name: 'O1', ampM: 0.06, phaseDeg: 298.4, speedDegPerH: 13.9430356 },
+      { name: 'P1', ampM: 0.053, phaseDeg: 98.5, speedDegPerH: 14.9589314 },
+      { name: 'S1', ampM: 0.015, phaseDeg: 268.4, speedDegPerH: 15.000002 },
+    ],
     /** Maximum meteorological surge added by Scirocco storm or Acqua Alta preset (m). */
     sciroccoSurgeM: 0.42,
     acquaAltaSurgeM: 0.62,
@@ -141,6 +163,24 @@ export const CONFIG = {
     speedFineEur: 320,
     /** Heritage foundation erosion cost (EUR per unit of excess wake energy). */
     wakeErosionCostEur: 1.4,
+    /**
+     * Wake (moto ondoso) of a hull moving through the water at speed V, by its length Froude number F = V / sqrt(g L)
+     * (src/sim/marine/physics.ts, wakeIntensityFor). The height of a ship's wake grows as (V^2 / g) (F - 0.1)^2
+     * (Kriebel & Seelig 2005, empirical model for ship-generated waves, with beta about 9 for slender hulls and
+     * the shallow-water term left out), and its length as 2 pi V^2 / g, so its steepness depends on F alone and
+     * reaches the breaking steepness of 1/7, where the V turns white, near F = 0.42, close to hull speed. The wake's
+     * strength is the square of its steepness as a share of that, ((F - 0.1) / (0.42 - 0.1))^4 capped at 1: at the
+     * Grand Canal's 1.95 m/s a vaporetto (F 0.13) and a cargo barge (F 0.16) leave nothing to see, at the Giudecca's
+     * 3.1 m/s a barge (F 0.26) leaves a faint ripple (0.07), and a water taxi at 4.3 m/s (F 0.45) a white wake.
+     */
+    wake: {
+      /** Froude number below which a hull makes no wake worth drawing (Kriebel & Seelig's 0.1). */
+      onsetFroude: 0.1,
+      /** Froude number at which the wake's waves break white: strength 1. */
+      breakingFroude: 0.42,
+      /** Rowed craft leave no wake: oars drive no propeller wash, and at rowing speed (F about 0.13) the hull's own waves are too low to see. */
+      rowedClasses: ['gondola', 'traghetto'],
+    },
   },
 
   // ---- Pedestrians & human behavior -------------------------------------------------------

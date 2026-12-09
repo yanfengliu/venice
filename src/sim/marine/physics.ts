@@ -48,6 +48,44 @@ export function specFor(kind: VesselClass): VesselSpec {
   return SPEC_BY_KIND[kind];
 }
 
+const GRAVITY_MS2 = 9.81;
+const ROWED_CLASSES: ReadonlySet<string> = new Set<string>(CONFIG.marine.wake.rowedClasses);
+/** sqrt(g L) per class: the speed at which the hull's length Froude number is 1. */
+const FROUDE_SPEED_MS: Record<VesselClass, number> = {
+  vaporetto: Math.sqrt(GRAVITY_MS2 * CONFIG.marine.classes.vaporetto.lengthM),
+  gondola: Math.sqrt(GRAVITY_MS2 * CONFIG.marine.classes.gondola.lengthM),
+  traghetto: Math.sqrt(GRAVITY_MS2 * CONFIG.marine.classes.traghetto.lengthM),
+  waterTaxi: Math.sqrt(GRAVITY_MS2 * CONFIG.marine.classes.waterTaxi.lengthM),
+  cargoBarge: Math.sqrt(GRAVITY_MS2 * CONFIG.marine.classes.cargoBarge.lengthM),
+  wasteBarge: Math.sqrt(GRAVITY_MS2 * CONFIG.marine.classes.wasteBarge.lengthM),
+  emergency: Math.sqrt(GRAVITY_MS2 * CONFIG.marine.classes.emergency.lengthM),
+};
+
+/**
+ * Strength (0..1) of the wake a hull of class `kind` leaves moving at `waterSpeedMs` through the water: 0 for rowed
+ * craft, else ((F - onset) / (breaking - onset))^4 of its length Froude number F, capped at 1 (CONFIG.marine.wake).
+ * It is what the vessel reports as `wakeIntensity` and what the water draws.
+ */
+export function wakeIntensityFor(kind: VesselClass, waterSpeedMs: number): number {
+  if (ROWED_CLASSES.has(kind)) return 0;
+  const { onsetFroude, breakingFroude } = CONFIG.marine.wake;
+  const x = (waterSpeedMs / FROUDE_SPEED_MS[kind] - onsetFroude) / (breakingFroude - onsetFroude);
+  if (!(x > 0)) return 0;
+  if (x >= 1) return 1;
+  const x2 = x * x;
+  return x2 * x2;
+}
+
+/**
+ * Wake energy (erosion units) a hull puts into a canal `widthM` wide in `dt` seconds: its class's wake factor times
+ * its wake strength and speed squared, stronger in narrow canals whose banks it reaches sooner.
+ */
+export function wakeEnergyFor(kind: VesselClass, waterSpeedMs: number, widthM: number, dt: number): number {
+  const strength = wakeIntensityFor(kind, waterSpeedMs);
+  if (strength === 0) return 0;
+  return ((SPEC_BY_KIND[kind].wakeFactor * strength * waterSpeedMs * waterSpeedMs) / Math.sqrt(Math.max(6, widthM))) * dt;
+}
+
 export interface HydroStepInput {
   kind: VesselClass;
   waterSpeedMs: number;
@@ -118,7 +156,7 @@ export function waveAttitude(
  * Advance one vessel's longitudinal hydrodynamics, wake energy and buoyancy attitude.
  * - Water-relative speed approaches targetSpeed under finite acceleration and quadratic hull drag.
  * - Tidal current along canal heading adds to ground speed (flood/ebb realistically speeds/slows craft!).
- * - Moto ondoso wake energy scales superlinearly above displacement speed and intensifies in narrow canals.
+ * - Moto ondoso wake energy follows the hull's Froude number (wakeEnergyFor) and intensifies in narrow canals.
  */
 export function stepHydrodynamics(input: HydroStepInput): HydroStepOutput {
   const spec = specFor(input.kind);
@@ -137,10 +175,8 @@ export function stepHydrodynamics(input: HydroStepInput): HydroStepOutput {
   // Never drift backwards when actively underway; docked vessels hold moored at 0
   const groundSpeedMs = desired <= 0.01 ? 0 : Math.max(0.35, waterSpeedMs + currentAlong);
 
-  // Moto ondoso (wake energy): grows quadratically above 0.6 m/s and inversely with canal width
-  const excess = Math.max(0, waterSpeedMs - 0.6);
-  const widthFactor = 1 / Math.sqrt(Math.max(6, edge.width));
-  const wakeEnergy = spec.wakeFactor * excess * excess * widthFactor * dt;
+  // Moto ondoso: wake energy by the hull's Froude number, stronger in narrow canals (wakeEnergyFor)
+  const wakeEnergy = wakeEnergyFor(input.kind, waterSpeedMs, edge.width, dt);
 
   // Municipal speed violation check (emergency launches exempt)
   const speeding = input.kind !== 'emergency' && groundSpeedMs > edge.speedLimit + 0.35;
