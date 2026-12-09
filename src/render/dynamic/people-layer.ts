@@ -117,6 +117,21 @@ interface CachedPose {
   lastZ: number;
   nearBridgeTick: boolean;
   seenTick: number;
+  /** Person id, or -1 once the entry has been pruned (so a stale per-index reference is never reused). */
+  id: number;
+  /** Set whenever the pose or its previous pose changes; the frame loop then refreshes `canInterp` and `dH`. */
+  dirty: boolean;
+  /** Whether frames between sub-steps interpolate at all (everything in the test except `alpha < 1`). */
+  canInterp: boolean;
+  /** Shortest signed turn from `prevH` to the current heading, as `lerpAngle` derives it. */
+  dH: number;
+  /** Heading whose instance-matrix cosine and sine are cached below. */
+  trigH: number;
+  trigCos: number;
+  trigSin: number;
+  /** Role the preferred crowd bucket was chosen for. */
+  role: string | null;
+  prefBucket: number;
 }
 
 const SHADOW_MULTS = [1.0, 0.72, 0.50, 0.34, 0.22, 0.12] as const;
@@ -170,6 +185,15 @@ function boundingOctagon2D(raw: readonly [number, number][]): [number, number][]
     out.pop();
   }
   return out;
+}
+
+/** The 5-knot piecewise-linear height spline of the 'surface', 'ramp' and 'curve' interpolation modes at `alpha`. */
+function zSplineAt(z0: number, k1: number, k2: number, k3: number, z4: number, alpha: number): number {
+  const segF = alpha * 4;
+  if (segF <= 1) return z0 + (k1 - z0) * segF;
+  if (segF <= 2) return k1 + (k2 - k1) * (segF - 1);
+  if (segF <= 3) return k2 + (k3 - k2) * (segF - 2);
+  return k3 + (z4 - k3) * (segF - 3);
 }
 
 function lerpAngle(a: number, b: number, t: number): number {
@@ -334,6 +358,14 @@ interface CrowdBucket {
   readonly clipAttr: THREE.InstancedBufferAttribute;
   readonly capacity: number;
   readonly painted: boolean;
+  /** The attribute arrays and id list the frame loop writes, and the walk clip this model's people use. */
+  readonly matrices: Float32Array;
+  readonly strides: Float32Array;
+  readonly idles: Float32Array;
+  readonly clips: Float32Array;
+  readonly colors: Float32Array | null;
+  readonly ids: number[];
+  readonly walkClip: number;
   count: number;
 }
 
@@ -437,6 +469,8 @@ export class PeopleLayer {
   private readonly cartBodyVerts: number[] = [];
   /** Exact pose cache keyed by person id so stationary/same-tick frames skip polygon queries (R22). */
   private readonly poseCache = new Map<number, CachedPose>();
+  /** `poseCache` entries by index into the people array of the last frame (a lookup shortcut, checked by id). */
+  private readonly entryAt: (CachedPose | undefined)[] = [];
   private lastPasserelleDeployed = false;
   private frameTick = 0;
   /** Why the last `isModelSupported` call returned false: 1 = centre rejected (same for every pitch and spread),
@@ -949,6 +983,18 @@ export class PeopleLayer {
           clipAttr,
           capacity: cap,
           painted: paintedSlot !== undefined,
+          matrices: mesh.instanceMatrix.array as Float32Array,
+          strides: strideAttr.array as Float32Array,
+          idles: idleAttr.array as Float32Array,
+          clips: clipAttr.array as Float32Array,
+          colors: paintedSlot !== undefined && mesh.instanceColor ? (mesh.instanceColor.array as Float32Array) : null,
+          ids: mesh.userData.personIds as number[],
+          walkClip:
+            id === 'venice-person-business' || id === 'venice-person-evening' || id === 'venice-person-reception' || id === 'venice-person-waiter'
+              ? CLIP_WALK_FORMAL
+              : id === 'venice-person-backpacker' || id === 'venice-person-barista' || id === 'venice-person-worker' || id === 'venice-person-student'
+                ? CLIP_WALK_CARRYING
+                : CLIP_WALK,
           count: 0,
         });
         this.crowdMeshes.push(mesh);
@@ -1051,57 +1097,11 @@ export class PeopleLayer {
     return { people, carts: this.cartMesh?.count ?? 0 };
   }
 
-  private pickBucket(p: Person): CrowdBucket {
-    let bi = 0;
-    if (p.role === 'porter') {
-      bi = this.porterBucketId;
-    } else if (p.role === 'worker') {
-      bi = this.workerBucketIds[p.id % this.workerBucketIds.length];
-    } else if (p.role === 'resident') {
-      bi = this.residentBucketIds[p.id % this.residentBucketIds.length];
-    } else {
-      bi = this.touristBucketIds[p.id % this.touristBucketIds.length];
-    }
-    const chosen = this.buckets[bi];
-    if (chosen.count < chosen.capacity) return chosen;
-    for (let i = 0; i < this.buckets.length; i += 1) {
-      if (this.buckets[i].count < this.buckets[i].capacity) return this.buckets[i];
-    }
-    return this.buckets[0];
-  }
-
-  private pickClip(modelId: string, p: Person, wantsCart: boolean, walking: boolean): number {
-    if (wantsCart) return CLIP_PUSHING;
-    if (walking) {
-      if (p.speedMs > 1.55) return CLIP_JOG;
-      if (
-        modelId === 'venice-person-business' ||
-        modelId === 'venice-person-evening' ||
-        modelId === 'venice-person-reception' ||
-        modelId === 'venice-person-waiter'
-      ) {
-        return CLIP_WALK_FORMAL;
-      }
-      if (
-        modelId === 'venice-person-backpacker' ||
-        modelId === 'venice-person-barista' ||
-        modelId === 'venice-person-worker' ||
-        modelId === 'venice-person-student'
-      ) {
-        return CLIP_WALK_CARRYING;
-      }
-      return CLIP_WALK;
-    }
-    const m = p.id % 3;
-    if (m === 0) return CLIP_TALKING;
-    if (m === 1) return CLIP_PHONE;
-    return CLIP_IDLE;
-  }
-
   /** Snapshot current resolved world poses right before a sim step so 60 FPS sub-tick interpolation glides smoothly. */
   capturePrev(): void {
     for (const entry of this.poseCache.values()) {
       entry.hasPrev = true;
+      entry.dirty = true;
       entry.prevPz = entry.pz;
       entry.prevRx = entry.rx;
       entry.prevRy = entry.ry;
@@ -1131,6 +1131,7 @@ export class PeopleLayer {
   resetInterpolation(): void {
     for (const entry of this.poseCache.values()) {
       entry.hasPrev = false;
+      entry.dirty = true;
     }
   }
 
@@ -2811,6 +2812,7 @@ export class PeopleLayer {
       entry.endPhase = endPhase;
       entry.nearBridgeTick = false;
       entry.seenTick = tick;
+      entry.dirty = true;
       return entry;
     }
     const created: CachedPose = {
@@ -2884,6 +2886,15 @@ export class PeopleLayer {
       lastZ: rz,
       nearBridgeTick: false,
       seenTick: tick,
+      id: p.id,
+      dirty: true,
+      canInterp: false,
+      dH: 0,
+      trigH: NaN,
+      trigCos: 0,
+      trigSin: 0,
+      role: null,
+      prefBucket: 0,
     };
     this.poseCache.set(p.id, created);
     return created;
@@ -2893,15 +2904,20 @@ export class PeopleLayer {
     if (this.buckets.length === 0) return;
     if (passerelleDeployed !== this.lastPasserelleDeployed) {
       this.poseCache.clear();
+      this.entryAt.length = 0;
       this.lastPasserelleDeployed = passerelleDeployed;
     }
+    const entryAt = this.entryAt;
+    const buckets = this.buckets;
+    const atlas = this.motionAtlas;
     const clampedAlpha = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     this.frameTick += 1;
     const tick = this.frameTick;
-    for (let i = 0; i < this.buckets.length; i += 1) this.buckets[i].count = 0;
+    for (let i = 0; i < buckets.length; i += 1) buckets[i].count = 0;
     let pCount = 0;
     let shCount = 0;
     let cCount = 0;
+    const shArr = this.shadowMesh ? (this.shadowMesh.instanceMatrix.array as Float32Array) : null;
 
     for (let i = 0; i < people.length; i += 1) {
       const p = people[i];
@@ -2931,7 +2947,9 @@ export class PeopleLayer {
       let ch = p.heading;
       let cPitch = 0;
 
-      let entry = this.poseCache.get(p.id);
+      // Last frame's entry for this array index is nearly always this person's; the map decides when it is not.
+      let entry = entryAt[i];
+      if (entry === undefined || entry.id !== p.id) entry = this.poseCache.get(p.id);
       let solved =
         entry !== undefined &&
         entry.px === p.x &&
@@ -4113,6 +4131,7 @@ export class PeopleLayer {
           entry.endPhase = endPhase;
           entry.nearBridgeTick = nearBridgeTick;
           entry.seenTick = tick;
+          entry.dirty = true;
         } else {
           entry = {
             px: p.x,
@@ -4185,8 +4204,37 @@ export class PeopleLayer {
             lastZ: rz,
             nearBridgeTick,
             seenTick: tick,
+            id: p.id,
+            dirty: true,
+            canInterp: false,
+            dH: 0,
+            trigH: NaN,
+            trigCos: 0,
+            trigSin: 0,
+            role: null,
+            prefBucket: 0,
           };
           this.poseCache.set(p.id, entry);
+        }
+      }
+
+      entryAt[i] = entry;
+      if (entry.dirty) {
+        // Interpolation facts that hold until the next solve or capturePrev: the turn to make and whether
+        // there is anything to interpolate (the per-frame test minus `alpha < 1`).
+        entry.dirty = false;
+        if (entry.hasPrev) {
+          let dH = p.heading - entry.prevH;
+          while (dH > Math.PI) dH -= Math.PI * 2;
+          while (dH < -Math.PI) dH += Math.PI * 2;
+          entry.dH = dH;
+          const stepDist = Math.hypot(rx - entry.prevRx, ry - entry.prevRy);
+          const zDist = Math.abs(rz - entry.prevRz);
+          const hDist = Math.abs(entry.prevH + dH * 1 - entry.prevH);
+          entry.canInterp = (stepDist > 0.0002 && stepDist <= 4.5) || (stepDist <= 0.0002 && (zDist > 0.0005 || hDist > 0.001));
+        } else {
+          entry.dH = 0;
+          entry.canInterp = false;
         }
       }
 
@@ -4207,30 +4255,14 @@ export class PeopleLayer {
       let drawCh = ch;
       let drawCPitch = cPitch;
 
-      const stepDist = entry.hasPrev ? Math.hypot(rx - entry.prevRx, ry - entry.prevRy) : 0;
-      const zDist = entry.hasPrev ? Math.abs(rz - entry.prevRz) : 0;
-      const hDist = entry.hasPrev ? Math.abs(lerpAngle(entry.prevH, p.heading, 1) - entry.prevH) : 0;
-      const canInterp =
-        entry.hasPrev &&
-        clampedAlpha < 1 &&
-        ((stepDist > 0.0002 && stepDist <= 4.5) || (stepDist <= 0.0002 && (zDist > 0.0005 || hDist > 0.001)));
-      if (canInterp) {
-        const ix = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
-        const iy = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
-        const ih = lerpAngle(entry.prevH, p.heading, clampedAlpha);
-        const evalZSpline = (): number => {
-          const segF = clampedAlpha * 4;
-          if (segF <= 1) return entry.prevRz + (entry.zK1 - entry.prevRz) * segF;
-          if (segF <= 2) return entry.zK1 + (entry.zK2 - entry.zK1) * (segF - 1);
-          if (segF <= 3) return entry.zK2 + (entry.zK3 - entry.zK2) * (segF - 2);
-          return entry.zK3 + (rz - entry.zK3) * (segF - 3);
-        };
-        if (entry.interpMode === 'linear') {
+      if (entry.canInterp && clampedAlpha < 1) {
+        const mode = entry.interpMode;
+        if (mode === 'linear') {
           // Fast path for ~95% of pedestrians walking on flat stone paving (zero per-frame polygon/bridge queries, R22!)
           // Always linearly interpolate drawZ/drawShZ (matching the linear island triangle slope and avoiding elevationAt cm rounding steps!).
-          drawX = ix;
-          drawY = iy;
-          drawH = ih;
+          drawX = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
+          drawY = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
+          drawH = entry.prevH + entry.dH * clampedAlpha;
           drawZ = entry.prevRz + (rz - entry.prevRz) * clampedAlpha;
           drawShZ = entry.prevShZ + (shZ - entry.prevShZ) * clampedAlpha;
           drawShScale = Math.min(entry.shScale, entry.prevShScale);
@@ -4244,13 +4276,13 @@ export class PeopleLayer {
               drawCz = entry.prevCz + (cz - entry.prevCz) * clampedAlpha;
             }
           }
-        } else if (entry.interpMode === 'surface') {
-          drawX = ix;
-          drawY = iy;
-          drawH = ih;
-          drawZ = evalZSpline();
+        } else if (mode === 'surface') {
+          drawX = entry.prevRx + (rx - entry.prevRx) * clampedAlpha;
+          drawY = entry.prevRy + (ry - entry.prevRy) * clampedAlpha;
+          drawH = entry.prevH + entry.dH * clampedAlpha;
+          drawZ = zSplineAt(entry.prevRz, entry.zK1, entry.zK2, entry.zK3, rz, clampedAlpha);
           const iSimZ = entry.prevPz + (p.z - entry.prevPz) * clampedAlpha;
-          const iMaxDeckZ = this.bridgeTargetFor(ix, iy, iSimZ, passerelleDeployed);
+          const iMaxDeckZ = this.bridgeTargetFor(drawX, drawY, iSimZ, passerelleDeployed);
           drawShZ = this.surfaceAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
           const iNorm = this.surfaceNormalAt(drawX, drawY, passerelleDeployed, iMaxDeckZ);
           const iFit = this.fitShadowPose(drawX, drawY, drawShZ, iNorm[0], iNorm[1], iNorm[2], s, passerelleDeployed, iMaxDeckZ);
@@ -4258,7 +4290,7 @@ export class PeopleLayer {
           drawShNx = iFit.shNx;
           drawShNy = iFit.shNy;
           drawShNz = iFit.shNz;
-        } else if (entry.interpMode === 'ramp' || entry.interpMode === 'curve') {
+        } else if (mode === 'ramp' || mode === 'curve') {
           let uX = clampedAlpha;
           let bsStepZNow: number | null = null;
           if (entry.bridgeStep === 1) {
@@ -4330,9 +4362,9 @@ export class PeopleLayer {
               uX = entry.bsUEdge + (1 - entry.bsUEdge) * ((clampedAlpha - bt[16]) / Math.max(1e-6, 1 - bt[16]));
             }
           } else {
-            drawZ = evalZSpline();
+            drawZ = zSplineAt(entry.prevRz, entry.zK1, entry.zK2, entry.zK3, rz, clampedAlpha);
           }
-          if (entry.interpMode === 'curve') {
+          if (mode === 'curve') {
             const u1 = 1 - uX;
             drawX = u1 * u1 * entry.prevRx + 2 * u1 * uX * entry.curveMidX + uX * uX * rx;
             drawY = u1 * u1 * entry.prevRy + 2 * u1 * uX * entry.curveMidY + uX * uX * ry;
@@ -4340,7 +4372,7 @@ export class PeopleLayer {
             drawX = entry.prevRx + (rx - entry.prevRx) * uX;
             drawY = entry.prevRy + (ry - entry.prevRy) * uX;
           }
-          drawH = lerpAngle(entry.prevH, p.heading, uX);
+          drawH = entry.prevH + entry.dH * uX;
           if (entry.bridgeStep === 2 || entry.bridgeStep === -2) {
             const linRefZ = entry.prevRz + (rz - entry.prevRz) * uX;
             const onBridgeSide =
@@ -4400,7 +4432,7 @@ export class PeopleLayer {
             drawShScale = entry.prevShScale;
           }
         }
-        if (entry.interpMode !== 'linear' && wantsCart && entry.prevHasCart) {
+        if (mode !== 'linear' && wantsCart && entry.prevHasCart) {
           const cartDist = Math.hypot(cx - entry.prevCx, cy - entry.prevCy);
           if (cartDist <= 4.5) {
             const icx = entry.prevCx + (cx - entry.prevCx) * clampedAlpha;
@@ -4458,10 +4490,37 @@ export class PeopleLayer {
         }
       }
       entry.lastPhase = finalGaitPhase;
-      const bucket = this.pickBucket(p);
+      // Crowd bucket by role (first one with room when the preferred one is full) and the clip for this pose.
+      if (entry.role !== p.role) {
+        entry.role = p.role;
+        entry.prefBucket =
+          p.role === 'porter'
+            ? this.porterBucketId
+            : p.role === 'worker'
+              ? this.workerBucketIds[p.id % this.workerBucketIds.length]
+              : p.role === 'resident'
+                ? this.residentBucketIds[p.id % this.residentBucketIds.length]
+                : this.touristBucketIds[p.id % this.touristBucketIds.length];
+      }
+      let bucket = buckets[entry.prefBucket];
+      if (bucket.count >= bucket.capacity) {
+        bucket = buckets[0];
+        for (let k = 0; k < buckets.length; k += 1) {
+          if (buckets[k].count < buckets[k].capacity) {
+            bucket = buckets[k];
+            break;
+          }
+        }
+      }
       const bi = bucket.count;
       const isWalkingPose = finalGaitAmp > 0.0001;
-      const clip = this.pickClip(bucket.modelId, p, wantsCart, isWalkingPose);
+      let clip: number;
+      if (wantsCart) clip = CLIP_PUSHING;
+      else if (isWalkingPose) clip = p.speedMs > 1.55 ? CLIP_JOG : bucket.walkClip;
+      else {
+        const m = p.id % 3;
+        clip = m === 0 ? CLIP_TALKING : m === 1 ? CLIP_PHONE : CLIP_IDLE;
+      }
       const skinAmp = !isWalkingPose
         ? 0
         : clip === CLIP_PUSHING
@@ -4480,26 +4539,37 @@ export class PeopleLayer {
       entry.lastY = drawY;
       entry.lastZ = drawZ;
 
-      bucket.clipAttr.setX(bi, clip);
+      bucket.clips[bi] = clip;
+      const o2 = bi * 2;
       if (!isWalkingPose) {
-        bucket.strideAttr.setXY(bi, 0, 0);
-        if (!entry.nearBridgeTick && this.motionAtlas && animSeconds > 0) {
-          const dur = this.motionAtlas.clipDurations[clip] ?? 2.5;
-          const idlePhase = (animSeconds / dur) * Math.PI * 2 + p.id * 1.37;
-          bucket.idleAttr.setXY(bi, idlePhase, 0.55);
+        bucket.strides[o2] = 0;
+        bucket.strides[o2 + 1] = 0;
+        if (!entry.nearBridgeTick && atlas && animSeconds > 0) {
+          const dur = atlas.clipDurations[clip] ?? 2.5;
+          bucket.idles[o2] = (animSeconds / dur) * Math.PI * 2 + p.id * 1.37;
+          bucket.idles[o2 + 1] = 0.55;
         } else {
-          bucket.idleAttr.setXY(bi, 0, 0);
+          bucket.idles[o2] = 0;
+          bucket.idles[o2 + 1] = 0;
         }
       } else {
-        bucket.strideAttr.setXY(bi, finalGaitPhase, skinAmp);
-        bucket.idleAttr.setXY(bi, 0, 0);
+        bucket.strides[o2] = finalGaitPhase;
+        bucket.strides[o2 + 1] = skinAmp;
+        bucket.idles[o2] = 0;
+        bucket.idles[o2 + 1] = 0;
       }
 
-      // Direct column-major Y-rotation + uniform scale matrix write (zero Quaternion/Matrix4 overhead at 60 FPS, R22)
-      const th = drawH + Math.PI * 0.5;
-      const csY = Math.cos(th) * s;
-      const snY = Math.sin(th) * s;
-      const pArr = bucket.mesh.instanceMatrix.array as Float32Array;
+      // Direct column-major Y-rotation + uniform scale matrix write (zero Quaternion/Matrix4 overhead at 60 FPS, R22).
+      // The cosine and sine are kept per person for as long as the drawn heading stays the same.
+      if (drawH !== entry.trigH) {
+        const th = drawH + Math.PI * 0.5;
+        entry.trigCos = Math.cos(th);
+        entry.trigSin = Math.sin(th);
+        entry.trigH = drawH;
+      }
+      const csY = entry.trigCos * s;
+      const snY = entry.trigSin * s;
+      const pArr = bucket.matrices;
       const pOff = bi * 16;
       pArr[pOff] = csY;
       pArr[pOff + 1] = 0;
@@ -4517,36 +4587,41 @@ export class PeopleLayer {
       pArr[pOff + 13] = drawZ;
       pArr[pOff + 14] = -drawY;
       pArr[pOff + 15] = 1;
-      if (bucket.painted) bucket.mesh.setColorAt(bi, OUTFIT_COLORS[p.outfit % OUTFIT_COLORS.length]);
-      (bucket.mesh.userData.personIds as number[])[bi] = p.id;
+      if (bucket.colors !== null) {
+        const colour = OUTFIT_COLORS[p.outfit % OUTFIT_COLORS.length];
+        const o3 = bi * 3;
+        bucket.colors[o3] = colour.r;
+        bucket.colors[o3 + 1] = colour.g;
+        bucket.colors[o3 + 2] = colour.b;
+      }
+      bucket.ids[bi] = p.id;
       bucket.count = bi + 1;
-      if (this.shadowMesh && drawShScale > 0.01) {
+      if (shArr !== null && drawShScale > 0.01) {
         if (drawShNy > 0.999999) {
-          const sArr = this.shadowMesh.instanceMatrix.array as Float32Array;
           const sOff = shCount * 16;
-          sArr[sOff] = drawShScale;
-          sArr[sOff + 1] = 0;
-          sArr[sOff + 2] = 0;
-          sArr[sOff + 3] = 0;
-          sArr[sOff + 4] = 0;
-          sArr[sOff + 5] = 1;
-          sArr[sOff + 6] = 0;
-          sArr[sOff + 7] = 0;
-          sArr[sOff + 8] = 0;
-          sArr[sOff + 9] = 0;
-          sArr[sOff + 10] = drawShScale;
-          sArr[sOff + 11] = 0;
-          sArr[sOff + 12] = drawX;
-          sArr[sOff + 13] = drawShZ + 0.028;
-          sArr[sOff + 14] = -drawY;
-          sArr[sOff + 15] = 1;
+          shArr[sOff] = drawShScale;
+          shArr[sOff + 1] = 0;
+          shArr[sOff + 2] = 0;
+          shArr[sOff + 3] = 0;
+          shArr[sOff + 4] = 0;
+          shArr[sOff + 5] = 1;
+          shArr[sOff + 6] = 0;
+          shArr[sOff + 7] = 0;
+          shArr[sOff + 8] = 0;
+          shArr[sOff + 9] = 0;
+          shArr[sOff + 10] = drawShScale;
+          shArr[sOff + 11] = 0;
+          shArr[sOff + 12] = drawX;
+          shArr[sOff + 13] = drawShZ + 0.028;
+          shArr[sOff + 14] = -drawY;
+          shArr[sOff + 15] = 1;
         } else {
           scale.set(drawShScale, 1, drawShScale);
           shNormal.set(drawShNx, drawShNy, drawShNz);
           quat.setFromUnitVectors(yAxis, shNormal);
           pos.set(drawX, drawShZ + 0.028, -drawY);
           mat4.compose(pos, quat, scale);
-          this.shadowMesh.setMatrixAt(shCount, mat4);
+          mat4.toArray(shArr, shCount * 16);
         }
         shCount += 1;
       }
@@ -4569,11 +4644,15 @@ export class PeopleLayer {
         cCount += 1;
       }
     }
+    entryAt.length = people.length;
 
     // Prune departed / boarded person IDs so poseCache never retains stale entries over long runs (F32)
     if (this.poseCache.size > pCount) {
       for (const [id, entry] of this.poseCache) {
-        if (entry.seenTick !== tick) this.poseCache.delete(id);
+        if (entry.seenTick !== tick) {
+          entry.id = -1;
+          this.poseCache.delete(id);
+        }
       }
     }
 
