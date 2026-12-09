@@ -13,7 +13,8 @@ import { buildStreetLife } from '../render/static/street-life.ts';
 import { buildStaticWorldStaged } from '../render/world.ts';
 import { formatClock } from '../shared/sun.ts';
 import { CONFIG } from '../sim/config.ts';
-import { Sim } from '../sim/sim.ts';
+import type { Sim } from '../sim/sim.ts';
+import { WARM_UP_S, coldSimAt, settleSim } from '../sim/start.ts';
 import type { MoseMode } from '../sim/water/tide.ts';
 import { WEATHER_PRESETS, type WeatherPresetId } from '../sim/water/weather.ts';
 import { createBoardsPanel } from '../ui/boards.ts';
@@ -24,7 +25,7 @@ import { createOpsPanel } from '../ui/ops.ts';
 import { firstOpaqueOccluderDist, pickEntity, positionOfSelection, screenOf, type Selection } from './inspect.ts';
 import { loadLayout } from './layout-loader.ts';
 import { PRESETS, presetById } from './presets.ts';
-import { WARM_UP_S, createBreather, warmUpInSlices } from './warm-up.ts';
+import { createBreather, warmUpInSlices } from './warm-up.ts';
 
 declare global {
   interface Window {
@@ -165,27 +166,23 @@ async function start(): Promise<void> {
   const startWeather = (WEATHER_PRESETS.some((w) => w.id === params.get('weather')) ? params.get('weather') : 'clear') as WeatherPresetId;
   const startMose = (['auto', 'raised', 'lowered'].includes(params.get('mose') ?? '') ? params.get('mose') : 'auto') as MoseMode;
 
-  /** A simulation that starts WARM_UP_S before `clockS`, not yet warmed up. */
-  const coldSimFor = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode, feeEur?: number): Sim => {
-    const startAt = clockS >= WARM_UP_S ? clockS - WARM_UP_S : clockS - WARM_UP_S + CONFIG.daySeconds;
-    return new Sim(layout, { seed, startTime: startAt, weather: weatherId, moseMode: mose, accessFeeEur: feeEur });
-  };
+  /** A simulation that starts WARM_UP_S before `clockS`, not yet warmed up (the studies start it the same way). */
+  const coldSimFor = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode, feeEur?: number): Sim =>
+    coldSimAt(layout, { seed, clockS, weather: weatherId, moseMode: mose, accessFeeEur: feeEur });
   /** The last second of warm-up, taken in 10 Hz sub-steps so the layers have a previous pose to draw from. */
-  const settleSim = (fresh: Sim): Sim => {
-    for (let k = 0; k < CONFIG.moveSubsteps - 1; k += 1) fresh.stepMove(false);
-    // Seed prev-tick render snapshot right before the final 0.1 s warm-up sub-step so frame 0 opens mid-stride at 10 Hz / 60 FPS!
-    vesselLayer.resetInterpolation();
-    peopleLayer.resetInterpolation();
-    peopleLayer.update(fresh.people.people, 0, fresh.tide.passerelleDeployed, 1, CONFIG.dtMove, crowdView.read(stage.camera));
-    vesselLayer.capturePrev(fresh.marine.vessels);
-    peopleLayer.capturePrev();
-    fresh.stepMove();
-    return fresh;
-  };
+  const settle = (fresh: Sim): Sim =>
+    settleSim(fresh, () => {
+      // The previous pose is recorded right before the final sub-step, so the first frame opens mid-stride.
+      vesselLayer.resetInterpolation();
+      peopleLayer.resetInterpolation();
+      peopleLayer.update(fresh.people.people, 0, fresh.tide.passerelleDeployed, 1, CONFIG.dtMove, crowdView.read(stage.camera));
+      vesselLayer.capturePrev(fresh.marine.vessels);
+      peopleLayer.capturePrev();
+    });
   const createSimAt = (clockS: number, weatherId: WeatherPresetId, mose: MoseMode, feeEur?: number): Sim => {
     const fresh = coldSimFor(clockS, weatherId, mose, feeEur);
     fresh.warmUp(WARM_UP_S - 1);
-    return settleSim(fresh);
+    return settle(fresh);
   };
 
   setProgress(0.82, 'Warming up Grand Canal marine traffic & city economy…');
@@ -201,7 +198,7 @@ async function start(): Promise<void> {
     setProgress(0.82 + 0.14 * done, 'Warming up Grand Canal marine traffic & city economy…');
     return breathe();
   });
-  let sim = settleSim(cold);
+  let sim = settle(cold);
   mark('sim');
   const rawSpeed = params.has('speed') ? Number(params.get('speed')) : 1;
   let speed: Speed = (SPEEDS.includes(rawSpeed as Speed) ? rawSpeed : 1) as Speed;

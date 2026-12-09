@@ -10,6 +10,13 @@
 //   3,600 x step()                                                                   -> checksum B
 // The same run also compared full dumps of every vessel, person, business and tide field at both points.
 // If one of these values changes, the simulation changed; do not update a value to make the test pass.
+//
+// Re-pinned on 2026-12-09 for Work Unit 3, which changed on purpose how people walk and stand (each person's own pace
+// and stature from one extra draw at their creation, standing places, a turn rate, lanes in the simulation, people
+// indoors, porters indoors at night): the checksums and the constructed simulation's checksum are now those of that
+// simulation, printed by `node test/helpers/startup-pin.ts` with the same start sequence; the pontoons and berth slots
+// did not change. They no longer compare with the simulation before the start-up speed work, which the second half of
+// this file still does index by index; they hold the start-up results against any change that is not meant.
 
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
@@ -35,39 +42,39 @@ import { loadDiskLayout } from './helpers/layout.ts';
 
 type Weather = 'clear' | 'acqua-alta';
 
-/** [seed, clock label, clock in seconds of day, weather, checksum A, checksum B] from commit 107b3ce. */
+/** [seed, clock label, clock in seconds of day, weather, checksum A, checksum B]: see the header for their source. */
 const PINNED: readonly (readonly [number, string, number, Weather, number, number])[] = [
-  [7, '11:30', 11.5 * 3600, 'clear', 4168991756, 4041345809],
-  [7, '11:30', 11.5 * 3600, 'acqua-alta', 1878682289, 580944313],
-  [7, '08:30', 8.5 * 3600, 'clear', 650488256, 4011626373],
-  [7, '08:30', 8.5 * 3600, 'acqua-alta', 2781305509, 2378523189],
-  [7, '19:00', 19 * 3600, 'clear', 1488363082, 4028785318],
-  [7, '19:00', 19 * 3600, 'acqua-alta', 4285124366, 658655238],
-  [1, '11:30', 11.5 * 3600, 'clear', 3652122953, 3627655298],
-  [1, '11:30', 11.5 * 3600, 'acqua-alta', 1030161982, 3989636594],
-  [1, '08:30', 8.5 * 3600, 'clear', 1172540062, 3055793659],
-  [1, '08:30', 8.5 * 3600, 'acqua-alta', 3030288978, 4004355611],
-  [1, '19:00', 19 * 3600, 'clear', 920089823, 3772105887],
-  [1, '19:00', 19 * 3600, 'acqua-alta', 3807398732, 4126250098],
-  [2, '11:30', 11.5 * 3600, 'clear', 3135775730, 994559688],
-  [2, '11:30', 11.5 * 3600, 'acqua-alta', 2465233603, 2954047125],
-  [2, '08:30', 8.5 * 3600, 'clear', 772152999, 3852141138],
-  [2, '08:30', 8.5 * 3600, 'acqua-alta', 2999155344, 1164914945],
-  [2, '19:00', 19 * 3600, 'clear', 980779433, 594328478],
-  [2, '19:00', 19 * 3600, 'acqua-alta', 3756364571, 3789172975],
-  [3, '11:30', 11.5 * 3600, 'clear', 1943637264, 3866319328],
-  [3, '11:30', 11.5 * 3600, 'acqua-alta', 3056674097, 2821732312],
-  [3, '08:30', 8.5 * 3600, 'clear', 3610999935, 3559171809],
-  [3, '08:30', 8.5 * 3600, 'acqua-alta', 3993179505, 2377585357],
-  [3, '19:00', 19 * 3600, 'clear', 3173274664, 1244243895],
-  [3, '19:00', 19 * 3600, 'acqua-alta', 1820903932, 1056646581],
+  [7, '11:30', 11.5 * 3600, 'clear', 3830733068, 990942352],
+  [7, '11:30', 11.5 * 3600, 'acqua-alta', 1447635488, 402415044],
+  [7, '08:30', 8.5 * 3600, 'clear', 543047509, 1000325042],
+  [7, '08:30', 8.5 * 3600, 'acqua-alta', 4287616021, 2309523024],
+  [7, '19:00', 19 * 3600, 'clear', 482439513, 1781307971],
+  [7, '19:00', 19 * 3600, 'acqua-alta', 2151234890, 2794523803],
+  [1, '11:30', 11.5 * 3600, 'clear', 137298258, 413559929],
+  [1, '11:30', 11.5 * 3600, 'acqua-alta', 464012935, 2880341455],
+  [1, '08:30', 8.5 * 3600, 'clear', 2729061833, 3865009782],
+  [1, '08:30', 8.5 * 3600, 'acqua-alta', 2106563612, 2618880792],
+  [1, '19:00', 19 * 3600, 'clear', 3311548692, 2741977729],
+  [1, '19:00', 19 * 3600, 'acqua-alta', 1453268303, 3337078927],
+  [2, '11:30', 11.5 * 3600, 'clear', 2835751451, 1627201545],
+  [2, '11:30', 11.5 * 3600, 'acqua-alta', 4002712757, 3827995571],
+  [2, '08:30', 8.5 * 3600, 'clear', 614427497, 3676459497],
+  [2, '08:30', 8.5 * 3600, 'acqua-alta', 3471646182, 1542386100],
+  [2, '19:00', 19 * 3600, 'clear', 158392996, 3473469346],
+  [2, '19:00', 19 * 3600, 'acqua-alta', 2006341298, 2725776061],
+  [3, '11:30', 11.5 * 3600, 'clear', 4003226101, 2741701288],
+  [3, '11:30', 11.5 * 3600, 'acqua-alta', 3494815050, 2565251952],
+  [3, '08:30', 8.5 * 3600, 'clear', 1522723123, 38281066],
+  [3, '08:30', 8.5 * 3600, 'acqua-alta', 3602482541, 79164385],
+  [3, '19:00', 19 * 3600, 'clear', 1828817072, 546501242],
+  [3, '19:00', 19 * 3600, 'acqua-alta', 1582928870, 4207769592],
 ];
 
-/** Also from commit 107b3ce: sha256 of JSON.stringify of the 29 pontoon poses and of the 224 berth slots, and the
- *  checksum of a freshly constructed seed 7 / 11:18 / clear simulation. */
+/** From commit 107b3ce: sha256 of JSON.stringify of the 29 pontoon poses and of the 224 berth slots; and, re-pinned
+ *  with the checksums above, the checksum of a freshly constructed seed 7 / 11:18 / clear simulation. */
 const PINNED_PONTOONS_SHA = '11e848f4eef0a3bbc0163d96b21e461315c3f3770f04a1b6d41c81b50988d10a';
 const PINNED_BERTH_SLOTS_SHA = 'ee642fe8c531a8d18421a9299b6eb0dc899ea5af50cd79062747145e3644d091';
-const PINNED_CONSTRUCTED_CHECKSUM = 865346618;
+const PINNED_CONSTRUCTED_CHECKSUM = 142883510;
 
 const WARM_S = 12 * 60;
 const sha = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');

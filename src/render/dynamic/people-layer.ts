@@ -15,7 +15,7 @@ import {
   type PasserellaRamp,
 } from '../../shared/passerelle.ts';
 import { elevationAt, PIAZZA_SAN_MARCO_RING } from '../../shared/sestieri.ts';
-import type { Person } from '../../sim/people/people.ts';
+import { isOnStreet, type Person } from '../../sim/people/people.ts';
 import { CHARACTER_MODEL_IDS, flatModelMaterial, skinnedCrowdMaterial, type Models } from '../models/library.ts';
 import {
   CLIP_IDLE,
@@ -453,6 +453,18 @@ const CART_RING_R = [0.35, 0.75, 1.2, 1.75, 2.35, 3.1, 4.0] as const;
 /** Unit circle at sixteenths of a turn, as the nudge and handcart ring searches sample it. */
 const COS16 = Float64Array.from({ length: 16 }, (_, a) => Math.cos((a / 16) * Math.PI * 2));
 const SIN16 = Float64Array.from({ length: 16 }, (_, a) => Math.sin((a / 16) * Math.PI * 2));
+
+/** The vertical rate (m/s) a bridge-abutment step plans its deck and step against before it takes time from the
+ *  flat stone beside the step; the corner holds cap drawn climbs near the same rate. */
+const STEP_PART_VERTICAL_MS = 1.9;
+
+/** The time (as a share of the step) a bridge-abutment step's deck part and the step itself need to keep their
+ *  vertical rate at or under STEP_PART_VERTICAL_MS: each deck sixteenth at least `minSegT`, the step at most 0.28. */
+function deckPartTime(dzs: readonly number[], minSegT: number, stepD: number): number {
+  let t = stepD > 0 ? Math.min(0.28, stepD / STEP_PART_VERTICAL_MS) : 0;
+  for (let qi = 0; qi < dzs.length; qi += 1) t += Math.max(minSegT, dzs[qi] / STEP_PART_VERTICAL_MS);
+  return t;
+}
 
 const GRID_CELL = 80;
 const STRUCT_CELL = 16;
@@ -1391,6 +1403,28 @@ export class PeopleLayer {
           this.cartBodyVerts.push(vx, 0.45, vz);
           const r = Math.hypot(vx, wY, vz);
           if (r > maxCR) maxCR = r;
+        }
+        // Points inside the hull too, a quarter of its size apart: a cart seated on its corners alone sinks its middle
+        // into the crest of an arched bridge between them.
+        const hullRing = wheelHull.flat();
+        let hx0 = Infinity;
+        let hx1 = -Infinity;
+        let hz0 = Infinity;
+        let hz1 = -Infinity;
+        for (const [vx, vz] of wheelHull) {
+          hx0 = Math.min(hx0, vx);
+          hx1 = Math.max(hx1, vx);
+          hz0 = Math.min(hz0, vz);
+          hz1 = Math.max(hz1, vz);
+        }
+        for (let i = 1; i < 4; i += 1) {
+          for (let j = 1; j < 4; j += 1) {
+            const vx = hx0 + ((hx1 - hx0) * i) / 4;
+            const vz = hz0 + ((hz1 - hz0) * j) / 4;
+            if (!pointInFlatRing(vx, vz, hullRing)) continue;
+            this.cartVerts.push(vx, wY, vz);
+            this.wheelVerts.push(vx, wY, vz);
+          }
         }
         for (const [vx, vz] of boundingOctagon2D(cartUpperPts)) {
           this.cartBodyVerts.push(vx, 0.45, vz);
@@ -3121,26 +3155,11 @@ export class PeopleLayer {
     // bridgeTargetFor, deckInfoAt and surfaceAt at the simulation position: no deck, no plank, bare paving.
     const g = groundZ(px, py);
     const maxDeckZ = p.z <= g + 0.08 ? -1e9 : p.z;
-    let rx = px;
-    let ry = py;
-    let z0 = g;
-    let supported = false;
-    if (moving) {
-      const laneOff = ((p.id % 5) - 2) * 0.34;
-      const candX = px + Math.sin(heading) * laneOff;
-      const candY = py - Math.cos(heading) * laneOff;
-      const candZ = groundZ(candX, candY);
-      if (
-        Math.abs(candZ - g) <= 0.25 &&
-        this.isModelSupported(candX, candY, heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)
-      ) {
-        rx = candX;
-        ry = candY;
-        z0 = candZ;
-        supported = true;
-      }
-    }
-    if (!supported && !this.isModelSupported(px, py, heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) {
+    // The simulation's position already keeps the walker to their side of the street (`Person.laneX`, `laneY`).
+    const rx = px;
+    const ry = py;
+    const z0 = g;
+    if (!this.isModelSupported(px, py, heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)) {
       return null;
     }
     let hasPrev = false;
@@ -3570,12 +3589,14 @@ export class PeopleLayer {
 
     for (let i = 0; i < people.length; i += 1) {
       const p = people[i];
-      // People riding inside a vaporetto, water taxi or gondola are carried by the boat
-      if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') continue;
+      // People aboard a vaporetto, water taxi or gondola are carried by the boat; people inside a home, hotel, shop
+      // or café are out of sight.
+      if (!isOnStreet(p)) continue;
       if (pCount >= this.maxPeople) break;
 
-      // Subtle architectural readability boost so crowds read crisply from Venetian canal views
-      const s = p.role === 'porter' ? 1.24 : 1.15;
+      // Subtle architectural readability boost so crowds read crisply from Venetian canal views, times the person's
+      // own size so a crowd is not all of one height.
+      const s = (p.role === 'porter' ? 1.24 : 1.15) * p.stature;
       const moving = p.speedMs > 0.15;
       const wantsCart =
         Boolean(this.cartMesh) &&
@@ -3733,27 +3754,6 @@ export class PeopleLayer {
             supported = true;
           } else {
             supported = false;
-          }
-        }
-        if (!supported && moving && simDeck === null) {
-          const laneOff = ((p.id % 5) - 2) * 0.34;
-          const candX = p.x + Math.sin(p.heading) * laneOff;
-          const candY = p.y - Math.cos(p.heading) * laneOff;
-          const groundWalkerPushedOntoPasserella = isGroundOnlyPasserella && this.isOnPasserella(candX, candY, -0.28);
-          const laneNearBridge = this.isNearBridge(p.x, p.y, 1.5) || this.isNearBridge(candX, candY, 1.5);
-          const laneNearPass =
-            passerelleDeployed && (this.isNearPasserella(p.x, p.y, 1.5) || this.isNearPasserella(candX, candY, 1.5));
-          if (
-            !laneNearBridge &&
-            !laneNearPass &&
-            !groundWalkerPushedOntoPasserella &&
-            this.deckInfoAt(candX, candY, maxDeckZ) === null &&
-            Math.abs(this.surfaceAt(candX, candY, passerelleDeployed, maxDeckZ) - simSurfZ) <= 0.25 &&
-            this.isModelSupported(candX, candY, p.heading, s, this.shoeVerts, this.soleVerts, passerelleDeployed, 0.10, 0, maxDeckZ)
-          ) {
-            rx = candX;
-            ry = candY;
-            supported = true;
           }
         }
         const chordHitsParapet = (ax: number, ay: number, bx: number, by: number): boolean => {
@@ -4446,11 +4446,13 @@ export class PeopleLayer {
                       (interpMode === 'curve' ? 2.45 : 2.50) +
                       Math.min(interpMode === 'curve' ? 1.85 : 2.35, Math.max(0, totalVert - 0.85) * 3.0);
                     const hCap = Math.max(baseCap, effSd * 1.35);
-                    const mPre = bsUEdge > 1e-4 ? (bsUEdge * effSd) / hCap : 0;
                     const mE = (spanU * effSd) / (16 * hCap);
                     const dzs: number[] = [];
                     for (let qi = 0; qi < 16; qi += 1) dzs.push(Math.abs(qf[qi + 1] - qf[qi]));
                     const stepD = stepRise > 0.0005 ? stepRise : 0;
+                    // The flat stone before the step keeps its share of the step (the walker's own pace) unless the
+                    // step and the deck need that time to climb gently; it never runs faster than hCap.
+                    const mPre = bsUEdge > 1e-4 ? Math.max((bsUEdge * effSd) / hCap, Math.min(bsUEdge, 1 - deckPartTime(dzs, mE, stepD))) : 0;
                     const budget = Math.max(16 * mE + 0.02, 1 - mPre);
                     let vLo = 0.05;
                     let vHi = 8.0;
@@ -4523,11 +4525,14 @@ export class PeopleLayer {
                       (interpMode === 'curve' ? 2.45 : 2.50) +
                       Math.min(interpMode === 'curve' ? 1.85 : 2.35, Math.max(0, totalVert - 0.85) * 3.0);
                     const hCap = Math.max(baseCap, effSd * 1.35);
-                    const mPost = bsUEdge < 0.9999 ? ((1 - bsUEdge) * effSd) / hCap : 0;
                     const mE = (uEdgeHi * effSd) / (16 * hCap);
                     const dzs: number[] = [];
                     for (let qi = 0; qi < 16; qi += 1) dzs.push(Math.abs(qf[qi + 1] - qf[qi]));
                     const stepD = stepDrop > 0.0005 ? stepDrop : 0;
+                    // The flat stone after the step keeps its share of the step (the walker's own pace) unless the
+                    // deck and the step need that time to come down gently; it never runs faster than hCap.
+                    const mPost =
+                      bsUEdge < 0.9999 ? Math.max(((1 - bsUEdge) * effSd) / hCap, Math.min(1 - bsUEdge, 1 - deckPartTime(dzs, mE, stepD))) : 0;
                     const budget = Math.max(16 * mE + 0.02, 1 - mPost);
                     let vLo = 0.05;
                     let vHi = 8.0;

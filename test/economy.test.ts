@@ -301,19 +301,28 @@ describe('Venice economy, logistics and human behavior', async () => {
     const narrowIdx = layout.streets.edges.findIndex((e) => e.kind === 'calle' && e.length >= 18 && e.width <= 3.5);
     expect(narrowIdx).toBeGreaterThanOrEqual(0);
     const narrowEdge = layout.streets.edges[narrowIdx];
-    const walkers = sim.people.people.filter((p) => p.role !== 'porter' && p.state === 'walking').slice(0, 6);
+    // (Not walking to or from a standing place, whose stroll is not a street's pace.)
+    const walkers = sim.people.people.filter((p) => p.role !== 'porter' && p.state === 'walking' && p.spotLeg === 'none').slice(0, 6);
     expect(walkers.length).toBe(6);
+    const along = Math.atan2(
+      sim.people.walkNet.y(narrowEdge.b) - sim.people.walkNet.y(narrowEdge.a),
+      sim.people.walkNet.x(narrowEdge.b) - sim.people.walkNet.x(narrowEdge.a),
+    );
     for (const w of walkers) {
       w.nodeId = narrowEdge.a;
       w.path = [narrowIdx];
       w.pathIdx = 0;
       w.edgeProgressM = 2.0;
+      // Facing their way, so nobody slows to turn.
+      w.heading = along;
     }
     sim.step();
-    const speeds = walkers.map((w) => w.speedMs);
-    expect(speeds[0]).toBeGreaterThan(0);
-    for (let i = 1; i < speeds.length; i += 1) {
-      expect(Math.abs(speeds[i] - speeds[0])).toBeLessThan(1e-9);
+    // Everyone has a pace of their own; the crowding on a shared street must slow them all alike.
+    const shares = walkers.map((w) => w.speedMs / w.paceMs);
+    expect(shares[0]).toBeGreaterThan(0);
+    expect(new Set(walkers.map((w) => w.paceMs)).size, 'the walkers have paces of their own').toBeGreaterThan(1);
+    for (let i = 1; i < shares.length; i += 1) {
+      expect(Math.abs(shares[i] - shares[0])).toBeLessThan(1e-9);
     }
 
     // F19: broke day-tripper already at departure portal exits cleanly via planNextGoal zero-length arrival handler

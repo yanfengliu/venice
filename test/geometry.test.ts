@@ -1994,9 +1994,11 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const sim = new Sim(layout, { seed: 7, startTime: 11.25 * 3600, weather: 'clear', moseMode: 'auto' });
     sim.run(120);
 
-    // 1. Sim-level walking continuity: across 300 ticks, zero walking pedestrians teleport > maxWalkSpeed * dt + 0.15 m
+    // 1. Sim-level walking continuity: across 300 ticks, zero walking pedestrians teleport further than the fastest
+    //    walker can go in a tick (the fastest pace, plus drifting sideways across the street) + 0.15 m
     let simWalkTeleports = 0;
-    const maxWalkStep = Math.max(CONFIG.people.walkSpeedResidentMs, CONFIG.people.walkSpeedTouristMs, CONFIG.people.walkSpeedPorterMs) * CONFIG.dt + 0.15;
+    const fastestPace = Math.max(CONFIG.people.walkSpeedResidentMs, CONFIG.people.walkSpeedTouristMs, CONFIG.people.walkSpeedPorterMs) * CONFIG.people.paceClamp.max;
+    const maxWalkStep = (fastestPace + CONFIG.people.laneShiftMs) * CONFIG.dt + 0.15;
     const prevPos = new Map<number, { x: number; y: number; walking: boolean }>();
     const isWalkState = (st: string): boolean => st === 'walking' || st === 'porter-to-wharf' || st === 'porter-delivering';
     for (let s = 0; s < 300; s += 1) {
@@ -2082,7 +2084,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const pObj = personById.get(id);
       if (!pObj || !isWalkState(pObj.state) || pObj.speedMs < 0.6 || pts.length !== alphas.length) continue;
       const totalD = Math.hypot(pts[4].x - pts[0].x, pts[4].y - pts[0].y);
-      if (totalD > 2.5) {
+      // The fastest walker's tick, plus 1.12 m for the renderer's support nudge (2.5 m when everyone walked at 1.38 m/s).
+      if (totalD > (fastestPace + CONFIG.people.laneShiftMs) * CONFIG.dt + 1.12) {
         teleportWalkers += 1;
         continue;
       }
@@ -2095,7 +2098,10 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const dz = Math.abs(pts[k].z - pts[k - 1].z);
         if (d > maxSub) maxSub = d;
         if (dz > maxSubZ) maxSubZ = dz;
-        if (d < minSub) minSub = d;
+        // Frozen means stopping dead for a sub-frame. A walker dropping off a bridge abutment, feet held at the
+        // step's edge while they come down, is moving.
+        const moved = Math.hypot(d, dz);
+        if (moved < minSub) minSub = moved;
       }
       const simDz = Math.abs(pObj.z - (prevSimZ.get(id) ?? pObj.z));
       if (minSub < 0.02) frozenWalkers += 1;

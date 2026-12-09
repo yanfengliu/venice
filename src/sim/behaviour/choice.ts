@@ -162,3 +162,22 @@ export function chooseVenueIndex(candidates: readonly VenueCandidate[], budgetEu
   });
   return logitChoose(utils, 0.7, u);
 }
+
+/** Picks an index with probability in proportion to its weight, given a uniform draw `u` in [0, 1); weights that
+ *  are not positive are never picked. Returns -1 when no weight is positive. */
+export function pickWeighted(weights: ArrayLike<number>, u: number): number {
+  let total = 0;
+  for (let i = 0; i < weights.length; i += 1) if (weights[i] > 0) total += weights[i];
+  if (!(total > 0)) return -1;
+  const target = clamp(u, 0, 0.999999999) * total;
+  let acc = 0;
+  let last = -1;
+  for (let i = 0; i < weights.length; i += 1) {
+    const w = weights[i];
+    if (!(w > 0)) continue;
+    acc += w;
+    last = i;
+    if (target < acc) return i;
+  }
+  return last;
+}

@@ -2449,35 +2449,51 @@ export class MarineSim {
     return this.isPointInOpenWaterRaw(x, y, bldgPad);
   }
 
+  /** True iff (x, y) is on dry land and at least `clearM` from every building footprint: somewhere a person can
+   *  stand. It reads the same land, canal and building indexes as the hull checks. */
+  isOpenGround(x: number, y: number, clearM: number): boolean {
+    if (!this.hasTerrainIndex) return true;
+    const gx = Math.floor(x / 80);
+    const gy = Math.floor(y / 80);
+    const key = ((gx + 4096) << 13) | (gy + 4096);
+    const tc = this.terrainCell(gx, gy);
+    if (this.withinBuilding(x, y, clearM, tc ? tc.buildings : this.buildingGrid.get(key))) return false;
+    return !this.isPointInOpenWaterRaw(x, y, 0);
+  }
+
+  /** Inside a building footprint of `bList`, or within `pad` of one. */
+  private withinBuilding(x: number, y: number, pad: number, bList: readonly { minX: number; minY: number; maxX: number; maxY: number; ring: readonly number[] }[] | undefined): boolean {
+    if (!bList) return false;
+    for (let i = 0; i < bList.length; i += 1) {
+      const bp = bList[i];
+      if (x < bp.minX - pad || x > bp.maxX + pad || y < bp.minY - pad || y > bp.maxY + pad) continue;
+      if (pointInFlatRing(x, y, bp.ring)) return true;
+      if (pad > 0) {
+        const r = bp.ring;
+        for (let j = 0, k = r.length - 2; j < r.length; k = j, j += 2) {
+          const ax = r[k];
+          const ay = r[k + 1];
+          const bx = r[j];
+          const by = r[j + 1];
+          const dx = bx - ax;
+          const dy = by - ay;
+          const l2 = dx * dx + dy * dy;
+          const t = l2 > 1e-6 ? clamp(((x - ax) * dx + (y - ay) * dy) / l2, 0, 1) : 0;
+          const px = ax + dx * t;
+          const py = ay + dy * t;
+          if ((x - px) * (x - px) + (y - py) * (y - py) <= pad * pad) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private isPointInOpenWaterRaw(x: number, y: number, bldgPad: number): boolean {
     const gx = Math.floor(x / 80);
     const gy = Math.floor(y / 80);
     const key = ((gx + 4096) << 13) | (gy + 4096);
     const tc = this.terrainCell(gx, gy);
-    const bList = tc ? tc.buildings : this.buildingGrid.get(key);
-    if (bList) {
-      for (let i = 0; i < bList.length; i += 1) {
-        const bp = bList[i];
-        if (x < bp.minX - bldgPad || x > bp.maxX + bldgPad || y < bp.minY - bldgPad || y > bp.maxY + bldgPad) continue;
-        if (pointInFlatRing(x, y, bp.ring)) return false;
-        if (bldgPad > 0) {
-          const r = bp.ring;
-          for (let j = 0, k = r.length - 2; j < r.length; k = j, j += 2) {
-            const ax = r[k];
-            const ay = r[k + 1];
-            const bx = r[j];
-            const by = r[j + 1];
-            const dx = bx - ax;
-            const dy = by - ay;
-            const l2 = dx * dx + dy * dy;
-            const t = l2 > 1e-6 ? clamp(((x - ax) * dx + (y - ay) * dy) / l2, 0, 1) : 0;
-            const px = ax + dx * t;
-            const py = ay + dy * t;
-            if ((x - px) * (x - px) + (y - py) * (y - py) <= bldgPad * bldgPad) return false;
-          }
-        }
-      }
-    }
+    if (this.withinBuilding(x, y, bldgPad, tc ? tc.buildings : this.buildingGrid.get(key))) return false;
     const iList = tc ? tc.islands : this.islandGrid.get(key);
     if (!iList) return true;
     let inIsland = false;

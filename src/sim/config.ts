@@ -153,10 +153,73 @@ export const CONFIG = {
     dailyDayTrippers: 1_100,
     /** Number of dedicated handcart porters (facchini) servicing logistics wharves. */
     porters: 48,
-    /** Free-flow walking speeds (m/s). */
+    /** A porter with nothing to carry waits out of doors only in these hours of the day; outside them they wait
+     *  indoors by their wharf, still on call. */
+    porterDayStartH: 5.5,
+    porterDayEndH: 20,
+    /** Free-flow walking speeds (m/s): the middle of each kind of walker. Each person walks at their own pace
+     *  about it (`paceSpread`), as a crowd does; residents walk briskly, visitors stroll and stop to look. */
     walkSpeedResidentMs: 1.38,
     walkSpeedTouristMs: 1.12,
     walkSpeedPorterMs: 1.08,
+    /** Spread of a person's own pace about the middle of their kind (standard deviation, share of the middle). */
+    paceSpread: { resident: 0.1, visitor: 0.13, porter: 0.05 },
+    /** The slowest and fastest own pace, as shares of the middle of the kind (the fastest resident, 1.66 m/s, still
+     *  moves under the 0.20 m a 0.1 s step allows with a sideways drift added). */
+    paceClamp: { min: 0.72, max: 1.2 },
+    /** Spread of body size about the model's (standard deviation, share), and its smallest and largest. */
+    statureSpread: 0.035,
+    statureRange: { min: 0.93, max: 1.07 },
+    /** How fast a walker turns to face a new way (rad/s); a person turning further than `slowTurnRad` slows to turn. */
+    turnRateRadS: 1.5 * Math.PI,
+    slowTurnRad: Math.PI / 3,
+    /** A person walks to or from a standing place off the walking line at this share of their pace. */
+    spotPaceShare: 0.75,
+    /** Walkers keep to their own side of a street, up to `laneMaxOffsetM` off its middle line and `laneWallClearM`
+     *  short of its edge (and never closer than `laneBodyClearM` to a wall or the water where the middle line is on
+     *  open paving), drifting sideways no faster than `laneShiftMs`; they come in to the middle on bridges, steps and
+     *  passerelle and at the end of a walk, starting `laneLookaheadM` before. */
+    laneMaxOffsetM: 0.9,
+    laneWallClearM: 0.5,
+    laneBodyClearM: 0.25,
+    laneShiftMs: 0.25,
+    laneLookaheadM: 6.5,
+    /** A stop shorter than this is spent where the walk ended rather than at a standing place (s). */
+    shortStopS: 8,
+    /** How strongly visitors and residents are drawn to each named place when they go out to a campo. Visitors
+     *  crowd the sights (San Marco, the Rialto, the Riva); residents keep to their own campi, nearer ones more. */
+    campoAppeal: {
+      visitor: {
+        'piazza-san-marco': 34,
+        'campo-san-bartolomeo': 14,
+        'riva-schiavoni': 12,
+        'campo-santo-stefano': 6,
+        'campo-frari': 5,
+        'zattere': 4,
+        'campo-san-polo': 4,
+        'campo-santa-margherita': 3,
+        'campo-zanipolo': 3,
+        'campo-ghetto': 2,
+        'campo-san-giacomo-orio': 1.5,
+        'via-garibaldi': 1,
+      } as Readonly<Record<string, number>>,
+      resident: {
+        'campo-santa-margherita': 6,
+        'campo-san-giacomo-orio': 5,
+        'via-garibaldi': 5,
+        'campo-san-polo': 4,
+        'campo-zanipolo': 3,
+        'campo-ghetto': 3,
+        'campo-santo-stefano': 3,
+        'zattere': 3,
+        'campo-san-bartolomeo': 3,
+        'campo-frari': 2,
+        'riva-schiavoni': 1.5,
+        'piazza-san-marco': 1,
+      } as Readonly<Record<string, number>>,
+      /** A resident's appeal for a campo falls by a factor e for every this many metres between home and it. */
+      residentReachM: 700,
+    },
     /** Speed multiplier when a porter climbs a stepped Venetian bridge with a loaded cart. */
     porterBridgeFactor: 0.52,
     /** Speed multiplier when wading through shallow Acqua Alta without passerelle. */

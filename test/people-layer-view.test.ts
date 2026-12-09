@@ -15,7 +15,7 @@ import {
 } from '../src/render/dynamic/people-layer.ts';
 import { elevationAt } from '../src/shared/sestieri.ts';
 import { CONFIG } from '../src/sim/config.ts';
-import type { Person } from '../src/sim/people/people.ts';
+import { isOnStreet, type Person } from '../src/sim/people/people.ts';
 import {
   appWarmedSim,
   crowdViewFrom,
@@ -27,7 +27,8 @@ import {
   simAtSeedPoint,
 } from './helpers/people-harness.ts';
 
-const riding = (p: Person): boolean => p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola';
+/** Not to be drawn: aboard a boat or indoors (test/crowd.test.ts checks who that is). */
+const outOfSight = (p: Person): boolean => !isOnStreet(p);
 const pushesCart = (p: Person): boolean => p.role === 'porter' && (p.state === 'porter-delivering' || p.state === 'porter-to-wharf');
 
 interface Slot {
@@ -179,7 +180,7 @@ describe('PeopleLayer with a camera view', async () => {
       let walkers = 0;
       let cartsDrawn = 0;
       for (const p of people) {
-        if (riding(p)) {
+        if (outOfSight(p)) {
           known.delete(p.id);
           untouched.delete(p.id);
           continue;
@@ -242,7 +243,7 @@ describe('PeopleLayer with a camera view', async () => {
 
     const capture = (): void => {
       prevAt.clear();
-      for (const p of people) if (!riding(p)) prevAt.set(p.id, [p.x, p.y, p.z]);
+      for (const p of people) if (!outOfSight(p)) prevAt.set(p.id, [p.x, p.y, p.z]);
       plain.capturePrev();
       viewed.capturePrev();
     };
@@ -265,6 +266,36 @@ describe('PeopleLayer with a camera view', async () => {
     expect(most.compared, 'near people compared with the layer that has no view').toBeGreaterThanOrEqual(atLeast.full * 50);
   });
 
+  it('draws everyone at their own height', () => {
+    const layer = new PeopleLayer(models, layout, atlas);
+    const sim = appWarmedSim(layout, layer, 11.5 * 3600, 'clear', 'auto');
+    layer.update(sim.people.people, 0, sim.tide.passerelleDeployed, 1, CONFIG.dtMove);
+    const byId = new Map(sim.people.people.map((p) => [p.id, p]));
+    // Within one mesh (one model and pose) and role, the drawn scale over the person's stature is one number.
+    const groups = new Map<string, { scale: number; stature: number }[]>();
+    for (const [id, { mesh, index }] of slotsById(layer)) {
+      const p = byId.get(id);
+      if (!p) throw new Error(`drawn person ${id} is not in the simulation`);
+      const m = mesh.instanceMatrix.array as Float32Array;
+      const scale = Math.hypot(m[index * 16], m[index * 16 + 1], m[index * 16 + 2]);
+      const key = `${mesh.name}|${p.role === 'porter'}`;
+      const list = groups.get(key) ?? [];
+      list.push({ scale, stature: p.stature });
+      groups.set(key, list);
+    }
+    let biggest: { scale: number; stature: number }[] = [];
+    for (const [key, list] of groups) {
+      if (list.length > biggest.length) biggest = list;
+      const ratios = list.map((e) => e.scale / e.stature);
+      const mean = ratios.reduce((a, r) => a + r, 0) / ratios.length;
+      expect((Math.max(...ratios) - Math.min(...ratios)) / mean, `${key}: drawn scale is not in step with stature`).toBeLessThan(1e-4);
+    }
+    expect(biggest.length).toBeGreaterThan(50);
+    const scales = biggest.map((e) => e.scale);
+    const mean = scales.reduce((a, v) => a + v, 0) / scales.length;
+    expect((Math.max(...scales) - Math.min(...scales)) / mean, 'spread of drawn heights in the commonest mesh').toBeGreaterThan(0.06);
+  });
+
   it('survives the camera moving, a zero detail distance and the view being dropped', () => {
     const plain = new PeopleLayer(models, layout, atlas);
     const viewed = new PeopleLayer(models, layout, atlas);
@@ -274,7 +305,7 @@ describe('PeopleLayer with a camera view', async () => {
     const broken: CrowdView = { planes: new Array<number>(24).fill(Number.NaN), camX: 0, camY: 0, camZ: 0, detailDistance: Number.NaN };
     const sim = appWarmedSim(layout, [plain, viewed], 11.5 * 3600, 'clear', 'auto', [undefined, near]);
     const people = sim.people.people;
-    const walkers = (): number => people.filter((p) => !riding(p)).length;
+    const walkers = (): number => people.filter((p) => !outOfSight(p)).length;
     let anim = 0;
     const run = (view: CrowdView | undefined, subSteps: number, check: () => void): void => {
       for (let s = 0; s < subSteps; s += 1) {
@@ -289,7 +320,7 @@ describe('PeopleLayer with a camera view', async () => {
           const c = viewed.viewCounts();
           expect(c.solved + c.cheap).toBe(viewed.renderedCount().people);
           expect(c.solved + c.cheap + c.culled).toBe(walkers());
-          for (const p of people) if (!riding(p)) expect(viewed.renderedPositionOf(p.id), `person ${p.id}`).not.toBeNull();
+          for (const p of people) if (!outOfSight(p)) expect(viewed.renderedPositionOf(p.id), `person ${p.id}`).not.toBeNull();
           check();
         }
       }
