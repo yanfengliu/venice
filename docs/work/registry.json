@@ -12,6 +12,10 @@
     {
       "id": 2,
       "theme": "venice-speed-realism"
+    },
+    {
+      "id": 3,
+      "theme": "venice-life-realism"
     }
   ]
 }
