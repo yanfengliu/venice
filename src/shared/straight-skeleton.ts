@@ -100,6 +100,7 @@ let ePrev: Int32Array = new Int32Array(0);
 let fHead: Int32Array = new Int32Array(0);
 let cornerX: Float64Array = new Float64Array(0);
 let cornerY: Float64Array = new Float64Array(0);
+let eSlit: Uint8Array = new Uint8Array(0); // 1 for a wall that the outline walks both ways: a slit with no width
 
 // Skeleton nodes (local coordinates, time of creation = distance from every edge that meets there).
 let nCap = 0;
@@ -181,6 +182,10 @@ const newV: number[] = [];
 let newCount = 0;
 const chg: number[] = [];
 let chgCount = 0;
+const seedA: number[] = [];
+const seedB: number[] = [];
+let seedCount = 0;
+let slits = 0;
 const tmpEp: number[] = [];
 const tmpParam: number[] = [];
 const srtSeg: number[] = [];
@@ -222,6 +227,7 @@ function reserveEdges(n: number): void {
   fHead = new Int32Array(eCap);
   cornerX = new Float64Array(eCap);
   cornerY = new Float64Array(eCap);
+  eSlit = new Uint8Array(eCap);
 }
 
 function reserveNodes(n: number): void {
@@ -285,8 +291,24 @@ function earTwice(pts: readonly number[], i: number, n: number): number {
   return Math.abs((pts[2 * i] - pts[2 * p]) * (pts[2 * q + 1] - pts[2 * i + 1]) - (pts[2 * i + 1] - pts[2 * p + 1]) * (pts[2 * q] - pts[2 * i]));
 }
 
-/** Copy of a ring without its repeated closing vertex, near-duplicate vertices and collinear vertices; null when fewer than three vertices remain. A vertex stays if dropping it would cost more area than the budget has left. */
-function cleanRing(ring: readonly number[]): number[] | null {
+/** Whether the outline passes through vertex i of the ring being cleaned a second time (in this ring or in another): a pinch, which has to stay a vertex even on a straight wall. */
+function passesTwice(pts: readonly number[], i: number, self: readonly number[], given: readonly (readonly number[])[]): boolean {
+  const x = pts[2 * i];
+  const y = pts[2 * i + 1];
+  for (let k = 0; k < pts.length; k += 2) {
+    if (k !== 2 * i && pts[k] === x && pts[k + 1] === y) return true;
+  }
+  for (const ring of given) {
+    if (ring === self) continue;
+    for (let k = 0; k + 1 < ring.length; k += 2) {
+      if (ring[k] === x && ring[k + 1] === y) return true;
+    }
+  }
+  return false;
+}
+
+/** Copy of a ring without its repeated closing vertex, near-duplicate vertices and collinear vertices; null when fewer than three vertices remain. A vertex stays if dropping it would cost more area than the budget has left, or if the outline passes through it twice. */
+function cleanRing(ring: readonly number[], given: readonly (readonly number[])[]): number[] | null {
   if (ring.length < 6 || ring.length % 2 !== 0) return null;
   const pts: number[] = [];
   for (let i = 0; i < ring.length; i += 1) {
@@ -320,7 +342,7 @@ function cleanRing(ring: readonly number[]): number[] | null {
       const cross = Math.abs(ax * by - ay * bx);
       if (cross > COLLINEAR_SIN * la * lb || ax * bx + ay * by <= 0) continue;
       const chord = Math.sqrt((ax + bx) * (ax + bx) + (ay + by) * (ay + by));
-      if (cross < COLLINEAR_OFFSET * chord && cross <= 2 * cleanBudget) {
+      if (cross < COLLINEAR_OFFSET * chord && cross <= 2 * cleanBudget && !passesTwice(pts, i, ring, given)) {
         drop = i;
         break;
       }
@@ -383,6 +405,51 @@ function edgesMeet(i: number, j: number, eps: number): boolean {
   const i2 = eEnd[i];
   const j2 = eEnd[j];
   return segmentsMeet(nX[i], nY[i], nX[i2], nY[i2], nX[j], nY[j], nX[j2], nY[j2], eps);
+}
+
+/** Footprint edges i and j touch. True when they only share coinciding corners (which are noted, to be opened into separate wedges), false when they cross or lie along each other. */
+function pinch(i: number, j: number): boolean {
+  const i2 = eEnd[i];
+  const j2 = eEnd[j];
+  const ss = cornersCoincide(i, j);
+  const se = cornersCoincide(i, j2);
+  const es = cornersCoincide(i2, j);
+  const ee = cornersCoincide(i2, j2);
+  const count = (ss ? 1 : 0) + (se ? 1 : 0) + (es ? 1 : 0) + (ee ? 1 : 0);
+  if (count === 2) {
+    // The same wall walked both ways is a slit with no width; the same way twice is not an outline.
+    if (!(se && es)) return false;
+    seed(i, j2);
+    seed(i2, j);
+    eSlit[i] = 1;
+    eSlit[j] = 1;
+    slits += 1;
+    return true;
+  }
+  if (count !== 1) return false;
+  const p = ss || se ? i : i2;
+  const a = ss || se ? i2 : i;
+  const q = ss || es ? j : j2;
+  const b = ss || es ? j2 : j;
+  const ux = nX[a] - nX[p];
+  const uy = nY[a] - nY[p];
+  const vx = nX[b] - nX[q];
+  const vy = nY[b] - nY[q];
+  // Leaving the shared corner the same way, the two walls overlap.
+  if (ux * vx + uy * vy > 0 && Math.abs(ux * vy - uy * vx) <= epsX * (Math.sqrt(ux * ux + uy * uy) + Math.sqrt(vx * vx + vy * vy))) return false;
+  seed(p, q);
+  return true;
+}
+
+/** Two footprint corners are one point only when they were given as exactly the same point: the faces around a pinch share it as a vertex, so nearly the same is not enough. */
+function cornersCoincide(a: number, b: number): boolean {
+  return cornerX[a] === cornerX[b] && cornerY[a] === cornerY[b];
+}
+
+function seed(a: number, b: number): void {
+  seedA[seedCount] = a;
+  seedB[seedCount] = b;
+  seedCount += 1;
 }
 
 /** Even-odd test of a local point against the footprint ring that occupies corners [start, start + n). */
@@ -773,6 +840,8 @@ function resolve(t: number): boolean {
   // not reached yet.
   const limit = t + epsT;
   const reach = epsX * epsX;
+  for (let k = 0; k < seedCount; k += 1) union(seedA[k], seedB[k]);
+  seedCount = 0;
   for (let i = 0; i < liveCount; i += 1) {
     const v = live[i];
     if (vTc[v] <= limit) {
@@ -1037,12 +1106,31 @@ function simpleFaceArea(o: readonly number[], eps: number): number {
   return area;
 }
 
+/** For each given ring, which of its walls (indexed by their end vertex) are walked both ways somewhere in the footprint: slits with no width. */
+function slitsOf(given: readonly (readonly number[])[]): Uint8Array[] {
+  const marks = given.map((r) => new Uint8Array(r.length >> 1));
+  for (let a = 0; a < given.length; a += 1) {
+    const r = given[a];
+    for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+      for (let b = 0; b < given.length; b += 1) {
+        const q = given[b];
+        for (let k = 0, l = q.length - 2; k < q.length; l = k, k += 2) {
+          if (r[j] === q[k] && r[j + 1] === q[k + 1] && r[i] === q[l] && r[i + 1] === q[l + 1]) marks[a][i >> 1] = 1;
+        }
+      }
+    }
+  }
+  return marks;
+}
+
 /** The same inside-and-clearance test against the rings exactly as they were given, for footprints whose outline cleaning has moved (by up to a centimetre). */
-function fitsGiven(given: readonly (readonly number[])[], x: number, y: number, t: number): boolean {
+function fitsGiven(given: readonly (readonly number[])[], skip: readonly Uint8Array[] | null, x: number, y: number, t: number): boolean {
   let inside = false;
   let best = Infinity;
-  for (const r of given) {
+  for (let g = 0; g < given.length; g += 1) {
+    const r = given[g];
     for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+      if (skip !== null && skip[g][i >> 1] === 1) continue;
       const ax = r[j];
       const ay = r[j + 1];
       const bx = r[i];
@@ -1087,7 +1175,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   }
   if (!(givenArea > MIN_AREA)) return fail('footprint encloses no area');
   cleanBudget = CLEAN_SHARE * Math.max(0.05, 0.001 * givenArea);
-  const first = cleanRing(outer);
+  const first = cleanRing(outer, given);
   if (first === null) return fail('outer ring has fewer than three distinct vertices');
   let area = signedArea(first);
   if (area < 0) {
@@ -1098,7 +1186,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   const rings: number[][] = [first];
   let altered = first.length !== outer.length;
   for (let h = 1; h < given.length; h += 1) {
-    const ring = cleanRing(given[h]);
+    const ring = cleanRing(given[h], given);
     if (ring === null) return fail('courtyard ring is degenerate');
     const a = signedArea(ring);
     if (a > 0) reverseRing(ring);
@@ -1151,6 +1239,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
       eEnd[id] = base + (i + 1 === n ? 0 : i + 1);
       ePrev[id] = base + (i === 0 ? n - 1 : i - 1);
       fHead[id] = -1;
+      eSlit[id] = 0;
     }
     base += n;
   }
@@ -1166,30 +1255,30 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     eC[e] = eNx[e] * nX[e] + eNy[e] * nY[e];
   }
 
-  // ---- the footprint must be a simple polygon with its courtyards strictly inside and apart ----
-  base = 0;
-  for (let r = 0; r < rings.length; r += 1) {
-    const n = rings[r].length >> 1;
-    for (let i = base; i < base + n; i += 1) {
-      for (let j = i + 2; j < base + n; j += 1) {
-        if (i === base && j === base + n - 1) continue;
-        if (edgesMeet(i, j, touchEps)) return fail('ring crosses or touches itself');
-      }
-      for (let j = base + n; j < n0; j += 1) {
-        if (edgesMeet(i, j, touchEps)) return fail(r === 0 ? 'courtyard crosses the outer ring' : 'courtyards cross each other');
-      }
+  // ---- the footprint must be a simple polygon with its courtyards inside and apart ----
+  // The one kind of contact allowed is a pinch: corners of the outline that coincide (a courtyard touching the
+  // outer wall at a corner, or a keyhole slit joining a courtyard to the outside). Those corners are opened
+  // into separate wavefront wedges before the shrink starts.
+  seedCount = 0;
+  slits = 0;
+  for (let i = 0; i < n0; i += 1) {
+    for (let j = i + 1; j < n0; j += 1) {
+      if (eEnd[i] === j || eEnd[j] === i) continue;
+      if (edgesMeet(i, j, touchEps) && !pinch(i, j)) return fail('rings cross or run along each other');
     }
-    base += n;
   }
   const outerN = first.length >> 1;
   base = outerN;
   for (let r = 1; r < rings.length; r += 1) {
     const n = rings[r].length >> 1;
-    if (!insideRing(nX[base], nY[base], 0, outerN)) return fail('courtyard lies outside the outer ring');
+    // A point on the courtyard's first wall, clear of any corner it may share with another ring.
+    const mx = (nX[base] + nX[base + 1]) / 2;
+    const my = (nY[base] + nY[base + 1]) / 2;
+    if (!insideRing(mx, my, 0, outerN)) return fail('courtyard lies outside the outer ring');
     let other = outerN;
     for (let q = 1; q < rings.length; q += 1) {
       const m = rings[q].length >> 1;
-      if (q !== r && insideRing(nX[base], nY[base], other, m)) return fail('courtyard lies inside another courtyard');
+      if (q !== r && insideRing(mx, my, other, m)) return fail('courtyard lies inside another courtyard');
       other += m;
     }
     base += n;
@@ -1203,9 +1292,11 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     vNext[i] = eEnd[i];
     vPrev[eEnd[i]] = i;
   }
-  for (let i = 0; i < n0; i += 1) {
-    vTc[i] = collapseTime(i, 0);
-    if (vConvex[i] === 0) fullHit(i, 0);
+  if (seedCount > 0 && !resolve(0)) return fail('pinched outline could not be opened');
+  for (let i = 0; i < liveCount; i += 1) {
+    const v = live[i];
+    vTc[v] = collapseTime(v, 0);
+    if (vConvex[v] === 0) fullHit(v, 0);
   }
   let budget = 8 * n0 + 64;
   while (liveCount > 0) {
@@ -1231,13 +1322,19 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     if (dx * dx + dy * dy < MERGE_TOL * MERGE_TOL) nodeUnion(a, b);
   }
 
+  // Corners that have become one node must be one point exactly, or the faces around them would not share it.
+  for (let i = 0; i < n0; i += 1) {
+    const r = nodeFind(i);
+    if (r !== i && (cornerX[r] !== cornerX[i] || cornerY[r] !== cornerY[i])) return fail('separate footprint corners fall into one skeleton node');
+  }
+
   // ---- chain each face's arcs into its outline, starting with the eave ----
   const faces: RoofFace[] = [];
   let maxDist = 0;
   let sum = 0;
   for (let e = 0; e < n0; e += 1) {
-    const start = e;
-    const end = eEnd[e];
+    const start = nodeFind(e);
+    const end = nodeFind(eEnd[e]);
     let m = 0;
     for (let h = fHead[e]; h >= 0; h = hNext[h]) {
       const a = nodeFind(hFrom[h]);
@@ -1247,7 +1344,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
       faceTo[m] = b;
       m += 1;
     }
-    const outline: number[] = [cornerX[start], cornerY[start], cornerX[end], cornerY[end]];
+    const outline: number[] = [cornerX[e], cornerY[e], cornerX[eEnd[e]], cornerY[eEnd[e]]];
     const dist: number[] = [0, 0];
     let at = end;
     let used = 0;
@@ -1271,6 +1368,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
       if (nT[at] > maxDist) maxDist = nT[at];
     }
     if (used !== m) return fail('face has arcs outside its outline');
+    if (outline.length === 4) continue; // one side of a slit with no width: it carries no roof
     const faceArea = simpleFaceArea(outline, touchEps);
     if (faceArea < 0) return fail('face is not a simple counter-clockwise polygon');
     sum += faceArea;
@@ -1280,6 +1378,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
   if (altered && Math.abs(sum - givenArea) > GIVEN_SHARE * Math.max(0.05, 0.001 * givenArea)) return fail('cleaning changed the footprint area too much');
 
   // ---- every node lies inside the footprint, no higher than its clearance to the walls allows ----
+  const skip = altered && slits > 0 ? slitsOf(given) : null;
   let m = 0;
   for (let n = n0; n < nCount; n += 1) {
     if (nAlias[n] !== n) continue;
@@ -1288,6 +1387,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     let inside = false;
     let best = Infinity;
     for (let e = 0; e < n0; e += 1) {
+      if (eSlit[e] === 1) continue; // a slit with no width is not a wall (and its two sides cancel in the count)
       const b = eEnd[e];
       const ax = nX[e];
       const ay = nY[e];
@@ -1307,7 +1407,7 @@ export function straightSkeleton(outer: readonly number[], holes?: readonly (rea
     const clearance = Math.sqrt(best);
     if (!inside && clearance > CLEARANCE_TOL) return fail('skeleton node lies outside the footprint');
     if (clearance < nT[n] - CLEARANCE_TOL) return fail('skeleton node is higher than its clearance allows');
-    if (altered && !fitsGiven(given, x + ox, y + oy, nT[n])) return fail('cleaning moved the outline too far from a skeleton node');
+    if (altered && !fitsGiven(given, skip, x + ox, y + oy, nT[n])) return fail('cleaning moved the outline too far from a skeleton node');
     nodeOrder[m] = n;
     m += 1;
   }
