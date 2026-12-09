@@ -55,10 +55,12 @@ const EPS_TIME = 1e-9;
 const EPS_SPACE = 1e-7;
 /** Rings that come this close to themselves or each other are rejected as self-touching. */
 const EPS_TOUCH = 1e-9;
-/** |n_a + n_b|^2 below this means the two edges run exactly opposite ways. */
+/** |n_a + n_b|^2 below this means the two edges run exactly opposite ways and no vertex can sit between them. */
 const UTURN_S2 = 1e-18;
 /** A vertex turning left by less than this (sine) counts as straight, and so may run into things. */
 const CONVEX_EPS = 1e-9;
+/** Two edges leaving a place within about a degree of one direction may be the sides of a closed strip. */
+const STRIP_COS = 0.9998;
 /** Closing speeds below this are not closing. */
 const RATE_EPS = 1e-12;
 /** Skeleton nodes joined by an arc shorter than this are output as one node (metres). */
@@ -672,25 +674,37 @@ function mergeEndpoints(p: number, q: number, t: number): void {
   }
 }
 
-/** Edge a arrives at place E and edge b leaves it along the same line, running opposite ways: the strip between them has closed. Remove their overlap, which becomes a ridge. */
+/** Whether edge a, arriving at place E, and edge b, leaving it, are the two sides of a strip that has closed: they run back along one another, and the nearer of their far ends lies on the other edge. Judged on positions rather than on the edges being exactly parallel, so that a strip between nearly parallel walls closes the same way whichever side of parallel the rounding fell. */
+function closedStrip(a: number, b: number, E: number): boolean {
+  const la = sgLine[a];
+  const lb = sgLine[b];
+  const ax = -eDx[la];
+  const ay = -eDy[la];
+  const bx = eDx[lb];
+  const by = eDy[lb];
+  const fa = sgFrom[a];
+  const fb = sgTo[b];
+  if (fa === fb) return true; // two edges between the same two places enclose nothing
+  if (ax * bx + ay * by < STRIP_COS) return false;
+  const rax = epX[fa] - epX[E];
+  const ray = epY[fa] - epY[E];
+  const rbx = epX[fb] - epX[E];
+  const rby = epY[fb] - epY[E];
+  const sa = rax * ax + ray * ay;
+  const sb = rbx * bx + rby * by;
+  const off = sa <= sb ? rax * by - ray * bx : rbx * ay - rby * ax;
+  return Math.abs(off) <= epsX;
+}
+
+/** Edge a arrives at place E and edge b leaves it back along the same line: the strip between them has closed. Remove their overlap, which becomes a ridge. */
 function zip(a: number, b: number, E: number, t: number): void {
   const lb = sgLine[b];
   const la = sgLine[a];
   let far = sgFrom[a];
   const fb = sgTo[b];
   if (far !== fb) {
-    const dx = eDx[lb];
-    const dy = eDy[lb];
-    const sa = (epX[far] - epX[E]) * dx + (epY[far] - epY[E]) * dy;
-    const sb = (epX[fb] - epX[E]) * dx + (epY[fb] - epY[E]) * dy;
-    if (sa <= epsX) {
-      mergeEndpoints(E, far, t);
-      return;
-    }
-    if (sb <= epsX) {
-      mergeEndpoints(E, fb, t);
-      return;
-    }
+    const sa = (epX[E] - epX[far]) * eDx[la] + (epY[E] - epY[far]) * eDy[la];
+    const sb = (epX[fb] - epX[E]) * eDx[lb] + (epY[fb] - epY[E]) * eDy[lb];
     if (Math.abs(sa - sb) <= epsX) {
       mergeEndpoints(far, fb, t);
     } else if (sa < sb) {
@@ -740,14 +754,26 @@ function resolve(t: number): boolean {
   newCount = 0;
   chgCount = 0;
 
-  // 1. Which vertices meet.
+  // 1. Which vertices meet. An event belongs to this instant when it is due within the time tolerance and
+  // the vertices involved are already within the space tolerance of where it happens; the second condition
+  // is what keeps a very fast vertex (between nearly opposite edges) from being merged with a place it has
+  // not reached yet.
   const limit = t + epsT;
+  const reach = epsX * epsX;
   for (let i = 0; i < liveCount; i += 1) {
     const v = live[i];
-    if (vTc[v] <= limit) union(v, vNext[v]);
+    if (vTc[v] <= limit) {
+      const w = vNext[v];
+      const dt = vTc[v] - t;
+      if (dt * dt * Math.max(vSp[v], vSp[w]) <= reach) union(v, w);
+    }
     if (vTh[v] <= limit) {
-      hitX[hitCount] = v;
-      hitCount += 1;
+      const u = vHs[v];
+      const dt = vTh[v] - t;
+      if (dt * dt * Math.max(vSp[v], vSp[u], vSp[vNext[u]]) <= reach) {
+        hitX[hitCount] = v;
+        hitCount += 1;
+      }
     }
   }
   for (let i = 0; i < hitCount; i += 1) {
@@ -832,7 +858,7 @@ function resolve(t: number): boolean {
   }
   for (let i = 0; i < splitCount; i += 1) addSeg(splitSeg[i], t);
 
-  // 4. Close every strip whose two sides have met.
+  // 4. Close every strip whose two sides have met, and every edge that has no length left.
   let budget = 64 + 8 * liveCount;
   for (let again = true; again; ) {
     again = false;
@@ -841,14 +867,17 @@ function resolve(t: number): boolean {
     search: for (let a = 0; a < sgCount; a += 1) {
       if (sgAlive[a] === 0) continue;
       const E = sgTo[a];
+      const F = sgFrom[a];
+      const lx = epX[E] - epX[F];
+      const ly = epY[E] - epY[F];
+      if (lx * lx + ly * ly <= reach) {
+        mergeEndpoints(epActive[E] === 1 ? E : F, epActive[E] === 1 ? F : E, t);
+        again = true;
+        break;
+      }
       if (epActive[E] === 0) continue;
-      const la = sgLine[a];
       for (let b = 0; b < sgCount; b += 1) {
-        if (sgAlive[b] === 0 || sgFrom[b] !== E) continue;
-        const lb = sgLine[b];
-        const sx = eNx[la] + eNx[lb];
-        const sy = eNy[la] + eNy[lb];
-        if (sx * sx + sy * sy >= UTURN_S2) continue;
+        if (sgAlive[b] === 0 || sgFrom[b] !== E || !closedStrip(a, b, E)) continue;
         zip(a, b, E, t);
         again = true;
         break search;
