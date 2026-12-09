@@ -1,0 +1,51 @@
+# Venice life realism: crowds, water and boats, the city's look, people at work
+
+Status: active
+Owner: Claude Code session (main agent)
+Created: 2026-12-09
+Updated: 2026-12-09
+
+## Problem and outcome
+
+On 2026-12-08 the owner reported that the project "doesn't look realistic enough", and on 2026-12-09 asked to look for other things that would make it more realistic, "including simulation details, graphics, etc.", and to check how the airport project does it. Work Unit 2 fixed the look of roofs, domes, churches, water and light; this unit makes the life of the city believable to someone who knows Venice.
+
+Measured at the app's opening (seed 7, 11:30) with `tools/studies/crowd.ts` before this work: 54 % of walkers moved at exactly the same speed; 437 standing people were within 0.35 m of someone else, most of them heaped on street nodes; heads swung round at up to 1,800° a second; visitors inside shops, cafés and museums were drawn standing in the street; a visitor going to see a campo picked any of the twelve alike; and at 03:00 all 48 porters stood in the street.
+
+Outcome: each such thing is found by a study, fixed in the simulation or the renderer, and held by a deterministic test that is shown to fail when the fix is undone.
+
+## Scope
+
+Included, in milestones each merged to `main`:
+
+- **R1 Crowds, bridges and water.** Walking pace and height per person; standing places for anyone who stops (visiting a campo, waiting for a boat, a porter between jobs), kept apart across neighbouring nodes and off bridges; people indoors not drawn; a turn rate; keeping to one side of the street, on the paving, and to the middle of bridges; campi drawing visitors and residents as they really do; porters indoors at night. Delegated within R1: every bridge joined to the streets at both ends (`tools/osm/`, regenerated data); tide, boat wakes and gondola speed (`src/sim/water/`, `src/sim/marine/`).
+- **R2 Boats.** Chosen from a boat study in the same way (boarding over the pontoon, riders aboard, how boats turn, gondola routes, the night vaporetto service, moored boats).
+- **R3 The city's look.** Chosen from full-resolution captures and close-ups (facades, bridges, churches, night lighting, Piazza San Marco, the horizon and San Michele).
+- **R4 People at work.** Chosen from a study (shop and café staff, seating, gondoliers rowing, groups walking together, luggage, distant figures).
+
+Excluded: Work Unit 2's timing gates (that unit's own work); the size of the simulated population, which leaves Piazza San Marco with about twenty people at midday (raising it changes the economy's results and the frame budget, so it needs the owner's decision); new runtime dependencies; save files; mobile.
+
+Dependencies: R1 is built on Work Unit 2's branch `fast-real` (its start-up code), so it reaches `main` after Work Unit 2 does. Boundaries: `src/sim/` and `src/shared/` stay free of three.js and the DOM, take every random number from the seeded source, and keep `stepFullSecond` bit-identical to ten `stepMove` calls; `src/sim/behaviour/` loads nothing outside itself; `public/data/*.json` changes only through `tools/osm/`.
+
+## Approach
+
+Airport's method: a study script in `tools/studies/` measures, from the app's own start (`src/sim/start.ts`), what someone who knows the place would see wrong; the fix follows; a test in the same measures holds the whole class; and a mutation proof (undo the fix, watch the test fail) shows the test can fail. Per-person traits come from one seeded draw per person, hashed, so adding a trait does not move any other random draw. Pinned results (`test/startup-equivalence.test.ts`, `test/people-layer-equivalence.test.ts`) change on purpose once per milestone, re-derived by their documented procedures, with the reason written in each test's header. Lasting choices go to [architecture-and-realism.md](../../design/architecture-and-realism.md).
+
+## Acceptance criteria
+
+- [ ] **R1 crowds.** `test/crowd.test.ts` and the height check in `test/people-layer-view.test.ts` pass, and each fails under its mutation (list in Implementation steps). The crowd study at seed 7, 11:30 shows no two standing people within 0.35 m at any second of ten minutes, no turn faster than 270° a second and no step over 0.20 m.
+- [ ] **R1 bridges and water.** The helpers' tests pass on the merged tree and fail under their mutations; captures show no bridge ending in mid-air or water.
+- [ ] **Each milestone.** `npm run typecheck`, `npm test`, `npm run build`, `npm run audit` and `npm run visual` pass on the merged tree (the timing gates as Work Unit 2 leaves them); captures and close-ups inspected at full resolution; bounded independent review recorded under `reviews/`.
+- [ ] **Records.** Each owner-visible defect class in `docs/learning/defect-register.md` with its test; the design document describes standing places, lanes in the simulation and per-person traits.
+
+## Implementation steps
+
+- [x] Study tooling: `tools/studies/study.ts`, `tools/studies/crowd.ts`, and `src/sim/start.ts` (the app's start sequence, shared by the app, tests and studies).
+- [x] R1 crowd fixes in `src/sim/people/` (traits, standing places, movement) and `src/render/dynamic/people-layer.ts` (stature; lane offset now from the simulation).
+- [x] R1 crowd tests and mutation proofs. Each mutation was applied alone, `test/crowd.test.ts` run, and the file restored: pace spread 0 fails the pace check; stature spread 0 the height check; a turn rate of 100 rad/s the turn check; walking to a standing place at three times the pace, or a lane shift of 5 m/s, the step check; no lane offset, a lane that ignores walls, or no lookahead before bridges the lane check; drawing people indoors the stacking, indoors and night checks; ignoring campo appeal the San Marco check; residents ignoring distance the near-home check; no places around a node the stacking and standing-place checks; places beside bridges the standing-place check; porters out all night the night check; no standing places, or places shared between nodes, the stacking check; no second look at a full node the full-place check; and drawing everyone at one height the height check in `test/people-layer-view.test.ts`.
+- [ ] R1 helpers' work verified and merged into `life-realism` (bridges joined; tide, wakes, gondola speed).
+- [ ] R1 pinned results re-derived, gates, captures, review; merge after Work Unit 2.
+- [ ] R2, R3, R4, each from its study.
+
+## Outcome
+
+Pending.
