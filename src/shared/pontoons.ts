@@ -2,7 +2,16 @@
 // Shared single source of truth between rendering (props.ts), marine navigation/berthing (marine.ts),
 // and geometry tests (geometry.test.ts) so zero vessel hulls ever intersect a floating pontoon (F0).
 
-import { alongFlatPolyline, closestOnSegment, pointInFlatRing } from './geo.ts';
+import {
+  alongFlatPolyline,
+  alongIndexedPolyline,
+  hypot2,
+  indexFlatPolyline,
+  pointInFlatRing,
+  pointSegmentDistance,
+  POLYLINE_SAMPLE,
+  type FlatPolylineIndex,
+} from './geo.ts';
 import type { BuildingData, CanalEdge, Canals, Land } from './layout.ts';
 
 export interface PontoonPose {
@@ -49,6 +58,31 @@ export function buildingsSignature(buildings?: readonly BuildingData[]): string 
   return `${buildings.length}:${h1 >>> 0}:${h2 >>> 0}`;
 }
 
+/** One separating-axis test of `obbOverlap` along (ux, uy): true when the boxes are apart on that axis. */
+function obbSeparatedOn(
+  dx: number,
+  dy: number,
+  ux: number,
+  uy: number,
+  a0x: number,
+  a0y: number,
+  a1x: number,
+  a1y: number,
+  hlA: number,
+  hbA: number,
+  b0x: number,
+  b0y: number,
+  b1x: number,
+  b1y: number,
+  hlB: number,
+  hbB: number,
+): boolean {
+  const dist = Math.abs(dx * ux + dy * uy);
+  const rA = Math.abs(a0x * ux + a0y * uy) * hlA + Math.abs(a1x * ux + a1y * uy) * hbA;
+  const rB = Math.abs(b0x * ux + b0y * uy) * hlB + Math.abs(b1x * ux + b1y * uy) * hbB;
+  return dist > rA + rB;
+}
+
 /** 2D SAT overlap test between two oriented boxes with extra separation margin on all sides. */
 export function obbOverlap(
   ax: number,
@@ -71,21 +105,54 @@ export function obbOverlap(
   const dy = by - ay;
   const maxR = Math.hypot(hlA, hbA) + Math.hypot(hlB, hbB);
   if (dx * dx + dy * dy > maxR * maxR) return false;
+  return obbAxesOverlap(dx, dy, Math.cos(ah), Math.sin(ah), hlA, hbA, Math.cos(bh), Math.sin(bh), hlB, hbB);
+}
 
-  const ca = Math.cos(ah);
-  const sa = Math.sin(ah);
-  const cb = Math.cos(bh);
-  const sb = Math.sin(bh);
-  const a0x = ca, a0y = sa, a1x = -sa, a1y = ca;
-  const b0x = cb, b0y = sb, b1x = -sb, b1y = cb;
+/**
+ * The four separating-axis tests of `obbOverlap` for boxes whose centres are (dx, dy) apart, given each box's
+ * heading cosine and sine and its half extents (A's already grown by the margin). Callers that test one box
+ * against many pass the cosines and sines they already hold; the arithmetic is the same as in `obbOverlap`.
+ */
+function obbAxesOverlap(
+  dx: number,
+  dy: number,
+  ca: number,
+  sa: number,
+  hlA: number,
+  hbA: number,
+  cb: number,
+  sb: number,
+  hlB: number,
+  hbB: number,
+): boolean {
+  // Box axes: a0 = (ca, sa), a1 = (-sa, ca), b0 = (cb, sb), b1 = (-sb, cb).
+  return !(
+    obbSeparatedOn(dx, dy, ca, sa, ca, sa, -sa, ca, hlA, hbA, cb, sb, -sb, cb, hlB, hbB) ||
+    obbSeparatedOn(dx, dy, -sa, ca, ca, sa, -sa, ca, hlA, hbA, cb, sb, -sb, cb, hlB, hbB) ||
+    obbSeparatedOn(dx, dy, cb, sb, ca, sa, -sa, ca, hlA, hbA, cb, sb, -sb, cb, hlB, hbB) ||
+    obbSeparatedOn(dx, dy, -sb, cb, ca, sa, -sa, ca, hlA, hbA, cb, sb, -sb, cb, hlB, hbB)
+  );
+}
 
-  const sep = (ux: number, uy: number): boolean => {
-    const dist = Math.abs(dx * ux + dy * uy);
-    const rA = Math.abs(a0x * ux + a0y * uy) * hlA + Math.abs(a1x * ux + a1y * uy) * hbA;
-    const rB = Math.abs(b0x * ux + b0y * uy) * hlB + Math.abs(b1x * ux + b1y * uy) * hbB;
-    return dist > rA + rB;
-  };
-  return !(sep(a0x, a0y) || sep(a1x, a1y) || sep(b0x, b0y) || sep(b1x, b1y));
+// Scratch corner buffers (x0, y0, x1, y1, ...) so the distance helpers below allocate nothing per call.
+const OBB_A = new Float64Array(8);
+const OBB_B = new Float64Array(8);
+
+function writeObbCorners(out: Float64Array, cx: number, cy: number, ch: number, len: number, beam: number): void {
+  writeObbCornersTrig(out, cx, cy, Math.cos(ch), Math.sin(ch), len, beam);
+}
+
+function writeObbCornersTrig(out: Float64Array, cx: number, cy: number, c: number, s: number, len: number, beam: number): void {
+  const hl = len * 0.5;
+  const hb = beam * 0.5;
+  out[0] = cx + c * hl - s * hb;
+  out[1] = cy + s * hl + c * hb;
+  out[2] = cx - c * hl - s * hb;
+  out[3] = cy - s * hl + c * hb;
+  out[4] = cx - c * hl + s * hb;
+  out[5] = cy - s * hl - c * hb;
+  out[6] = cx + c * hl + s * hb;
+  out[7] = cy + s * hl - c * hb;
 }
 
 /** Exact 2D Euclidean edge-to-edge distance (metres) between two oriented boxes (0 when touching/overlapping). */
@@ -101,28 +168,44 @@ export function obbEdgeDistance(
   bLen: number,
   bBeam: number,
 ): number {
-  if (obbOverlap(ax, ay, ah, aLen, aBeam, bx, by, bh, bLen, bBeam, 0)) return 0;
-  const corners = (cx: number, cy: number, ch: number, len: number, beam: number): [number, number][] => {
-    const c = Math.cos(ch);
-    const s = Math.sin(ch);
-    const hl = len * 0.5;
-    const hb = beam * 0.5;
-    return [
-      [cx + c * hl - s * hb, cy + s * hl + c * hb],
-      [cx - c * hl - s * hb, cy - s * hl + c * hb],
-      [cx - c * hl + s * hb, cy - s * hl - c * hb],
-      [cx + c * hl + s * hb, cy + s * hl - c * hb],
-    ];
-  };
-  const cA = corners(ax, ay, ah, aLen, aBeam);
-  const cB = corners(bx, by, bh, bLen, bBeam);
+  return obbEdgeDistanceTrig(ax, ay, Math.cos(ah), Math.sin(ah), aLen, aBeam, bx, by, Math.cos(bh), Math.sin(bh), bLen, bBeam);
+}
+
+/** `obbEdgeDistance` for callers that already hold each box's heading cosine and sine (same arithmetic). */
+function obbEdgeDistanceTrig(
+  ax: number,
+  ay: number,
+  ca: number,
+  sa: number,
+  aLen: number,
+  aBeam: number,
+  bx: number,
+  by: number,
+  cb: number,
+  sb: number,
+  bLen: number,
+  bBeam: number,
+): number {
+  // obbOverlap(..., 0): half extents with a zero margin added, the reach test, then the four axes.
+  const hlA = aLen * 0.5 + 0;
+  const hbA = aBeam * 0.5 + 0;
+  const hlB = bLen * 0.5;
+  const hbB = bBeam * 0.5;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const maxR = Math.hypot(hlA, hbA) + Math.hypot(hlB, hbB);
+  if (!(dx * dx + dy * dy > maxR * maxR) && obbAxesOverlap(dx, dy, ca, sa, hlA, hbA, cb, sb, hlB, hbB)) return 0;
+  const cA = OBB_A;
+  const cB = OBB_B;
+  writeObbCornersTrig(cA, ax, ay, ca, sa, aLen, aBeam);
+  writeObbCornersTrig(cB, bx, by, cb, sb, bLen, bBeam);
   let best = Infinity;
   for (let i = 0; i < 4; i += 1) {
     for (let j = 0; j < 4; j += 1) {
       const jn = (j + 1) & 3;
-      const d1 = closestOnSegment(cA[i], cB[j], cB[jn]).distance;
+      const d1 = pointSegmentDistance(cA[i * 2], cA[i * 2 + 1], cB[j * 2], cB[j * 2 + 1], cB[jn * 2], cB[jn * 2 + 1]);
       if (d1 < best) best = d1;
-      const d2 = closestOnSegment(cB[i], cA[j], cA[jn]).distance;
+      const d2 = pointSegmentDistance(cB[i * 2], cB[i * 2 + 1], cA[j * 2], cA[j * 2 + 1], cA[jn * 2], cA[jn * 2 + 1]);
       if (d2 < best) best = d2;
     }
   }
@@ -143,32 +226,62 @@ export const VAPORETTO_HULL_POLYGON: readonly (readonly [number, number])[] = [
   [-11.8, 1.85],
 ];
 
-function convexPolysOverlap(a: readonly [number, number][], b: readonly [number, number][]): boolean {
-  const separatedBy = (poly: readonly [number, number][]): boolean => {
-    for (let i = 0; i < poly.length; i += 1) {
-      const p0 = poly[i];
-      const p1 = poly[(i + 1) % poly.length];
-      const nx = -(p1[1] - p0[1]);
-      const ny = p1[0] - p0[0];
-      let minA = Infinity;
-      let maxA = -Infinity;
-      for (let k = 0; k < a.length; k += 1) {
-        const d = a[k][0] * nx + a[k][1] * ny;
-        if (d < minA) minA = d;
-        if (d > maxA) maxA = d;
-      }
-      let minB = Infinity;
-      let maxB = -Infinity;
-      for (let k = 0; k < b.length; k += 1) {
-        const d = b[k][0] * nx + b[k][1] * ny;
-        if (d < minB) minB = d;
-        if (d > maxB) maxB = d;
-      }
-      if (maxA < minB || maxB < minA) return true;
+const HULL_N = VAPORETTO_HULL_POLYGON.length;
+const HULL_ALONG = Float64Array.from(VAPORETTO_HULL_POLYGON, (p) => p[0]);
+const HULL_ACROSS = Float64Array.from(VAPORETTO_HULL_POLYGON, (p) => p[1]);
+/** Largest |along| and |across| of the hull polygon: the hull lies inside this box around its centre. */
+const HULL_HALF_LEN = Math.max(...VAPORETTO_HULL_POLYGON.map((p) => Math.abs(p[0])));
+const HULL_HALF_BEAM = Math.max(...VAPORETTO_HULL_POLYGON.map((p) => Math.abs(p[1])));
+// Scratch world-space outlines (x0, y0, x1, y1, ...) of the hull and the pontoon deck.
+const HULL_PTS = new Float64Array(HULL_N * 2);
+const RECT_PTS = new Float64Array(8);
+
+/** True when no edge normal of the `n`-point outline `poly` separates the hull outline from the deck outline. */
+function outlineSeparates(poly: Float64Array, n: number): boolean {
+  for (let i = 0; i < n; i += 1) {
+    const i1 = (i + 1) % n;
+    const nx = -(poly[i1 * 2 + 1] - poly[i * 2 + 1]);
+    const ny = poly[i1 * 2] - poly[i * 2];
+    let minA = Infinity;
+    let maxA = -Infinity;
+    for (let k = 0; k < HULL_N; k += 1) {
+      const d = HULL_PTS[k * 2] * nx + HULL_PTS[k * 2 + 1] * ny;
+      if (d < minA) minA = d;
+      if (d > maxA) maxA = d;
     }
-    return false;
-  };
-  return !separatedBy(a) && !separatedBy(b);
+    let minB = Infinity;
+    let maxB = -Infinity;
+    for (let k = 0; k < 4; k += 1) {
+      const d = RECT_PTS[k * 2] * nx + RECT_PTS[k * 2 + 1] * ny;
+      if (d < minB) minB = d;
+      if (d > maxB) maxB = d;
+    }
+    if (maxA < minB || maxB < minA) return true;
+  }
+  return false;
+}
+
+/** Fill the scratch outlines for a hull at (vx, vy, vh) and a deck at (px, py, ph); true when they overlap. */
+function loadHullAndDeck(
+  vx: number,
+  vy: number,
+  vh: number,
+  px: number,
+  py: number,
+  ph: number,
+  pLen: number,
+  pWidth: number,
+): boolean {
+  const vc = Math.cos(vh);
+  const vs = Math.sin(vh);
+  for (let k = 0; k < HULL_N; k += 1) {
+    const l = HULL_ALONG[k];
+    const b = HULL_ACROSS[k];
+    HULL_PTS[k * 2] = vx + vc * l - vs * b;
+    HULL_PTS[k * 2 + 1] = vy + vs * l + vc * b;
+  }
+  writeObbCorners(RECT_PTS, px, py, ph, pLen, pWidth);
+  return !outlineSeparates(HULL_PTS, HULL_N) && !outlineSeparates(RECT_PTS, 4);
 }
 
 /**
@@ -185,38 +298,112 @@ export function vaporettoHullPontoonDistance(
   pLen: number,
   pWidth: number,
 ): number {
-  const vc = Math.cos(vh);
-  const vs = Math.sin(vh);
-  const hull: [number, number][] = VAPORETTO_HULL_POLYGON.map(([l, b]) => [
-    vx + vc * l - vs * b,
-    vy + vs * l + vc * b,
-  ]);
-  const pc = Math.cos(ph);
-  const ps = Math.sin(ph);
-  const hl = pLen * 0.5;
-  const hb = pWidth * 0.5;
-  const rect: [number, number][] = [
-    [px + pc * hl - ps * hb, py + ps * hl + pc * hb],
-    [px - pc * hl - ps * hb, py - ps * hl + pc * hb],
-    [px - pc * hl + ps * hb, py - ps * hl - pc * hb],
-    [px + pc * hl + ps * hb, py + ps * hl - pc * hb],
-  ];
-  if (convexPolysOverlap(hull, rect)) return 0;
+  if (loadHullAndDeck(vx, vy, vh, px, py, ph, pLen, pWidth)) return 0;
+  const hull = HULL_PTS;
+  const rect = RECT_PTS;
   let best = Infinity;
-  for (let i = 0; i < hull.length; i += 1) {
-    const a0 = hull[i];
-    const a1 = hull[(i + 1) % hull.length];
+  for (let i = 0; i < HULL_N; i += 1) {
+    const i1 = (i + 1) % HULL_N;
+    const a0x = hull[i * 2];
+    const a0y = hull[i * 2 + 1];
+    const a1x = hull[i1 * 2];
+    const a1y = hull[i1 * 2 + 1];
     for (let j = 0; j < 4; j += 1) {
-      const b0 = rect[j];
-      const b1 = rect[(j + 1) & 3];
-      const d1 = closestOnSegment(a0, b0, b1).distance;
+      const j1 = (j + 1) & 3;
+      const b0x = rect[j * 2];
+      const b0y = rect[j * 2 + 1];
+      const d1 = pointSegmentDistance(a0x, a0y, b0x, b0y, rect[j1 * 2], rect[j1 * 2 + 1]);
       if (d1 < best) best = d1;
-      const d2 = closestOnSegment(b0, a0, a1).distance;
+      const d2 = pointSegmentDistance(b0x, b0y, a0x, a0y, a1x, a1y);
       if (d2 < best) best = d2;
     }
   }
   return best;
 }
+
+/**
+ * Exactly `vaporettoHullPontoonDistance(...) > limitM`, usually far cheaper (a limit that is negative or not a
+ * number takes the plain comparison).
+ * First a bound: the hull lies inside a 23.6 m x 4.08 m box, so when that box and the deck are more than
+ * `limitM` (plus a hair for rounding) apart along one of their four axes, every hull point is farther than
+ * `limitM` from every deck point and the full distance cannot come out smaller. Otherwise the same point-to-edge
+ * distances are computed, stopping at the first one within the limit.
+ */
+export function vaporettoHullPontoonGapExceeds(
+  vx: number,
+  vy: number,
+  vh: number,
+  px: number,
+  py: number,
+  ph: number,
+  pLen: number,
+  pWidth: number,
+  limitM: number,
+): boolean {
+  if (!(limitM >= 0)) return vaporettoHullPontoonDistance(vx, vy, vh, px, py, ph, pLen, pWidth) > limitM;
+  const vc = Math.cos(vh);
+  const vs = Math.sin(vh);
+  const pc = Math.cos(ph);
+  const ps = Math.sin(ph);
+  const dx = px - vx;
+  const dy = py - vy;
+  const hlP = pLen * 0.5;
+  const hbP = pWidth * 0.5;
+  const cDot = Math.abs(vc * pc + vs * ps);
+  const sDot = Math.abs(vc * ps - vs * pc);
+  const far = limitM + 1e-6;
+  if (
+    Math.abs(dx * vc + dy * vs) - (HULL_HALF_LEN + cDot * hlP + sDot * hbP) > far ||
+    Math.abs(dy * vc - dx * vs) - (HULL_HALF_BEAM + sDot * hlP + cDot * hbP) > far ||
+    Math.abs(dx * pc + dy * ps) - (cDot * HULL_HALF_LEN + sDot * HULL_HALF_BEAM + hlP) > far ||
+    Math.abs(dy * pc - dx * ps) - (sDot * HULL_HALF_LEN + cDot * HULL_HALF_BEAM + hbP) > far
+  ) {
+    return true;
+  }
+  if (loadHullAndDeck(vx, vy, vh, px, py, ph, pLen, pWidth)) return 0 > limitM;
+  const hull = HULL_PTS;
+  const rect = RECT_PTS;
+  for (let i = 0; i < HULL_N; i += 1) {
+    const i1 = (i + 1) % HULL_N;
+    const a0x = hull[i * 2];
+    const a0y = hull[i * 2 + 1];
+    const a1x = hull[i1 * 2];
+    const a1y = hull[i1 * 2 + 1];
+    for (let j = 0; j < 4; j += 1) {
+      const j1 = (j + 1) & 3;
+      const b0x = rect[j * 2];
+      const b0y = rect[j * 2 + 1];
+      if (pointSegmentDistance(a0x, a0y, b0x, b0y, rect[j1 * 2], rect[j1 * 2 + 1]) <= limitM) return false;
+      if (pointSegmentDistance(b0x, b0y, a0x, a0y, a1x, a1y) <= limitM) return false;
+    }
+  }
+  return true;
+}
+
+// Probe offsets used while placing pontoons (hoisted so the inner loops allocate nothing).
+const DECK_PROBE_ACROSS: readonly number[] = [-PONTOON_WIDTH_M * 0.5, 0, PONTOON_WIDTH_M * 0.5];
+const HULL_PROBE_ALONG: readonly number[] = [-12.1, -6, 0, 6, 12.1];
+const HULL_PROBE_ACROSS: readonly number[] = [-2.35, 0, 2.35];
+const DECK_EDGE_FRACTIONS: readonly number[] = [-0.9, -0.45, 0, 0.45, 0.9];
+const BERTH_PROBE_ACROSS: readonly number[] = [4.3, 5.1, 6.2, 7.4];
+const BERTH_PROBE_TURN: readonly number[] = [0, 0.10, -0.10];
+const BERTH_ALONG_3: readonly number[] = [0, -24.5, 24.5, -12.5, 12.5];
+const BERTH_ALONG_2: readonly number[] = [-12.5, 12.5, 0];
+const BERTH_ALONG_1: readonly number[] = [0, -12.5, 12.5];
+const DECK_TURNS: readonly number[] = [0, 0.08, -0.08];
+const DECK_TURN_COS: readonly number[] = DECK_TURNS.map((dh) => Math.cos(dh));
+const DECK_TURN_SIN: readonly number[] = DECK_TURNS.map((dh) => Math.sin(dh));
+const DECK_OFFSETS: readonly number[] = [1.46, 1.38, 1.28];
+/** Berth places tried per deck pose: up to 5 along the quay x 4 across x 3 hull turns. */
+const BERTH_PLACES = 5 * BERTH_PROBE_ACROSS.length * BERTH_PROBE_TURN.length;
+// Half extents of a berthed 23.8 m x 4.2 m hull grown by its 0.45 m clearance, and their diagonal: the terms
+// `obbOverlap` derives for that box and margin.
+const BERTH_HULL_HL = 23.8 * 0.5 + 0.45;
+const BERTH_HULL_HB = 4.2 * 0.5 + 0.45;
+const BERTH_HULL_R = Math.hypot(BERTH_HULL_HL, BERTH_HULL_HB);
+// Cosine and sine of the hull headings tried at one deck pose.
+const TURN_COS = new Float64Array(BERTH_PROBE_TURN.length);
+const TURN_SIN = new Float64Array(BERTH_PROBE_TURN.length);
 
 /** Shared two-way starboard lane offset (metres) used identically by MarineSim and resolvePontoons. */
 export function starboardOffsetForCanal(kind: string, width: number, laneOffsetFraction = 0.42): number {
@@ -270,8 +457,9 @@ export function resolvePontoons(
   const cached = PONTOON_CACHE.get(canals)?.get(land)?.get(bKey);
   if (cached && cached.sig === bSig) return cached.poses;
 
-  // Build fast slab-indexed island/cutout/building predicates (matching MarineSim SLAB=16 so resolvePontoons runs in <30 ms!)
-  const SLAB = 16;
+  // Build fast slab-indexed island/cutout/building predicates. A point's row holds every ring segment that can
+  // straddle it whatever the slab height, so the height only trades build time against scan length.
+  const SLAB = 4;
   const ringBox = (ring: readonly number[], withSlabs = false) => {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (let i = 0; i < ring.length; i += 2) {
@@ -319,7 +507,211 @@ export function resolvePontoons(
     }
     return inside;
   };
+  const inAnyBoxed = (x: number, y: number, list: readonly ReturnType<typeof ringBox>[]): boolean => {
+    for (let i = 0; i < list.length; i += 1) {
+      if (inBoxed(x, y, list[i])) return true;
+    }
+    return false;
+  };
   const bldgBoxes = (buildings ?? []).map((b) => ringBox(b.poly, false));
+
+  // Solid-ground raster: 0.5 m cells in 64 m tiles, built where queries land. A cell that no island or cutout
+  // ring segment passes through lies wholly on one side of every ring, so every point in it gets the answer of
+  // its centre; cells a segment touches (code 3) are always asked exactly. Codes: 0 unknown, 1 open, 2 solid.
+  const RASTER_INV = 2; // cells per metre
+  const TILE_SHIFT = 7; // 128 cells = 64 m per tile side
+  const TILE_CELLS = 1 << TILE_SHIFT;
+  const TILE_MASK = TILE_CELLS - 1;
+  const RASTER_PAD = 1e-6;
+  const segAx: number[] = [];
+  const segAy: number[] = [];
+  const segBx: number[] = [];
+  const segBy: number[] = [];
+  let rMinX = Infinity;
+  let rMinY = Infinity;
+  let rMaxX = -Infinity;
+  let rMaxY = -Infinity;
+  let ringsFinite = true;
+  const collectRing = (ring: readonly number[]): void => {
+    for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+      const ax = ring[j];
+      const ay = ring[j + 1];
+      const bx = ring[i];
+      const by = ring[i + 1];
+      if (!Number.isFinite(ax + ay + bx + by)) ringsFinite = false;
+      segAx.push(ax);
+      segAy.push(ay);
+      segBx.push(bx);
+      segBy.push(by);
+      if (bx < rMinX) rMinX = bx;
+      if (bx > rMaxX) rMaxX = bx;
+      if (by < rMinY) rMinY = by;
+      if (by > rMaxY) rMaxY = by;
+    }
+  };
+  for (const isl of islands) {
+    collectRing(isl.outer.ring);
+    for (const h of isl.holes) collectRing(h.ring);
+  }
+  for (const c of cutouts) {
+    collectRing(c.outer.ring);
+    for (const h of c.holes) collectRing(h.ring);
+  }
+  const rasterX0 = Math.floor(rMinX) - 2;
+  const rasterY0 = Math.floor(rMinY) - 2;
+  const rasterNx = Math.floor((rMaxX + 2 - rasterX0) * RASTER_INV) + 1;
+  const rasterNy = Math.floor((rMaxY + 2 - rasterY0) * RASTER_INV) + 1;
+  const tilesX = (rasterNx >> TILE_SHIFT) + 1;
+  const tilesY = (rasterNy >> TILE_SHIFT) + 1;
+  // Only a finite, sanely sized ring set gets a raster; anything else is always asked exactly. The size limit
+  // also keeps rounding in the ring tests many orders of magnitude below the pad.
+  const rasterOk =
+    ringsFinite &&
+    Number.isFinite(rMinX + rMaxX + rMinY + rMaxY) &&
+    Math.max(Math.abs(rMinX), Math.abs(rMaxX), Math.abs(rMinY), Math.abs(rMaxY)) <= 1e6 &&
+    tilesX * tilesY <= 1_000_000;
+  const solidTiles: (Uint8Array | undefined)[] = rasterOk ? new Array<Uint8Array | undefined>(tilesX * tilesY).fill(undefined) : [];
+  const tileSegStart = new Int32Array(rasterOk ? tilesX * tilesY + 1 : 1);
+  let tileSegItems = new Int32Array(0);
+  if (rasterOk) {
+    for (let pass = 0; pass < 2; pass += 1) {
+      // Pass 0 counts the segments per tile, pass 1 lists them (counting sort).
+      const cursor = pass === 1 ? tileSegStart.slice(0, tilesX * tilesY) : null;
+      for (let si = 0; si < segAx.length; si += 1) {
+        const x0 = Math.min(segAx[si], segBx[si]);
+        const x1 = Math.max(segAx[si], segBx[si]);
+        const y0 = Math.min(segAy[si], segBy[si]);
+        const y1 = Math.max(segAy[si], segBy[si]);
+        const tx0 = Math.floor((x0 - RASTER_PAD - rasterX0) * RASTER_INV) >> TILE_SHIFT;
+        const tx1 = Math.floor((x1 + RASTER_PAD - rasterX0) * RASTER_INV) >> TILE_SHIFT;
+        const ty0 = Math.floor((y0 - RASTER_PAD - rasterY0) * RASTER_INV) >> TILE_SHIFT;
+        const ty1 = Math.floor((y1 + RASTER_PAD - rasterY0) * RASTER_INV) >> TILE_SHIFT;
+        for (let ty = ty0; ty <= ty1; ty += 1) {
+          for (let tx = tx0; tx <= tx1; tx += 1) {
+            const t = ty * tilesX + tx;
+            if (cursor) {
+              tileSegItems[cursor[t]] = si;
+              cursor[t] += 1;
+            } else {
+              tileSegStart[t + 1] += 1;
+            }
+          }
+        }
+      }
+      if (pass === 0) {
+        for (let t = 0; t < tilesX * tilesY; t += 1) tileSegStart[t + 1] += tileSegStart[t];
+        tileSegItems = new Int32Array(tileSegStart[tilesX * tilesY]);
+      }
+    }
+  }
+  // Per tile, the islands and the cutouts whose bounding box reaches into it: a point of the tile can lie inside
+  // no other, so the exact test below asks only these.
+  const tileRingLists = (boxes: readonly { outer: { x0: number; y0: number; x1: number; y1: number } }[]): { start: Int32Array; items: Int32Array } => {
+    const start = new Int32Array(rasterOk ? tilesX * tilesY + 1 : 1);
+    let items = new Int32Array(0);
+    if (!rasterOk) return { start, items };
+    const tileOf = (v: number, origin: number, count: number): number => {
+      const t = Math.floor((v - origin) * RASTER_INV) >> TILE_SHIFT;
+      return t < 0 ? 0 : t >= count ? count - 1 : t;
+    };
+    for (let pass = 0; pass < 2; pass += 1) {
+      const cursor = pass === 1 ? start.slice(0, tilesX * tilesY) : null;
+      for (let i = 0; i < boxes.length; i += 1) {
+        const b = boxes[i].outer;
+        if (!(b.x0 <= b.x1 && b.y0 <= b.y1)) continue; // an empty ring holds no point
+        const tx0 = tileOf(b.x0, rasterX0, tilesX);
+        const tx1 = tileOf(b.x1, rasterX0, tilesX);
+        const ty0 = tileOf(b.y0, rasterY0, tilesY);
+        const ty1 = tileOf(b.y1, rasterY0, tilesY);
+        for (let ty = ty0; ty <= ty1; ty += 1) {
+          for (let tx = tx0; tx <= tx1; tx += 1) {
+            const t = ty * tilesX + tx;
+            if (cursor) {
+              items[cursor[t]] = i;
+              cursor[t] += 1;
+            } else {
+              start[t + 1] += 1;
+            }
+          }
+        }
+      }
+      if (pass === 0) {
+        for (let t = 0; t < tilesX * tilesY; t += 1) start[t + 1] += start[t];
+        items = new Int32Array(start[tilesX * tilesY]);
+      }
+    }
+    return { start, items };
+  };
+  const tileIslands = tileRingLists(islands);
+  const tileCutouts = tileRingLists(cutouts);
+  /** Solid ground at a point of tile `t`, asked of every island and cutout that can hold it: on an island (inside
+   *  its outline, outside its holes) and in no canal cutout. */
+  const solidInTile = (x: number, y: number, t: number): boolean => {
+    let onIsl = false;
+    for (let k = tileIslands.start[t]; k < tileIslands.start[t + 1]; k += 1) {
+      const isl = islands[tileIslands.items[k]];
+      if (!inBoxed(x, y, isl.outer)) continue;
+      if (inAnyBoxed(x, y, isl.holes)) continue;
+      onIsl = true;
+      break;
+    }
+    if (!onIsl) return false;
+    for (let k = tileCutouts.start[t]; k < tileCutouts.start[t + 1]; k += 1) {
+      const c = cutouts[tileCutouts.items[k]];
+      if (!inBoxed(x, y, c.outer)) continue;
+      if (inAnyBoxed(x, y, c.holes)) continue;
+      return false;
+    }
+    return true;
+  };
+  /** Create tile (tx, ty) with every cell a ring segment passes through (within a hair) marked 3. */
+  const buildSolidTile = (tx: number, ty: number): Uint8Array => {
+    const tile = new Uint8Array(TILE_CELLS * TILE_CELLS);
+    const cellX0 = tx << TILE_SHIFT;
+    const cellY0 = ty << TILE_SHIFT;
+    const t = ty * tilesX + tx;
+    for (let k = tileSegStart[t]; k < tileSegStart[t + 1]; k += 1) {
+      const si = tileSegItems[k];
+      const ax = segAx[si];
+      const ay = segAy[si];
+      const dx = segBx[si] - ax;
+      const dy = segBy[si] - ay;
+      let row0 = Math.floor((Math.min(ay, segBy[si]) - RASTER_PAD - rasterY0) * RASTER_INV) - cellY0;
+      let row1 = Math.floor((Math.max(ay, segBy[si]) + RASTER_PAD - rasterY0) * RASTER_INV) - cellY0;
+      if (row0 < 0) row0 = 0;
+      if (row1 > TILE_MASK) row1 = TILE_MASK;
+      for (let row = row0; row <= row1; row += 1) {
+        // Part of the segment inside this row's band of y (widened by the pad), then its span of x.
+        let xLo = Math.min(ax, segBx[si]);
+        let xHi = Math.max(ax, segBx[si]);
+        if (dy !== 0) {
+          const bandLo = rasterY0 + (cellY0 + row) / RASTER_INV - RASTER_PAD;
+          const bandHi = rasterY0 + (cellY0 + row + 1) / RASTER_INV + RASTER_PAD;
+          let tA = (bandLo - ay) / dy;
+          let tB = (bandHi - ay) / dy;
+          if (tA > tB) {
+            const swap = tA;
+            tA = tB;
+            tB = swap;
+          }
+          if (tA < 0) tA = 0;
+          if (tB > 1) tB = 1;
+          if (tA > tB) continue;
+          const xA = ax + dx * tA;
+          const xB = ax + dx * tB;
+          xLo = Math.min(xA, xB);
+          xHi = Math.max(xA, xB);
+        }
+        let col0 = Math.floor((xLo - RASTER_PAD - rasterX0) * RASTER_INV) - cellX0;
+        let col1 = Math.floor((xHi + RASTER_PAD - rasterX0) * RASTER_INV) - cellX0;
+        if (col0 < 0) col0 = 0;
+        if (col1 > TILE_MASK) col1 = TILE_MASK;
+        const base = row << TILE_SHIFT;
+        for (let col = col0; col <= col1; col += 1) tile[base + col] = 3;
+      }
+    }
+    return tile;
+  };
 
   // Adjacency for finding canal orientation and degree-1 spur terminals
   const adj: { e: CanalEdge; rev: boolean }[][] = Array.from({ length: canals.nodes.length }, () => []);
@@ -328,80 +720,207 @@ export function resolvePontoons(
     adj[e.b]?.push({ e, rev: true });
   }
 
-  // Sample every canal travel lane (both starboard lanes AND central median band on two-way canals)
-  type LaneSample = { x: number; y: number; h: number; len: number; beam: number };
-  const lanes: LaneSample[] = [];
+  // Sample every canal travel lane (both starboard lanes AND central median band on two-way canals).
+  // Each sample keeps what the box-overlap test needs of it: centre, heading cosine/sine, half extents and
+  // half diagonal, plus its cell in the 40 m grid whose 3x3 neighbourhood bounds a clearance query.
+  const LANE_CELL = 40;
+  const rawLaneX: number[] = [];
+  const rawLaneY: number[] = [];
+  const rawLaneCos: number[] = [];
+  const rawLaneSin: number[] = [];
+  const rawLaneHl: number[] = [];
+  const rawLaneHb: number[] = [];
+  const pushLane = (index: FlatPolylineIndex, e: CanalEdge, reversed: boolean, s: number, starboardM: number, len: number, beam: number): void => {
+    // Same arithmetic as `sampleEdgePose`, reading the pre-measured polyline.
+    alongIndexedPolyline(index, reversed ? Math.max(0, e.length - s) : Math.min(e.length, s));
+    const h = reversed ? POLYLINE_SAMPLE.heading + Math.PI : POLYLINE_SAMPLE.heading;
+    const sinH = Math.sin(h);
+    const cosH = Math.cos(h);
+    rawLaneX.push(POLYLINE_SAMPLE.x + sinH * starboardM);
+    rawLaneY.push(POLYLINE_SAMPLE.y - cosH * starboardM);
+    rawLaneCos.push(cosH);
+    rawLaneSin.push(sinH);
+    rawLaneHl.push(len * 0.5);
+    rawLaneHb.push(beam * 0.5);
+  };
   for (const e of canals.edges) {
+    const index = indexFlatPolyline(e.pts);
     const st = starboardOffsetForEdge(e);
     const len = e.width >= 18.5 ? 23.8 : 14.5;
     const beam = e.width >= 18.5 ? 4.6 : 3.4;
-    for (const rev of [false, true]) {
-      for (let s = 0; s <= e.length; s += 3) {
-        const p = sampleEdgePose(e, rev, s, st);
-        lanes.push({ x: p.x, y: p.y, h: p.heading, len, beam });
-      }
-      const pe = sampleEdgePose(e, rev, e.length, st);
-      lanes.push({ x: pe.x, y: pe.y, h: pe.heading, len, beam });
+    for (let dir = 0; dir < 2; dir += 1) {
+      const rev = dir === 1;
+      for (let s = 0; s <= e.length; s += 3) pushLane(index, e, rev, s, st, len, beam);
+      pushLane(index, e, rev, e.length, st, len, beam);
     }
     if (st > 0) {
-      for (let s = 0; s <= e.length; s += 4) {
-        const c = sampleEdgePose(e, false, s, 0);
-        lanes.push({ x: c.x, y: c.y, h: c.heading, len: 8.0, beam: 2 * st });
+      for (let s = 0; s <= e.length; s += 4) pushLane(index, e, false, s, 0, 8.0, 2 * st);
+    }
+  }
+  // Fine spatial grid over the lane samples (flat arrays in cell order) so a clearance query visits only the
+  // samples within reach. Which samples count is decided by the same tests as before; the grid only skips
+  // samples that those tests would reject anyway.
+  const laneCount = rawLaneX.length;
+  let laneMinX = Infinity;
+  let laneMinY = Infinity;
+  let laneMaxX = -Infinity;
+  let laneMaxY = -Infinity;
+  for (let i = 0; i < laneCount; i += 1) {
+    if (rawLaneX[i] < laneMinX) laneMinX = rawLaneX[i];
+    if (rawLaneX[i] > laneMaxX) laneMaxX = rawLaneX[i];
+    if (rawLaneY[i] < laneMinY) laneMinY = rawLaneY[i];
+    if (rawLaneY[i] > laneMaxY) laneMaxY = rawLaneY[i];
+  }
+  const laneGridOk = laneCount > 0 && Number.isFinite(laneMinX + laneMaxX + laneMinY + laneMaxY);
+  let laneFine = 16;
+  while (laneGridOk && (Math.floor((laneMaxX - laneMinX) / laneFine) + 1) * (Math.floor((laneMaxY - laneMinY) / laneFine) + 1) > 4_000_000) {
+    laneFine *= 2;
+  }
+  const laneNx = laneGridOk ? Math.floor((laneMaxX - laneMinX) / laneFine) + 1 : 0;
+  const laneNy = laneGridOk ? Math.floor((laneMaxY - laneMinY) / laneFine) + 1 : 0;
+  const laneCellStart = new Int32Array(laneNx * laneNy + 1);
+  const laneX = new Float64Array(laneCount);
+  const laneY = new Float64Array(laneCount);
+  const laneCos = new Float64Array(laneCount);
+  const laneSin = new Float64Array(laneCount);
+  const laneHl = new Float64Array(laneCount);
+  const laneHb = new Float64Array(laneCount);
+  const laneR = new Float64Array(laneCount);
+  const laneGx = new Float64Array(laneCount);
+  const laneGy = new Float64Array(laneCount);
+  let maxLaneR = 0;
+  if (laneGridOk) {
+    const cellOf = new Int32Array(laneCount);
+    for (let i = 0; i < laneCount; i += 1) {
+      // A sample with a non-finite coordinate is within 36 m of no point, so it is left out of the cells.
+      if (!Number.isFinite(rawLaneX[i] + rawLaneY[i])) {
+        cellOf[i] = -1;
+        continue;
       }
+      const c = Math.floor((rawLaneY[i] - laneMinY) / laneFine) * laneNx + Math.floor((rawLaneX[i] - laneMinX) / laneFine);
+      cellOf[i] = c;
+      laneCellStart[c + 1] += 1;
+    }
+    for (let c = 0; c < laneNx * laneNy; c += 1) laneCellStart[c + 1] += laneCellStart[c];
+    const cursor = laneCellStart.slice(0, laneNx * laneNy);
+    for (let i = 0; i < laneCount; i += 1) {
+      if (cellOf[i] < 0) continue;
+      const k = cursor[cellOf[i]];
+      cursor[cellOf[i]] = k + 1;
+      laneX[k] = rawLaneX[i];
+      laneY[k] = rawLaneY[i];
+      laneCos[k] = rawLaneCos[i];
+      laneSin[k] = rawLaneSin[i];
+      laneHl[k] = rawLaneHl[i];
+      laneHb[k] = rawLaneHb[i];
+      laneR[k] = Math.hypot(rawLaneHl[i], rawLaneHb[i]);
+      laneGx[k] = Math.floor(rawLaneX[i] / LANE_CELL);
+      laneGy[k] = Math.floor(rawLaneY[i] / LANE_CELL);
+      if (laneR[k] > maxLaneR) maxLaneR = laneR[k];
     }
   }
-  // 40 m spatial hash grid over lane samples & buildings so pontoon/berth clearance checks run in O(1) (<30 ms total!)
-  const LANE_CELL = 40;
-  const laneGrid = new Map<string, LaneSample[]>();
-  for (const l of lanes) {
-    const k = `${Math.floor(l.x / LANE_CELL)},${Math.floor(l.y / LANE_CELL)}`;
-    let bucket = laneGrid.get(k);
-    if (!bucket) {
-      bucket = [];
-      laneGrid.set(k, bucket);
-    }
-    bucket.push(l);
-  }
-  const BLDG_CELL = 60;
-  const bldgGrid = new Map<string, (typeof bldgBoxes)[number][]>();
-  for (const b of bldgBoxes) {
-    const gx0 = Math.floor((b.x0 - 2) / BLDG_CELL);
-    const gx1 = Math.floor((b.x1 + 2) / BLDG_CELL);
-    const gy0 = Math.floor((b.y0 - 2) / BLDG_CELL);
-    const gy1 = Math.floor((b.y1 + 2) / BLDG_CELL);
-    for (let gx = gx0; gx <= gx1; gx += 1) {
-      for (let gy = gy0; gy <= gy1; gy += 1) {
-        const k = `${gx},${gy}`;
-        let bucket = bldgGrid.get(k);
-        if (!bucket) {
-          bucket = [];
-          bldgGrid.set(k, bucket);
-        }
-        bucket.push(b);
-      }
-    }
-  }
-  const hitsLaneGrid = (x: number, y: number, h: number, len: number, beam: number, margin: number): boolean => {
+  /** True when a box centred on (x, y) overlaps a lane sample whose 40 m cell is the box centre's cell or one of
+   *  its 8 neighbours and whose centre is within 36 m on both axes. The box is given by its heading cosine and
+   *  sine, its half extents already grown by the clearance margin (`len * 0.5 + margin`, `beam * 0.5 + margin`)
+   *  and their diagonal `Math.hypot(hlA, hbA)`: the terms `obbOverlap` derives from heading, size and margin. */
+  const hitsLaneTrig = (x: number, y: number, ca: number, sa: number, hlA: number, hbA: number, rA: number): boolean => {
+    if (!laneGridOk) return false;
+    // An overlapping sample is within rA + its own half diagonal of the centre, and within 36 m on each axis.
+    const reach = Math.min(36, rA + maxLaneR) + 1e-6;
+    let cx0 = Math.floor((x - reach - laneMinX) / laneFine);
+    let cx1 = Math.floor((x + reach - laneMinX) / laneFine);
+    let cy0 = Math.floor((y - reach - laneMinY) / laneFine);
+    let cy1 = Math.floor((y + reach - laneMinY) / laneFine);
+    if (!(cx1 >= 0 && cy1 >= 0 && cx0 < laneNx && cy0 < laneNy)) return false;
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 >= laneNx) cx1 = laneNx - 1;
+    if (cy1 >= laneNy) cy1 = laneNy - 1;
     const gx = Math.floor(x / LANE_CELL);
     const gy = Math.floor(y / LANE_CELL);
-    for (let dx = -1; dx <= 1; dx += 1) {
-      for (let dy = -1; dy <= 1; dy += 1) {
-        const bucket = laneGrid.get(`${gx + dx},${gy + dy}`);
-        if (!bucket) continue;
-        for (let i = 0; i < bucket.length; i += 1) {
-          const l = bucket[i];
-          if (Math.abs(x - l.x) > 36 || Math.abs(y - l.y) > 36) continue;
-          if (obbOverlap(x, y, h, len, beam, l.x, l.y, l.h, l.len, l.beam, margin)) return true;
-        }
+    for (let cy = cy0; cy <= cy1; cy += 1) {
+      const row = cy * laneNx;
+      const kEnd = laneCellStart[row + cx1 + 1];
+      for (let k = laneCellStart[row + cx0]; k < kEnd; k += 1) {
+        const lx = laneX[k];
+        const ly = laneY[k];
+        if (Math.abs(x - lx) > 36 || Math.abs(y - ly) > 36) continue;
+        if (Math.abs(laneGx[k] - gx) > 1 || Math.abs(laneGy[k] - gy) > 1) continue;
+        // obbOverlap(x, y, h, len, beam, lane..., margin) with the lane's terms read from the arrays.
+        const dx = lx - x;
+        const dy = ly - y;
+        const maxR = rA + laneR[k];
+        if (dx * dx + dy * dy > maxR * maxR) continue;
+        if (obbAxesOverlap(dx, dy, ca, sa, hlA, hbA, laneCos[k], laneSin[k], laneHl[k], laneHb[k])) return true;
       }
     }
     return false;
   };
+
+  // Flat spatial grid over building bounding boxes: a point can only be inside a building whose box holds it,
+  // and that building is listed in the point's cell.
+  const bldgCount = bldgBoxes.length;
+  let bMinX = Infinity;
+  let bMinY = Infinity;
+  let bMaxX = -Infinity;
+  let bMaxY = -Infinity;
+  for (let i = 0; i < bldgCount; i += 1) {
+    const b = bldgBoxes[i];
+    if (!(b.x0 <= b.x1 && b.y0 <= b.y1) || !Number.isFinite(b.x0 + b.x1 + b.y0 + b.y1)) continue;
+    if (b.x0 < bMinX) bMinX = b.x0;
+    if (b.x1 > bMaxX) bMaxX = b.x1;
+    if (b.y0 < bMinY) bMinY = b.y0;
+    if (b.y1 > bMaxY) bMaxY = b.y1;
+  }
+  const bldgGridOk = bMinX <= bMaxX && bMinY <= bMaxY;
+  let bldgCell = 20;
+  while (bldgGridOk && (Math.floor((bMaxX - bMinX) / bldgCell) + 1) * (Math.floor((bMaxY - bMinY) / bldgCell) + 1) > 4_000_000) {
+    bldgCell *= 2;
+  }
+  const bldgNx = bldgGridOk ? Math.floor((bMaxX - bMinX) / bldgCell) + 1 : 0;
+  const bldgNy = bldgGridOk ? Math.floor((bMaxY - bMinY) / bldgCell) + 1 : 0;
+  const bldgCellStart = new Int32Array(bldgNx * bldgNy + 1);
+  let bldgCellItems = new Int32Array(0);
+  if (bldgGridOk) {
+    for (let pass = 0; pass < 2; pass += 1) {
+      // Pass 0 counts the entries per cell, pass 1 fills them (counting sort).
+      const cursor = pass === 1 ? bldgCellStart.slice(0, bldgNx * bldgNy) : null;
+      for (let i = 0; i < bldgCount; i += 1) {
+        const b = bldgBoxes[i];
+        if (!(b.x0 <= b.x1 && b.y0 <= b.y1) || !Number.isFinite(b.x0 + b.x1 + b.y0 + b.y1)) continue;
+        const gx0 = Math.floor((b.x0 - bMinX) / bldgCell);
+        const gx1 = Math.floor((b.x1 - bMinX) / bldgCell);
+        const gy0 = Math.floor((b.y0 - bMinY) / bldgCell);
+        const gy1 = Math.floor((b.y1 - bMinY) / bldgCell);
+        for (let gy = gy0; gy <= gy1; gy += 1) {
+          for (let gx = gx0; gx <= gx1; gx += 1) {
+            const c = gy * bldgNx + gx;
+            if (cursor) {
+              bldgCellItems[cursor[c]] = i;
+              cursor[c] += 1;
+            } else {
+              bldgCellStart[c + 1] += 1;
+            }
+          }
+        }
+      }
+      if (pass === 0) {
+        for (let c = 0; c < bldgNx * bldgNy; c += 1) bldgCellStart[c + 1] += bldgCellStart[c];
+        bldgCellItems = new Int32Array(bldgCellStart[bldgNx * bldgNy]);
+      }
+    }
+  }
   const inBldgGrid = (x: number, y: number): boolean => {
-    const bucket = bldgGrid.get(`${Math.floor(x / BLDG_CELL)},${Math.floor(y / BLDG_CELL)}`);
-    if (!bucket) return false;
-    for (let i = 0; i < bucket.length; i += 1) {
-      if (inBoxed(x, y, bucket[i])) return true;
+    if (!bldgGridOk) return false;
+    const gx = Math.floor((x - bMinX) / bldgCell);
+    const gy = Math.floor((y - bMinY) / bldgCell);
+    if (!(gx >= 0 && gy >= 0 && gx < bldgNx && gy < bldgNy)) return false;
+    const c = gy * bldgNx + gx;
+    const kEnd = bldgCellStart[c + 1];
+    for (let k = bldgCellStart[c]; k < kEnd; k += 1) {
+      const b = bldgBoxes[bldgCellItems[k]];
+      if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) continue;
+      if (pointInFlatRing(x, y, b.ring)) return true;
     }
     return false;
   };
@@ -431,12 +950,12 @@ export function resolvePontoons(
     const nearCutouts = cutouts.filter(
       (c) => pier.x >= c.outer.x0 - 150 && pier.x <= c.outer.x1 + 150 && pier.y >= c.outer.y0 - 150 && pier.y <= c.outer.y1 + 150,
     );
-    const isSolidLocal = (x: number, y: number): boolean => {
+    const isSolidExact = (x: number, y: number): boolean => {
       let onIsl = false;
       for (let i = 0; i < nearIslands.length; i += 1) {
         const isl = nearIslands[i];
         if (!inBoxed(x, y, isl.outer)) continue;
-        if (isl.holes.some((h) => inBoxed(x, y, h))) continue;
+        if (inAnyBoxed(x, y, isl.holes)) continue;
         onIsl = true;
         break;
       }
@@ -444,10 +963,42 @@ export function resolvePontoons(
       for (let i = 0; i < nearCutouts.length; i += 1) {
         const c = nearCutouts[i];
         if (!inBoxed(x, y, c.outer)) continue;
-        if (c.holes.some((h) => inBoxed(x, y, h))) continue;
+        if (inAnyBoxed(x, y, c.holes)) continue;
         return false;
       }
       return true;
+    };
+    // Same answer as `isSolidExact`, read from the raster where that is safe. Within 149 m of the pier on both
+    // axes every island and cutout that could hold the point (or its cell's centre) is among the near ones, so
+    // the per-pier answer is the answer for the whole map and one raster serves all piers.
+    const isSolidLocal = (x: number, y: number): boolean => {
+      if (!rasterOk || !(Math.abs(x - pier.x) <= 149 && Math.abs(y - pier.y) <= 149)) return isSolidExact(x, y);
+      const gx = Math.floor((x - rasterX0) * RASTER_INV);
+      const gy = Math.floor((y - rasterY0) * RASTER_INV);
+      if (!(gx >= 0 && gy >= 0 && gx < rasterNx && gy < rasterNy)) return isSolidExact(x, y);
+      const t = (gy >> TILE_SHIFT) * tilesX + (gx >> TILE_SHIFT);
+      let tile = solidTiles[t];
+      if (!tile) {
+        tile = buildSolidTile(gx >> TILE_SHIFT, gy >> TILE_SHIFT);
+        solidTiles[t] = tile;
+      }
+      const col = gx & TILE_MASK;
+      const row = gy & TILE_MASK;
+      const ci = (row << TILE_SHIFT) | col;
+      let cell = tile[ci];
+      if (cell === 3) return solidInTile(x, y, t);
+      if (cell === 0) {
+        // A neighbouring cell that no ring passes through either lies in the same ring-free patch, so its
+        // answer is this cell's answer; otherwise ask at the cell's centre.
+        let known = col > 0 ? tile[ci - 1] : 0;
+        if (known !== 1 && known !== 2) known = col < TILE_MASK ? tile[ci + 1] : 0;
+        if (known !== 1 && known !== 2) known = row > 0 ? tile[ci - TILE_CELLS] : 0;
+        if (known !== 1 && known !== 2) known = row < TILE_MASK ? tile[ci + TILE_CELLS] : 0;
+        if (known === 1 || known === 2) cell = known;
+        else cell = solidInTile(rasterX0 + (gx + 0.5) / RASTER_INV, rasterY0 + (gy + 0.5) / RASTER_INV, t) ? 2 : 1;
+        tile[ci] = cell;
+      }
+      return cell === 2;
     };
     // Find nearest TRUE solid embankment shoreline distance (separating solid stone from open water,
     // NEVER measuring to an open-water canal cutout mouth like Rio dell'Arsenale!) so wide-basin piers
@@ -466,14 +1017,19 @@ export function resolvePontoons(
         const dy = by - ay;
         const segL = Math.hypot(dx, dy);
         if (segL < 0.5) continue;
-        const hit = closestOnSegment([pier.x, pier.y], [ax, ay], [bx, by]);
-        if (hit.distance >= shoreDist) continue;
+        // Closest point of the segment to the pier (the arithmetic of `closestOnSegment`, without its objects).
+        const len2 = dx * dx + dy * dy;
+        const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((pier.x - ax) * dx + (pier.y - ay) * dy) / len2));
+        const hitX = ax + dx * t;
+        const hitY = ay + dy * t;
+        const hitDist = hypot2(hitX - pier.x, hitY - pier.y);
+        if (hitDist >= shoreDist) continue;
         const lnx = -dy / segL;
         const lny = dx / segL;
-        const ls = isSolidLocal(hit.point[0] + lnx * 0.35, hit.point[1] + lny * 0.35);
-        const rs = isSolidLocal(hit.point[0] - lnx * 0.35, hit.point[1] - lny * 0.35);
+        const ls = isSolidLocal(hitX + lnx * 0.35, hitY + lny * 0.35);
+        const rs = isSolidLocal(hitX - lnx * 0.35, hitY - lny * 0.35);
         if (ls !== rs) {
-          shoreDist = hit.distance;
+          shoreDist = hitDist;
         }
       }
     };
@@ -487,15 +1043,18 @@ export function resolvePontoons(
     }
 
     // Helper: check if a candidate pontoon pose clears all lanes, buildings, and already-placed pontoons
-    const poseOk = (x: number, y: number, h: number, pLen: number): boolean => {
-      const cH = Math.cos(h);
-      const sH = Math.sin(h);
-      for (const dl of [-pLen * 0.5, -pLen * 0.25, 0, pLen * 0.25, pLen * 0.5]) {
-        for (const dw of [-PONTOON_WIDTH_M * 0.5, 0, PONTOON_WIDTH_M * 0.5]) {
+    const poseOk = (x: number, y: number, h: number, cH: number, sH: number, pLen: number): boolean => {
+      for (let li = 0; li < 5; li += 1) {
+        const dl = li === 0 ? -pLen * 0.5 : li === 1 ? -pLen * 0.25 : li === 2 ? 0 : li === 3 ? pLen * 0.25 : pLen * 0.5;
+        for (let wi = 0; wi < DECK_PROBE_ACROSS.length; wi += 1) {
+          const dw = DECK_PROBE_ACROSS[wi];
           if (inBldgGrid(x + cH * dl - sH * dw, y + sH * dl + cH * dw)) return false;
         }
       }
-      if (hitsLaneGrid(x, y, h, pLen, PONTOON_WIDTH_M, 0.85)) return false;
+      // hitsLaneGrid(x, y, h, pLen, PONTOON_WIDTH_M, 0.85) with the cosine and sine already at hand.
+      const hlA = pLen * 0.5 + 0.85;
+      const hbA = PONTOON_WIDTH_M * 0.5 + 0.85;
+      if (hitsLaneTrig(x, y, cH, sH, hlA, hbA, Math.hypot(hlA, hbA))) return false;
       for (let i = 0; i < poses.length; i += 1) {
         const o = poses[i];
         if (Math.abs(x - o.x) > 32 || Math.abs(y - o.y) > 32) continue;
@@ -506,20 +1065,21 @@ export function resolvePontoons(
       return true;
     };
 
-    // Helper: verify a full 23.8 m x 4.2 m ACTV vaporetto hull fits in open water, clear of lanes & buildings,
-    // immediately alongside this pontoon's waterward flank (hull-to-pontoon edge gap <= 7.8 m, F0)!
-    const vapHullFits = (vx: number, vy: number, vh: number, px: number, py: number, ph: number, pLen: number): boolean => {
-      if (obbOverlap(vx, vy, vh, 23.8, 4.2, px, py, ph, pLen, PONTOON_WIDTH_M, 0.45)) return false;
-      const cV = Math.cos(vh);
-      const sV = Math.sin(vh);
-      for (const fl of [-12.1, -6, 0, 6, 12.1]) {
-        for (const fb of [-2.35, 0, 2.35]) {
+    // Helper: verify a full 23.8 m x 4.2 m ACTV vaporetto hull lies in open water, clear of lanes & buildings
+    // (heading given as cosine and sine). A hull fits a berth place when it also stays 0.45 m off the deck; that
+    // part depends on the deck length and is asked by the caller. The lane test rejects most hulls and is the
+    // cheapest, so it is asked before the 15 land and building probes; the questions are independent.
+    const hullWaterClear = (vx: number, vy: number, cV: number, sV: number): boolean => {
+      if (hitsLaneTrig(vx, vy, cV, sV, BERTH_HULL_HL, BERTH_HULL_HB, BERTH_HULL_R)) return false;
+      for (let li = 0; li < HULL_PROBE_ALONG.length; li += 1) {
+        const fl = HULL_PROBE_ALONG[li];
+        for (let wi = 0; wi < HULL_PROBE_ACROSS.length; wi += 1) {
+          const fb = HULL_PROBE_ACROSS[wi];
           const qx = vx + cV * fl - sV * fb;
           const qy = vy + sV * fl + cV * fb;
           if (isSolidLocal(qx, qy) || inBldgGrid(qx, qy)) return false;
         }
       }
-      if (hitsLaneGrid(vx, vy, vh, 23.8, 4.2, 0.45)) return false;
       return true;
     };
 
@@ -538,6 +1098,7 @@ export function resolvePontoons(
     // Authentic Venetian ACTV multi-shelter imbarcadero lengths (3-berth hubs: 20 m, 2-berth: 12 m, 1-berth: 10 m)
     const lengthOptions = pier.berths >= 3 ? [20.0, 14.0, 10.0] : pier.berths === 2 ? [12.0, 10.0] : [10.0];
     type Cand = { x: number; y: number; h: number; len: number; score: number; buriedM2: number; berths: number };
+    let hullClearMemo = new Uint8Array(0);
     const bestState: { strict: Cand | null; relaxed: Cand | null } = { strict: null, relaxed: null };
 
     const evalShorePose = (
@@ -548,6 +1109,7 @@ export function resolvePontoons(
       wy: number,
       pLen: number,
       maxBuried: number,
+      memoBase: number,
     ): void => {
       const distPier = Math.hypot(x - pier.x, y - pier.y);
       if (distPier > maxFromPier) return;
@@ -564,8 +1126,8 @@ export function resolvePontoons(
       let landEdgeHits = 0;
       let waterEdgeHits = 0;
       const halfL = pLen * 0.5;
-      for (const f of [-0.9, -0.45, 0, 0.45, 0.9]) {
-        const dl = halfL * f;
+      for (let fi = 0; fi < DECK_EDGE_FRACTIONS.length; fi += 1) {
+        const dl = halfL * DECK_EDGE_FRACTIONS[fi];
         if (isSolidLocal(x + cH * dl - wx * (PONTOON_WIDTH_M * 0.5 - 0.04), y + sH * dl - wy * (PONTOON_WIDTH_M * 0.5 - 0.04))) {
           landEdgeHits += 1;
         }
@@ -574,7 +1136,7 @@ export function resolvePontoons(
         }
       }
       if (landEdgeHits < 2 || waterEdgeHits < 4) return;
-      if (!poseOk(x, y, h, pLen)) return;
+      if (!poseOk(x, y, h, cH, sH, pLen)) return;
 
       // Fine 20x10 area integration over exact rendered pLen x 3 m pontoon deck
       let solidCells = 0;
@@ -595,19 +1157,54 @@ export function resolvePontoons(
 
       // Count how many non-overlapping 23.8 m x 4.2 m vaporetto berths fit directly alongside OR fore/aft along quay
       // (strictly within edgeGap <= 7.5 m of this pontoon!)
-      const dlOrder = pier.berths >= 3 ? [0, -24.5, 24.5, -12.5, 12.5] : pier.berths === 2 ? [-12.5, 12.5, 0] : [0, -12.5, 12.5];
+      const dlOrder = pier.berths >= 3 ? BERTH_ALONG_3 : pier.berths === 2 ? BERTH_ALONG_2 : BERTH_ALONG_1;
       const fitted: { vx: number; vy: number; vh: number }[] = [];
-      for (const dl of dlOrder) {
+      for (let ti = 0; ti < BERTH_PROBE_TURN.length; ti += 1) {
+        TURN_COS[ti] = Math.cos(h + BERTH_PROBE_TURN[ti]);
+        TURN_SIN[ti] = Math.sin(h + BERTH_PROBE_TURN[ti]);
+      }
+      const deckHl = pLen * 0.5;
+      const deckHb = PONTOON_WIDTH_M * 0.5;
+      const deckReach = BERTH_HULL_R + Math.hypot(deckHl, deckHb);
+      for (let di = 0; di < dlOrder.length; di += 1) {
+        const dl = dlOrder[di];
         if (fitted.length >= pier.berths) break;
-        for (const dw of [4.3, 5.1, 6.2, 7.4]) {
+        for (let wi = 0; wi < BERTH_PROBE_ACROSS.length; wi += 1) {
+          const dw = BERTH_PROBE_ACROSS[wi];
           const vx = x + cH * dl + wx * dw;
           const vy = y + sH * dl + wy * dw;
-          if (obbEdgeDistance(vx, vy, h, 23.8, 4.2, x, y, h, pLen, PONTOON_WIDTH_M) > 7.5) continue;
+          if (obbEdgeDistanceTrig(vx, vy, cH, sH, 23.8, 4.2, x, y, cH, sH, pLen, PONTOON_WIDTH_M) > 7.5) continue;
           let placed = false;
-          for (const dh of [0, 0.10, -0.10]) {
-            const vh = h + dh;
-            if (!vapHullFits(vx, vy, vh, x, y, h, pLen)) continue;
-            if (fitted.some((f) => obbOverlap(vx, vy, vh, 23.8, 4.2, f.vx, f.vy, f.vh, 23.8, 4.2, 0.7))) continue;
+          for (let ti = 0; ti < BERTH_PROBE_TURN.length; ti += 1) {
+            const vh = h + BERTH_PROBE_TURN[ti];
+            const cV = TURN_COS[ti];
+            const sV = TURN_SIN[ti];
+            // The hull must stay 0.45 m off this deck: obbOverlap(hull, deck, 0.45) with the terms at hand.
+            const toDeckX = x - vx;
+            const toDeckY = y - vy;
+            if (
+              !(toDeckX * toDeckX + toDeckY * toDeckY > deckReach * deckReach) &&
+              obbAxesOverlap(toDeckX, toDeckY, cV, sV, BERTH_HULL_HL, BERTH_HULL_HB, cH, sH, deckHl, deckHb)
+            ) {
+              continue;
+            }
+            // Open water for the hull does not depend on the deck length: asked once per berth place.
+            const memoAt = memoBase + (di * BERTH_PROBE_ACROSS.length + wi) * BERTH_PROBE_TURN.length + ti;
+            let clear = hullClearMemo[memoAt];
+            if (clear === 0) {
+              clear = hullWaterClear(vx, vy, cV, sV) ? 1 : 2;
+              hullClearMemo[memoAt] = clear;
+            }
+            if (clear === 2) continue;
+            let clash = false;
+            for (let fi = 0; fi < fitted.length; fi += 1) {
+              const f = fitted[fi];
+              if (obbOverlap(vx, vy, vh, 23.8, 4.2, f.vx, f.vy, f.vh, 23.8, 4.2, 0.7)) {
+                clash = true;
+                break;
+              }
+            }
+            if (clash) continue;
             fitted.push({ vx, vy, vh });
             placed = true;
             break;
@@ -675,17 +1272,31 @@ export function resolvePontoons(
       for (const h of c.holes) scanShoreSegments(h.ring);
     }
     shorePts.sort((a, b) => a.dPier - b.dPier);
+    // One answer slot per (shore sample, deck turn, deck offset, berth place); 0 = not asked yet.
+    const posesPerSample = DECK_TURNS.length * DECK_OFFSETS.length;
+    hullClearMemo = new Uint8Array(shorePts.length * posesPerSample * BERTH_PLACES);
     for (const pLen of lengthOptions) {
-      for (const sp of shorePts) {
+      for (let si = 0; si < shorePts.length; si += 1) {
+        const sp = shorePts[si];
         if (bestState.strict && sp.dPier - 235 >= bestState.strict.score) break;
-        for (const dh of [0, 0.08, -0.08]) {
-          const h = sp.segH + dh;
-          const cD = Math.cos(dh);
-          const sD = Math.sin(dh);
+        for (let hi = 0; hi < DECK_TURNS.length; hi += 1) {
+          const h = sp.segH + DECK_TURNS[hi];
+          const cD = DECK_TURN_COS[hi];
+          const sD = DECK_TURN_SIN[hi];
           const rwx = sp.wx * cD - sp.wy * sD;
           const rwy = sp.wx * sD + sp.wy * cD;
-          for (const off of [1.46, 1.38, 1.28]) {
-            evalShorePose(sp.sx + rwx * off, sp.sy + rwy * off, h, rwx, rwy, pLen, Math.max(5.5, pLen * PONTOON_WIDTH_M * 0.12));
+          for (let oi = 0; oi < DECK_OFFSETS.length; oi += 1) {
+            const off = DECK_OFFSETS[oi];
+            evalShorePose(
+              sp.sx + rwx * off,
+              sp.sy + rwy * off,
+              h,
+              rwx,
+              rwy,
+              pLen,
+              Math.max(5.5, pLen * PONTOON_WIDTH_M * 0.12),
+              ((si * DECK_TURNS.length + hi) * DECK_OFFSETS.length + oi) * BERTH_PLACES,
+            );
           }
         }
       }
