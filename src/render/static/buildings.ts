@@ -8,7 +8,7 @@ import { pointInFlatRing, ringCentroid, type Vec2 } from '../../shared/geo.ts';
 import type { BuildingData } from '../../shared/layout.ts';
 import { elevationAt } from '../../shared/sestieri.ts';
 import { MeshBuilder, fillFlatPolygon, mixRgb, rgb, tint, type RGB } from '../builder.ts';
-import { coppiPitch, emitPitchedRoof, pitchedRoof, roofRiseNear, type PitchedRoof } from './roofs.ts';
+import { coppiPitch, emitPitchedRoof, pitchedRoof, roofRiseNear, shedBayRoofs, type PitchedRoof } from './roofs.ts';
 import {
   enhanceVeniceMaterial,
   istrianStoneTextures,
@@ -664,7 +664,14 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
     const hasHoles = Boolean(b.holes && b.holes.length > 0);
     // The tone comes from a hash of the building's index, so neighbours built in a row do not share one
     const roofPick = (Math.imul(idx + 1, 2246822519) >>> 16) % ROOF_TONES.length;
-    const roofBase = b.kind === 'warehouse' ? rgb(0x888076) : ROOF_TONES[roofPick];
+    // Sheds keep the grey of sheet and felt on the modern quays of Tronchetto and under a flat deck; the old
+    // halls of the Arsenale and Giudecca are tiled like the city around them, a shade darker with age
+    const roofBase =
+      b.kind !== 'warehouse'
+        ? ROOF_TONES[roofPick]
+        : b.roof === 'flat' || b.sestiere === 'tronchetto'
+          ? rgb(0x888076)
+          : tint(ROOF_TONES[roofPick], 0.9);
     const roofCol = tint(roofBase, 0.84 + ((idx * 1597334677) >>> 24) / 255 * 0.28);
     const uvOffU = ((idx * 0.371) % 1);
     const uvOffV = ((idx * 0.619) % 1);
@@ -710,8 +717,17 @@ export function buildBuildings(buildings: readonly BuildingData[]): BuildingsWor
       // Hip roof of terracotta coppi: one slope per wall, meeting in hips, valleys and ridges, courtyards open.
       // A footprint without a usable skeleton keeps a flat roof at the wall top.
       const poly = b.poly;
-      const roof = pitchedRoof(poly, b.holes, coppiPitch(hashUnit(idx, PITCH_SALT)));
-      if (roof) emitPitchedRoof(roofs, roof, topZ, roofCol, 0.14, uvOffU, uvOffV);
+      const pitch = coppiPitch(hashUnit(idx, PITCH_SALT));
+      // A wide shed is a row of bays, each under its own ridge (the Arsenale's tese)
+      const bayRoofs = b.kind === 'warehouse' && !hasHoles ? shedBayRoofs(poly, pitch) : null;
+      const roof = bayRoofs ? null : pitchedRoof(poly, b.holes, pitch);
+      if (bayRoofs) {
+        for (let k = 0; k < bayRoofs.length; k += 1) {
+          // Sheds re-tiled in different decades: each bay a little apart in tone from the next
+          const bayCol = tint(roofCol, 0.93 + 0.14 * hashUnit(idx * 31 + k, PITCH_SALT));
+          emitPitchedRoof(roofs, bayRoofs[k], topZ, bayCol, 0.14, uvOffU, uvOffV);
+        }
+      } else if (roof) emitPitchedRoof(roofs, roof, topZ, roofCol, 0.14, uvOffU, uvOffV);
       else fillFlatPolygon(roofs, poly, b.holes, () => topZ, roofCol, 0.14, 0, -rot, uvOffU, uvOffV);
 
       // Signature Venetian flared funnel chimneys (~46% of palazzi & houses) + wooden rooftop altane

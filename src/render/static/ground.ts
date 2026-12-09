@@ -22,13 +22,15 @@ import {
   pavingTexture,
   timberDeckTextures,
 } from '../textures.ts';
+import { wildIslands } from './greenery.ts';
 
 const SURFACE_COLOR: Record<SurfaceKind, RGB> = {
   campo: rgb(0xc8bfb0), // Warm Venetian masegni & Istrian stone piazza paving
-  park: rgb(0x4f7242),
-  garden: rgb(0x5c7e47),
-  wood: rgb(0x3f5e36),
-  grass: rgb(0x64864b),
+  // Lawns under a Venetian summer: olive and a little dry, not the green of a playing field
+  park: rgb(0x4d6740),
+  garden: rgb(0x586f45),
+  wood: rgb(0x3c5434),
+  grass: rgb(0x61774a),
   marina: rgb(0x888176),
   rail: rgb(0x68635c),
   road: rgb(0x75726d),
@@ -36,6 +38,8 @@ const SURFACE_COLOR: Record<SurfaceKind, RGB> = {
 };
 
 const GREEN_SURFACES = new Set<SurfaceKind>(['park', 'garden', 'wood', 'grass']);
+/** Open ground of an unbuilt lagoon island: dry grass and scrub. */
+const WILD_GROUND = rgb(0x6b7550);
 
 export interface GroundWorld {
   group: THREE.Group;
@@ -94,9 +98,14 @@ export function buildGround(
 
   // ---- Pass 2: Island pavement slabs at real Venetian elevationAt(x, y) -------------------
   const slabBuilder = new MeshBuilder();
+  const parkBuilder = new MeshBuilder();
   const basePaving = rgb(0xb8afa0);
+  // An island nobody has built on or laid a street across is open ground, not paving. Without the buildings
+  // and streets to judge by (a caller that passes only the land), every island is taken as paved.
+  const wild = new Set(buildings.length > 0 && streets ? wildIslands(land, buildings, streets) : []);
   for (const island of land.islands) {
-    fillFlatPolygon(slabBuilder, island.poly.outer, island.poly.holes, elevationAt, basePaving, 0.14, 120);
+    if (wild.has(island)) fillFlatPolygon(parkBuilder, island.poly.outer, island.poly.holes, elevationAt, WILD_GROUND, 0.09, 120);
+    else fillFlatPolygon(slabBuilder, island.poly.outer, island.poly.holes, elevationAt, basePaving, 0.14, 120);
   }
   const pavingPbr = pavingTexture();
   const slabMat = outsideCanals(
@@ -123,7 +132,6 @@ export function buildGround(
 
   // ---- Pass 3a: Paved Campi, Piazzas, Rail Yards & Piazzale Roma (masegni stone PBR) ------
   const coverBuilder = new MeshBuilder();
-  const parkBuilder = new MeshBuilder();
   for (const surf of land.surfaces) {
     const col = SURFACE_COLOR[surf.kind];
     const lift = surf.kind === 'campo' ? 0.012 : 0.045;

@@ -81,7 +81,9 @@ function classifyBuilding(tags: Tags, area: number, cx: number, cy: number): { k
     roof = 'hip';
   } else if (b === 'warehouse' || b === 'industrial' || b === 'hangar' || b === 'garages' || b === 'parking') {
     kind = 'warehouse';
-    roof = 'flat';
+    // Sheds and halls (the Arsenale's tese and Corderie, the shipyards and works of Giudecca) carry pitched
+    // roofs; a car park (the Autorimessa at Piazzale Roma) or a row of garages carries a flat deck
+    roof = b === 'garages' || b === 'parking' || tags.amenity === 'parking' ? 'flat' : 'pitched';
   } else if (b === 'civic' || b === 'public' || b === 'hospital' || b === 'university' || b === 'school' || b === 'train_station' || b === 'museum') {
     kind = 'civic';
     roof = 'hip';

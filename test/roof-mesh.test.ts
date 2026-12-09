@@ -19,6 +19,10 @@ import {
   ROOF_MAX_RISE_M,
   ROOF_PITCH_MAX,
   ROOF_PITCH_MIN,
+  SHED_BAY_MIN_SPAN_M,
+  SHED_BAY_WIDTH_M,
+  shedBayRoofs,
+  shedBays,
   triangulateFace,
 } from '../src/render/static/roofs.ts';
 import { pointInFlatRing, ringCentroid, type Vec2 } from '../src/shared/geo.ts';
@@ -368,6 +372,122 @@ describe('pitched roofs on the straight skeleton', async () => {
     expect(required).toBeGreaterThan(5500);
     expect(sloped / buildings.length).toBeGreaterThanOrEqual(0.9);
   }, 240_000);
+
+  it('roofs a wide shed in parallel bays that tile it, and leaves every other footprint whole', () => {
+    const rect = (w: number, l: number, turn = 0.4, ox = 900, oy = -300): number[] => {
+      const c = Math.cos(turn);
+      const s = Math.sin(turn);
+      return [0, 0, l, 0, l, w, 0, w].map((v, i, all) => (i % 2 === 0 ? ox + v * c - all[i + 1] * s : oy + all[i - 1] * s + v * c));
+    };
+    const area = (ring: readonly number[]): number => Math.abs(ringArea2(ring)) / 2;
+    /** Length of the bay along the long side of the block it was cut from, and across it. */
+    const extent = (bay: readonly number[], turn: number): [number, number] => {
+      const c = Math.cos(turn);
+      const s = Math.sin(turn);
+      let a0 = Infinity;
+      let a1 = -Infinity;
+      let b0 = Infinity;
+      let b1 = -Infinity;
+      for (let i = 0; i < bay.length; i += 2) {
+        const a = bay[i] * c + bay[i + 1] * s;
+        const b = bay[i + 1] * c - bay[i] * s;
+        a0 = Math.min(a0, a);
+        a1 = Math.max(a1, a);
+        b0 = Math.min(b0, b);
+        b1 = Math.max(b1, b);
+      }
+      return [a1 - a0, b1 - b0];
+    };
+
+    // A row of sheds (the Arsenale's Novissima, 54 m by 188 m): nine bays side by side, each spanning the narrow side
+    const row = shedBays(rect(54, 188));
+    expect(row?.length).toBe(9);
+    for (const bay of row ?? []) {
+      const [along, across] = extent(bay, 0.4);
+      expect(along).toBeCloseTo(188 / 9, 6);
+      expect(across).toBeCloseTo(54, 6);
+    }
+    // One long hall (the Corderie, 45 m by 378 m): two bays running its whole length
+    const hall = shedBays(rect(45, 378));
+    expect(hall?.length).toBe(2);
+    for (const bay of hall ?? []) {
+      const [along, across] = extent(bay, 0.4);
+      expect(along).toBeCloseTo(378, 6);
+      expect(across).toBeCloseTo(22.5, 6);
+    }
+    // Narrow enough for one ridge, or not a plain block: left whole
+    expect(shedBays(rect(SHED_BAY_MIN_SPAN_M - 1, 150))).toBeNull();
+    expect(shedBays([0, 0, 120, 0, 120, 40, 40, 40, 40, 120, 0, 120])).toBeNull();
+    expect(shedBays([0, 0, 10, 0])).toBeNull();
+    // A block with a slot run into it from one end is cut in four places by a line across the slot: left whole
+    expect(shedBays([0, 0, 200, 0, 200, 20, 100, 20, 100, 30, 200, 30, 200, 50, 0, 50])).toBeNull();
+    // One bay more or fewer than the even division, when asked
+    expect(shedBays(rect(54, 188), 1)?.length).toBe(10);
+    expect(shedBays(rect(54, 188), -1)?.length).toBe(8);
+
+    // On the real city: every shed the rule cuts is tiled exactly by its bays, bay by bay roofable, and the
+    // roofs the app builds for it stand in rows of ridges rather than one low pyramid
+    let cut = 0;
+    let bayTotal = 0;
+    for (let bi = 0; bi < buildings.length; bi += 1) {
+      const b = buildings[bi];
+      if (b.kind !== 'warehouse' || b.roof === 'flat' || (b.holes && b.holes.length > 0)) continue;
+      const bays = shedBays(b.poly);
+      if (!bays) continue;
+      expect(bays.length, `building ${bi}`).toBeGreaterThanOrEqual(2);
+      let covered = 0;
+      for (const bay of bays) {
+        covered += area(bay);
+        for (let i = 0; i < bay.length; i += 2) {
+          const j = (i + 2) % bay.length;
+          const k = (i + 4) % bay.length;
+          // The middle of a corner's triangle, where it falls inside the bay, must be inside the footprint too
+          const mx = (bay[i] + bay[j] + bay[k]) / 3;
+          const my = (bay[i + 1] + bay[j + 1] + bay[k + 1]) / 3;
+          if (!pointInFlatRing(mx, my, bay)) continue;
+          expect(pointInFlatRing(mx, my, b.poly), `building ${bi}: a bay lies outside the footprint`).toBe(true);
+        }
+      }
+      expect(Math.abs(covered - area(b.poly)), `building ${bi}: bays do not tile the footprint`).toBeLessThan(1e-6 * area(b.poly));
+      // The roofs the app lays on it: one per bay, one pitch, each bay narrow enough to reach a ridge at the
+      // pitch of tiles, and so standing in rows of ridges rather than as one low pyramid
+      const bayRoofs = shedBayRoofs(b.poly, 0.35);
+      expect(bayRoofs, `building ${bi}: a wide shed was left without bays`).not.toBeNull();
+      if (!bayRoofs) continue;
+      cut += 1;
+      bayTotal += bayRoofs.length;
+      for (const roof of bayRoofs) {
+        expect(roof.pitch).toBe(bayRoofs[0].pitch);
+        expect(roof.skeleton.maxDist).toBeLessThanOrEqual(SHED_BAY_WIDTH_M * 0.8);
+        expect(roof.rise).toBeLessThanOrEqual(ROOF_MAX_RISE_M + 1e-9);
+      }
+      // In the app: under one ridge a block this wide could only be laid far shallower than tiles are, so
+      // slopes at the pitch of tiles are the bays' own
+      const world = buildBuildings([b]);
+      const stats = measureRoof((world.group.getObjectByName('venice-roofs') as THREE.Mesh).geometry, b);
+      expect(stats.shallowest, `building ${bi}: roofed under one ridge`).toBeGreaterThanOrEqual(ROOF_PITCH_MIN * 0.99);
+      const eave = Math.fround(eaveHeight(b));
+      expect(stats.maxY - eave, `building ${bi}: bays stand ${(stats.maxY - eave).toFixed(2)} m`).toBeGreaterThan(2.4);
+      expect(stats.maxY - eave).toBeLessThanOrEqual(ROOF_MAX_RISE_M + 0.01);
+    }
+    // One building, one pitch: a bay cut short by a slanted end wall could be laid steeper than its full
+    // neighbours under a low rise limit, and is held to theirs
+    const slanted = shedBayRoofs([0, 0, 100, 0, 88, 50, 0, 50], 0.4, 3);
+    expect(slanted?.length).toBe(5);
+    const reach = (slanted ?? []).map((r) => r.skeleton.maxDist);
+    expect(Math.min(...reach)).toBeLessThan(Math.max(...reach) - 1);
+    for (const roof of slanted ?? []) {
+      expect(roof.pitch).toBeCloseTo(3 / Math.max(...reach), 12);
+      expect(roof.rise).toBeCloseTo(roof.pitch * roof.skeleton.maxDist, 12);
+    }
+    // The class: the big sheds of the Arsenale, Giudecca and Tronchetto, which were flat slabs
+    expect(cut).toBeGreaterThanOrEqual(10);
+    expect(bayTotal).toBeGreaterThanOrEqual(36);
+    // Sheds and halls are roofed with slopes by the data; only car parks, garages and huts stay flat
+    const sheds = buildings.filter((b) => b.kind === 'warehouse' && footprintArea(b) >= 34);
+    expect(sheds.length).toBeGreaterThan(150);
+    expect(sheds.filter((b) => b.roof === 'flat').length).toBeLessThanOrEqual(4);
+  }, 120_000);
 
   it('answers how high the roof stands at a point, and never underestimates it nearby', () => {
     // A 10 m by 6 m hall: hips run in from the corners at 45 degrees and the ridge joins (3, 3) to (7, 3)
