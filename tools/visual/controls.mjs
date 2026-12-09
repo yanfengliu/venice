@@ -103,8 +103,14 @@ try {
   );
   await check(
     'opens as living Venice with rendered boats and crowds moving on first frame',
-    motion.dt > 0.5 && motion.boatsMoved >= 15 && motion.peopleMoved >= 100 && motion.rendered.vessels >= 50 && motion.rendered.people >= 500,
-    `${motion.boatsMoved} boats (${motion.rendered.vessels} drawn) & ${motion.peopleMoved}/${motion.totalPeople} people (${motion.rendered.people} drawn) in ${motion.dt.toFixed(1)} s`,
+    // People are drawn only where the camera can see them: the opening view shows a few hundred of the crowd
+    motion.dt > 0.5 &&
+      motion.boatsMoved >= 15 &&
+      motion.peopleMoved >= 100 &&
+      motion.rendered.vessels >= 50 &&
+      motion.rendered.people >= 200 &&
+      motion.rendered.people + motion.rendered.crowd.culled >= 500,
+    `${motion.boatsMoved} boats (${motion.rendered.vessels} drawn) & ${motion.peopleMoved}/${motion.totalPeople} people (${motion.rendered.people} drawn, ${motion.rendered.crowd.culled} out of view) in ${motion.dt.toFixed(1)} s`,
   );
 
   // Speed, Pause, Keyboard [ and ]
@@ -177,6 +183,29 @@ try {
   await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
   const rialtoPresetActive = await page.isVisible('[data-preset="rialto"].is-active');
   await check('number key 3 moves to Rialto preset', rialtoPresetActive);
+
+  // The crowd is posed and drawn only where the camera can see it: a close view leaves most of it out, the
+  // overview nearly none, and between them everybody on foot is accounted for
+  await page.waitForTimeout(200);
+  const crowdNear = await page.evaluate(() => window.__venice.renderedInstances());
+  await page.keyboard.press('Digit1');
+  await page.waitForFunction(() => window.__venice.settled(), null, { timeout: 20_000 });
+  await page.waitForTimeout(200);
+  const crowdWide = await page.evaluate(() => window.__venice.renderedInstances());
+  const onFootNear = crowdNear.people + crowdNear.crowd.culled;
+  const onFootWide = crowdWide.people + crowdWide.crowd.culled;
+  await check(
+    'draws only the people the camera can see',
+    crowdNear.people >= 20 &&
+      crowdNear.crowd.culled > crowdNear.people &&
+      crowdNear.crowd.solved > 0 &&
+      crowdWide.people > crowdNear.people * 2 &&
+      crowdWide.crowd.culled < crowdWide.people * 0.25 &&
+      crowdNear.crowd.solved + crowdNear.crowd.cheap === crowdNear.people &&
+      crowdWide.crowd.solved + crowdWide.crowd.cheap === crowdWide.people &&
+      Math.abs(onFootNear - onFootWide) <= 0.1 * onFootWide,
+    `Rialto: ${crowdNear.people} drawn (${crowdNear.crowd.solved} in full), ${crowdNear.crowd.culled} out of view; overview: ${crowdWide.people} drawn, ${crowdWide.crowd.culled} out of view`,
+  );
 
   // Operations interventions: Acqua Alta + Lower MOSE -> visibly floods Piazza San Marco & deploys passerelle (F14)!
   // First sample dry Piazza San Marco center paving color from actual rendered screenshot at 11:30 clear

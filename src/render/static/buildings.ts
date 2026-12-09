@@ -303,6 +303,54 @@ function addLandmarkDetail(
     return true;
   }
 
+  if (b.landmark === 'colonna') {
+    // The granite columns of the Molo, San Marco's winged lion and San Todaro on his dragon. The mapped
+    // footprint is the lowest of three stone steps; on them stand a plinth, one tapering shaft, a capital
+    // with its abacus and the figure. Everything above the first step is well inside the footprint.
+    const rIn = inscribedRadius(cx, cy, b.poly);
+    if (rIn < 1.6) return false;
+    const lion = /marco/i.test(b.name ?? '');
+    const granite = lion ? rgb(0x8d8c8a) : rgb(0xa58b84);
+    const bronze = rgb(0x4b5146);
+    const top = baseZ + b.h;
+    extrudeFootprint(b, stone, baseZ - 1, baseZ + 0.26, marbleWarm, false, 0);
+    fillFlatPolygon(stone, b.poly, undefined, () => baseZ + 0.26, marbleWarm, 0.12, 0, -rot);
+    stone.cylinder(cx, cy, baseZ + 0.26, baseZ + 0.52, rIn * 0.8, rIn * 0.8, 16, marbleWarm, marbleWarm);
+    stone.cylinder(cx, cy, baseZ + 0.52, baseZ + 0.78, rIn * 0.6, rIn * 0.6, 16, marbleWarm, marbleWarm);
+    stone.box(cx, cy, baseZ + 0.78, baseZ + 2.1, 1.7, 1.7, rot, marble, marble);
+    stone.cylinder(cx, cy, baseZ + 2.1, baseZ + 2.4, 0.84, 0.7, 14, marble, marble);
+    // One stone each: the shaft, the capital and the figure take their texture from inside a single block of
+    // the masonry texture, so no course line crosses them
+    const ONE = [0.0035, 0.03, 0.012] as const;
+    stone.cylinder(cx, cy, baseZ + 2.4, top - 1.25, 0.66, 0.56, 14, granite, granite, ...ONE);
+    stone.cylinder(cx, cy, top - 1.25, top - 0.35, 0.58, 0.98, 14, marble, marble, ...ONE);
+    stone.box(cx, cy, top - 0.35, top, 2.0, 2.0, rot, marble, marble, ...ONE);
+    const cR = Math.cos(rot);
+    const sR = Math.sin(rot);
+    const at = (along: number, across: number): [number, number] => [cx + along * cR - across * sR, cy + along * sR + across * cR];
+    if (lion) {
+      // Body on its legs, head raised at one end, wings swept back over the body
+      for (const leg of [-0.7, 0.7]) {
+        const [lx, ly] = at(leg, 0);
+        stone.box(lx, ly, top, top + 0.42, 0.32, 0.5, rot, bronze, bronze, ...ONE);
+      }
+      stone.box(cx, cy, top + 0.42, top + 1.05, 2.0, 0.56, rot, bronze, bronze, ...ONE);
+      const [hx, hy] = at(0.95, 0);
+      stone.box(hx, hy, top + 0.9, top + 1.55, 0.5, 0.46, rot, bronze, bronze, ...ONE);
+      const [wx, wy] = at(-0.25, 0);
+      stone.box(wx, wy, top + 1.05, top + 1.75, 1.0, 0.2, rot, bronze, bronze, ...ONE);
+    } else {
+      // The saint standing on the dragon, spear in hand
+      const [dx, dy] = at(0.1, 0);
+      stone.box(dx, dy, top, top + 0.32, 1.5, 0.45, rot, marbleWarm, marbleWarm, ...ONE);
+      stone.box(cx, cy, top + 0.32, top + 1.95, 0.5, 0.38, rot, marble, marble, ...ONE);
+      stone.cylinder(cx, cy, top + 1.95, top + 2.3, 0.17, 0.15, 8, marble, marble, ...ONE);
+      const [sx, sy] = at(0.1, 0.34);
+      stone.cylinder(sx, sy, top + 0.3, top + 2.75, 0.035, 0.035, 5, bronze, bronze, ...ONE);
+    }
+    return true;
+  }
+
   if (b.landmark === 'santa-lucia') {
     // 1950s modernist Venezia Santa Lucia terminal: pale Istrian limestone facade, dark panoramic concourse
     // glass band, and silver-grey zinc & skylight station roof (strictly inside b.poly!)

@@ -160,6 +160,12 @@ try {
     // frame rate, so each measurement also has to keep that ratio at or above the window's floor: a frame
     // rate bought with a blurred picture does not pass.
     const LIMITS = { still: 55, orbit: 55, fast: 30 };
+    // People on foot are posed and drawn only where the camera can see them, so the load a view carries is
+    // judged twice: the crowd the layer accounted for (drawn, or left out as outside the view) must be the
+    // whole peak crowd, and each view must really show its share of it (about half of what it shows at 13:30)
+    const MIN_ON_FOOT = 1200;
+    const MIN_DRAWN = { opening: 400, overview: 800, 'san-marco': 400, rialto: 120, salute: 300 };
+    const onFoot = (rendered) => rendered.people + rendered.crowd.culled;
     const perfContext = await browser.newContext({ viewport: { width: WINDOWS[0].width, height: WINDOWS[0].height }, deviceScaleFactor: DEVICE_PIXEL_RATIO });
     const perfPage = await perfContext.newPage();
     perfPage.on('pageerror', (e) => errors.push(`pageerror (perf): ${e.message}`));
@@ -173,16 +179,17 @@ try {
       return { activePeople: st.activePeople, vesselsUnderway: st.vesselsUnderway, rendered: window.__venice.renderedInstances() };
     });
     console.log(
-      `  perf peak workload: ${workload.activePeople} people (${workload.rendered.people} drawn), ${workload.vesselsUnderway} boats underway (${workload.rendered.vessels} drawn)`,
+      `  perf peak workload: ${workload.activePeople} people (${onFoot(workload.rendered)} on foot, ${workload.rendered.people} drawn), ${workload.vesselsUnderway} boats underway (${workload.rendered.vessels} drawn)`,
     );
     if (
       workload.activePeople < 1500 ||
-      workload.rendered.people < 800 ||
+      onFoot(workload.rendered) < MIN_ON_FOOT ||
+      workload.rendered.people < MIN_DRAWN.opening ||
       workload.rendered.vessels < 75 ||
       workload.vesselsUnderway < 35
     ) {
       errors.push(
-        `perf workload below peak floor: people=${workload.activePeople} (drawn=${workload.rendered.people}), vesselsUnderway=${workload.vesselsUnderway} (drawn=${workload.rendered.vessels})`,
+        `perf workload below peak floor: people=${workload.activePeople} (on foot=${onFoot(workload.rendered)}, drawn=${workload.rendered.people}), vesselsUnderway=${workload.vesselsUnderway} (drawn=${workload.rendered.vessels})`,
       );
     }
     /** Frames drawn per second over `ms`, the longest gap between two of them, and the 3D pixel ratio held. */
@@ -255,7 +262,8 @@ try {
           const fps = Math.round(measured.fps * 10) / 10;
           const workloadOk =
             measured.activePeople >= 1500 &&
-            measured.rendered.people >= 800 &&
+            onFoot(measured.rendered) >= MIN_ON_FOOT &&
+            measured.rendered.people >= MIN_DRAWN[id] &&
             measured.rendered.vessels >= 75 &&
             measured.vesselsUnderway >= 35;
           const sharpOk = measured.minRatio >= win.minRatio;
@@ -273,6 +281,7 @@ try {
             gpuMs: Math.round(measured.gpuMs * 10) / 10,
             activePeople: measured.activePeople,
             renderedPeople: measured.rendered.people,
+            peopleOutOfView: measured.rendered.crowd.culled,
             renderedVessels: measured.rendered.vessels,
             vesselsUnderway: measured.vesselsUnderway,
             pass,
@@ -285,7 +294,7 @@ try {
           if (!sharpOk) errors.push(`soft: ${win.name} ${id} ${mode} dropped the 3D view to ${measured.minRatio} pixels per CSS pixel (< ${win.minRatio})`);
           if (!workloadOk) {
             errors.push(
-              `perf workload dropped at ${win.name} ${id} ${mode}: people=${measured.activePeople} (drawn=${measured.rendered.people}), underway=${measured.vesselsUnderway} (drawn=${measured.rendered.vessels})`,
+              `perf workload dropped at ${win.name} ${id} ${mode}: people=${measured.activePeople} (on foot=${onFoot(measured.rendered)}, drawn=${measured.rendered.people}, floor ${MIN_DRAWN[id]}), underway=${measured.vesselsUnderway} (drawn=${measured.rendered.vessels})`,
             );
           }
         }

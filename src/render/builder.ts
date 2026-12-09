@@ -197,7 +197,11 @@ export class MeshBuilder {
     this.tri(ax, ay, az, cx, cy, cz, dx, dy, dz, color, u0, v0, u1, v1, u0, v1, topColor, topColor);
   }
 
-  /** Axis-aligned or heading-rotated box standing from z0 to z1 centred at (x, y). */
+  /**
+   * Axis-aligned or heading-rotated box standing from z0 to z1 centred at (x, y). Texture coordinates start at
+   * (uvU0, uvV0): with a small `uvScale`, that places the whole box inside one patch of the texture (one block
+   * of a masonry texture, for a thing carved from a single stone).
+   */
   box(
     x: number,
     y: number,
@@ -209,6 +213,8 @@ export class MeshBuilder {
     wallColor: RGB,
     topColor: RGB = wallColor,
     uvScale = 0.12,
+    uvU0 = 0,
+    uvV0 = 0,
   ): void {
     const c = Math.cos(headingRad);
     const s = Math.sin(headingRad);
@@ -227,14 +233,14 @@ export class MeshBuilder {
     const uY = lenY * uvScale;
     const vH = h * uvScale;
     const shaded = tint(wallColor, 0.94);
-    this.quad(x0, y0, z0, x1, y1, z0, x1, y1, z1, x0, y0, z1, wallColor, 0, 0, uX, vH);
-    this.quad(x1, y1, z0, x2, y2, z0, x2, y2, z1, x1, y1, z1, shaded, 0, 0, uY, vH);
-    this.quad(x2, y2, z0, x3, y3, z0, x3, y3, z1, x2, y2, z1, wallColor, 0, 0, uX, vH);
-    this.quad(x3, y3, z0, x0, y0, z0, x0, y0, z1, x3, y3, z1, shaded, 0, 0, uY, vH);
-    this.quad(x0, y0, z1, x1, y1, z1, x2, y2, z1, x3, y3, z1, topColor, 0, 0, uX, uY);
+    this.quad(x0, y0, z0, x1, y1, z0, x1, y1, z1, x0, y0, z1, wallColor, uvU0, uvV0, uvU0 + uX, uvV0 + vH);
+    this.quad(x1, y1, z0, x2, y2, z0, x2, y2, z1, x1, y1, z1, shaded, uvU0, uvV0, uvU0 + uY, uvV0 + vH);
+    this.quad(x2, y2, z0, x3, y3, z0, x3, y3, z1, x2, y2, z1, wallColor, uvU0, uvV0, uvU0 + uX, uvV0 + vH);
+    this.quad(x3, y3, z0, x0, y0, z0, x0, y0, z1, x3, y3, z1, shaded, uvU0, uvV0, uvU0 + uY, uvV0 + vH);
+    this.quad(x0, y0, z1, x1, y1, z1, x2, y2, z1, x3, y3, z1, topColor, uvU0, uvV0, uvU0 + uX, uvV0 + uY);
   }
 
-  /** Cylinder or tapered frustum standing from z0 to z1 at map (x, y). */
+  /** Cylinder or tapered frustum standing from z0 to z1 at map (x, y). Texture coordinates start at (uvU0, uvV0), as on boxes. */
   cylinder(
     x: number,
     y: number,
@@ -246,6 +252,8 @@ export class MeshBuilder {
     sideColor: RGB,
     capColor: RGB = sideColor,
     uvScale = 0.12,
+    uvU0 = 0,
+    uvV0 = 0,
   ): void {
     const step = (Math.PI * 2) / segments;
     // Texture repeats per metre, as on boxes: one stretch of texture wrapped once round a 26 m spire
@@ -269,13 +277,13 @@ export class MeshBuilder {
       const ty1 = y + s1 * rTop;
       const shade = 0.88 + 0.14 * Math.sin(a0 + 0.7);
       const col = tint(sideColor, shade);
-      const u0 = (i / segments) * around;
-      const u1 = ((i + 1) / segments) * around;
+      const u0 = uvU0 + (i / segments) * around;
+      const u1 = uvU0 + ((i + 1) / segments) * around;
       if (rTop > 0.001) {
-        this.quad(bx0, by0, z0, bx1, by1, z0, tx1, ty1, z1, tx0, ty0, z1, col, u0, 0, u1, up);
+        this.quad(bx0, by0, z0, bx1, by1, z0, tx1, ty1, z1, tx0, ty0, z1, col, u0, uvV0, u1, uvV0 + up);
         this.tri(x, y, z1, tx0, ty0, z1, tx1, ty1, z1, capColor);
       } else {
-        this.tri(bx0, by0, z0, bx1, by1, z0, x, y, z1, col, u0, 0, u1, 0, (u0 + u1) * 0.5, up);
+        this.tri(bx0, by0, z0, bx1, by1, z0, x, y, z1, col, u0, uvV0, u1, uvV0, (u0 + u1) * 0.5, uvV0 + up);
       }
     }
   }

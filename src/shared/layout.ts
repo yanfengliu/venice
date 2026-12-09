@@ -187,7 +187,9 @@ export type LandmarkId =
   | 'san-giovanni-paolo'
   | 'santa-lucia'
   | 'fenice'
-  | 'arsenale';
+  | 'arsenale'
+  /** A free-standing monumental column (San Marco's and San Todaro's on the Molo); the footprint is its stepped base and `h` the top of its capital. */
+  | 'colonna';
 
 export interface BuildingData {
   /** Flat [x0, y0, ...] counter-clockwise outer ring. */

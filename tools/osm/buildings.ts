@@ -22,6 +22,14 @@ const LANDMARK_ANCHORS: { id: LandmarkId; pos: Vec2; radius: number; match?: Reg
   { id: 'arsenale', pos: p(45.43480, 12.35020), radius: 60, match: /arsenale/i, height: 15, roof: 'pitched', kind: 'warehouse', name: 'Arsenale di Venezia' },
 ];
 
+/** Top of the capital of a monumental column, above the paving (m); the figure stands on it. */
+const COLUMN_HEIGHT_M = 14.5;
+
+/** A free-standing monumental column mapped as a building (San Marco's and San Todaro's on the Molo). What is mapped is its stepped base. */
+function isMonumentalColumn(tags: Tags): boolean {
+  return tags.building === 'column' && tags.historic === 'column';
+}
+
 function hash2d(x: number, y: number): number {
   let h = (Math.imul(Math.round(x * 3), 374761393) ^ Math.imul(Math.round(y * 3), 668265263)) >>> 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
@@ -285,9 +293,10 @@ export function buildBuildings(
       cleanHoles.push(flatExact(cwHole));
     }
 
-    const info =
-      area < 34 && !isExplicitTower
-        ? { kind: 'warehouse' as BuildingKind, roof: 'flat' as RoofKind, h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 }
+    const info: ReturnType<typeof classifyBuilding> = isMonumentalColumn(tags)
+      ? { kind: 'civic', roof: 'flat', h: COLUMN_HEIGHT_M, tone: 12, landmark: 'colonna', name: tags.name }
+      : area < 34 && !isExplicitTower
+        ? { kind: 'warehouse', roof: 'flat', h: round1(Math.min(12, Math.max(6, numberTag(tags, 'height') ?? 9))), tone: 14 }
         : classifyBuilding(tags, area, cx, cy);
     if (info.landmark) seenLandmarks.add(info.landmark);
 

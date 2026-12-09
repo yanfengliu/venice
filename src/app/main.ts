@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import { MapCamera } from '../render/camera.ts';
 import { BirdsLayer } from '../render/dynamic/birds-layer.ts';
-import { PeopleLayer } from '../render/dynamic/people-layer.ts';
+import { CameraCrowdView, PeopleLayer } from '../render/dynamic/people-layer.ts';
 import { VesselLayer } from '../render/dynamic/vessel-layer.ts';
 import { assertRequiredModels, loadModels, type Models } from '../render/models/library.ts';
 import { loadHumanoidMotions, type HumanoidMotionAtlas } from '../render/models/motions.ts';
@@ -122,6 +122,9 @@ async function start(): Promise<void> {
   const pickOccluders: THREE.Object3D[] = [...world.occluders, streetLife.group];
   const vesselLayer = new VesselLayer(models, motionAtlas);
   const peopleLayer = new PeopleLayer(models, layout, motionAtlas);
+  // What the camera sees, read afresh for every frame: people outside it are neither posed nor drawn, and
+  // people too far away to show the difference are placed without the fine solving
+  const crowdView = new CameraCrowdView();
   const birdsLayer = new BirdsLayer();
   stage.scene.add(world.group, streetLife.group, vesselLayer.group, peopleLayer.group, birdsLayer.group);
   stage.bindReflectiveMaterials(stage.scene);
@@ -159,7 +162,7 @@ async function start(): Promise<void> {
     // Seed prev-tick render snapshot right before the final 0.1 s warm-up sub-step so frame 0 opens mid-stride at 10 Hz / 60 FPS!
     vesselLayer.resetInterpolation();
     peopleLayer.resetInterpolation();
-    peopleLayer.update(fresh.people.people, 0, fresh.tide.passerelleDeployed, 1, CONFIG.dtMove);
+    peopleLayer.update(fresh.people.people, 0, fresh.tide.passerelleDeployed, 1, CONFIG.dtMove, crowdView.read(stage.camera));
     vesselLayer.capturePrev(fresh.marine.vessels);
     peopleLayer.capturePrev();
     fresh.stepMove();
@@ -438,6 +441,8 @@ async function start(): Promise<void> {
     renderedInstances: () => ({
       vessels: vesselLayer.renderedCount(),
       ...peopleLayer.renderedCount(),
+      // Of the people on foot: posed in full, placed on the far pose, and left out as outside the view
+      crowd: peopleLayer.viewCounts(),
     }),
     pauseAudit: () => {
       const sampleStrides: [number, number][] = [];
@@ -502,7 +507,7 @@ async function start(): Promise<void> {
     stage.updateAtmosphere(sim.secondsOfDay, sim.tide.weather, v.x, v.y, v.distance, simDt);
     const nightStrength = Math.max(0, Math.min(1, 1 - stage.day * 1.15 + stage.golden * 0.35));
     const wakes = vesselLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, nightStrength, animSeconds, v.x, v.y, stage.camera, interpAlpha);
-    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha, lastStepDt);
+    peopleLayer.update(sim.people.people, animSeconds, sim.tide.passerelleDeployed, interpAlpha, lastStepDt, crowdView.read(stage.camera));
     streetLife.update(sim.tide.lagoonLevelM);
     birdsLayer.update(animSeconds, stage.day);
     world.update(animSeconds, sim.tide, stage.day, stage.golden, stage.haze, stage.fog.color, stage.fog.density, wakes);
