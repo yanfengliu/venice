@@ -10,6 +10,7 @@
 
 import * as THREE from 'three';
 import type { TideSim } from '../../sim/water/tide.ts';
+import { compileAhead, withoutObjects } from '../compile.ts';
 
 export const MAX_WAKES = 84;
 
@@ -77,9 +78,15 @@ export interface WaterLayer {
   renderWakes(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): { calls: number; triangles: number };
   /**
    * Starts compiling the programs of the water's own passes, the wake map's and those `scene` is mirrored
-   * with, and resolves when they are ready. Draws nothing.
+   * with, and resolves when they are ready. Draws nothing. `hiddenObjects` is what renderReflection will be
+   * told to hide: the mirror never draws it, so nothing is compiled for it.
    */
-  compileAsync(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera): Promise<void>;
+  compileAsync(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    hiddenObjects?: readonly THREE.Object3D[],
+  ): Promise<void>;
   resize(width: number, height: number): void;
   dispose(): void;
 }
@@ -582,18 +589,23 @@ export function createWaterLayer(): WaterLayer {
     resize(width, height): void {
       syncTargetSize(width, height);
     },
-    compileAsync(renderer, scene, camera): Promise<void> {
+    compileAsync(renderer, scene, camera, hiddenObjects = []): Promise<void> {
       const prevRT = renderer.getRenderTarget();
       const prevClipping = renderer.clippingPlanes;
-      renderer.setRenderTarget(wakeRT);
-      const waits = [renderer.compileAsync(wakeScene, camera)];
-      // The mirror draws the scene with the waterline plane, which gives its materials programs of their own
-      renderer.setRenderTarget(reflectionRT);
-      renderer.clippingPlanes = waterlinePlanes;
-      waits.push(renderer.compileAsync(scene, camera));
-      renderer.clippingPlanes = prevClipping;
-      renderer.setRenderTarget(prevRT);
-      return Promise.all(waits).then(() => undefined);
+      return compileAhead(renderer, () => {
+        try {
+          renderer.setRenderTarget(wakeRT);
+          renderer.compile(wakeScene, camera);
+          // The mirror draws the scene with the waterline plane, which gives its materials programs of their
+          // own, and without the water and what renderReflection is told to hide, which it does not draw
+          renderer.setRenderTarget(reflectionRT);
+          renderer.clippingPlanes = waterlinePlanes;
+          withoutObjects([mesh, ...hiddenObjects], () => renderer.compile(scene, camera));
+        } finally {
+          renderer.clippingPlanes = prevClipping;
+          renderer.setRenderTarget(prevRT);
+        }
+      });
     },
     renderWakes(renderer, camera): { calls: number; triangles: number } {
       renderer.getDrawingBufferSize(drawingSize);

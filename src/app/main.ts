@@ -143,12 +143,7 @@ async function start(): Promise<void> {
   stage.scene.add(world.group, streetLife.group, vesselLayer.group, peopleLayer.group, birdsLayer.group);
   stage.bindReflectiveMaterials(stage.scene);
   mark('layers');
-  // Every shader program a frame needs starts compiling now, on the GPU's own threads, while this thread
-  // goes on to warm the simulation up. Drawing them cold instead froze the first frame for over a second.
-  const programsReady = Promise.all([stage.compileAsync(), world.compileAsync(stage.renderer, stage.scene, stage.camera)]).then(() => {
-    mark('programs');
-    startup.programsCompiledAhead = stage.programCount;
-  });
+  // What the water's mirror leaves out
   const reflectionHidden: THREE.Object3D[] = [
     ...stage.reflectionHidden,
     ...world.reflectionHidden,
@@ -156,6 +151,15 @@ async function start(): Promise<void> {
     peopleLayer.group,
     birdsLayer.group,
   ];
+  // Every shader program a frame needs starts compiling now, on the GPU's own threads, while this thread
+  // goes on to warm the simulation up. Drawing them cold instead froze the first frame for over a second.
+  const programsReady = Promise.all([
+    stage.compileAsync(),
+    world.compileAsync(stage.renderer, stage.scene, stage.camera, reflectionHidden),
+  ]).then(() => {
+    mark('programs');
+    startup.programsCompiledAhead = stage.programCount;
+  });
 
   const [west, south, east, north] = layout.land.bounds;
   camera.area = { west: west + 150, south: south + 150, east: east - 150, north: north - 150 };
