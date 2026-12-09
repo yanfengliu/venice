@@ -25,6 +25,23 @@ export interface CameraBounds {
   north: number;
 }
 
+/** How far the player can zoom (metres from focus to eye) and tilt (degrees above the horizon). */
+export const CAMERA_LIMITS = { minDistance: 35, maxDistance: 5200, minTilt: 12, maxTilt: 84 } as const;
+
+/** Stand `camera` at the eye of a map view, looking at the view's focus point. */
+export function placeCamera(camera: THREE.PerspectiveCamera, view: Required<CameraView>): void {
+  const tiltRad = view.tilt * DEG;
+  const bearRad = view.bearing * DEG;
+  const horiz = view.distance * Math.cos(tiltRad);
+  const vert = view.distance * Math.sin(tiltRad);
+  // Bearing 0 looks north (+mapY = -threeZ), so camera stands south (-mapY = +threeZ)
+  const eyeX = view.x - Math.sin(bearRad) * horiz;
+  const eyeY = view.y - Math.cos(bearRad) * horiz;
+  const eyeH = Math.max(3, view.h + vert);
+  camera.position.set(eyeX, eyeH, -eyeY);
+  camera.lookAt(view.x, view.h, -view.y);
+}
+
 export class MapCamera {
   readonly camera: THREE.PerspectiveCamera;
   area: CameraBounds = { west: -2400, south: -1900, east: 2800, north: 1650 };
@@ -78,7 +95,7 @@ export class MapCamera {
         this.clampTarget();
       } else if (this.dragMode === 'orbit') {
         this.target.bearing = (this.target.bearing + dx * 0.28 + 360) % 360;
-        this.target.tilt = THREE.MathUtils.clamp(this.target.tilt + dy * 0.24, 12, 84);
+        this.target.tilt = THREE.MathUtils.clamp(this.target.tilt + dy * 0.24, CAMERA_LIMITS.minTilt, CAMERA_LIMITS.maxTilt);
       }
     };
 
@@ -92,7 +109,7 @@ export class MapCamera {
     const onWheel = (e: WheelEvent): void => {
       e.preventDefault();
       const factor = Math.exp(e.deltaY * 0.0012);
-      this.target.distance = THREE.MathUtils.clamp(this.target.distance * factor, 35, 5200);
+      this.target.distance = THREE.MathUtils.clamp(this.target.distance * factor, CAMERA_LIMITS.minDistance, CAMERA_LIMITS.maxDistance);
     };
 
     const onContext = (e: MouseEvent): void => e.preventDefault();
@@ -129,8 +146,8 @@ export class MapCamera {
       x: view.x,
       y: view.y,
       h: view.h ?? 3,
-      distance: THREE.MathUtils.clamp(view.distance, 35, 5200),
-      tilt: THREE.MathUtils.clamp(view.tilt, 12, 84),
+      distance: THREE.MathUtils.clamp(view.distance, CAMERA_LIMITS.minDistance, CAMERA_LIMITS.maxDistance),
+      tilt: THREE.MathUtils.clamp(view.tilt, CAMERA_LIMITS.minTilt, CAMERA_LIMITS.maxTilt),
       bearing: ((view.bearing % 360) + 360) % 360,
     };
     this.clampTarget();
@@ -198,10 +215,10 @@ export class MapCamera {
     if (moved) this.followTarget = null;
     if (this.keys.has('q')) this.target.bearing = (this.target.bearing - 60 * step + 360) % 360;
     if (this.keys.has('e')) this.target.bearing = (this.target.bearing + 60 * step) % 360;
-    if (this.keys.has('r')) this.target.tilt = THREE.MathUtils.clamp(this.target.tilt + 35 * step, 12, 84);
-    if (this.keys.has('v')) this.target.tilt = THREE.MathUtils.clamp(this.target.tilt - 35 * step, 12, 84);
-    if (this.keys.has('z')) this.target.distance = THREE.MathUtils.clamp(this.target.distance * Math.exp(-1.2 * step), 35, 5200);
-    if (this.keys.has('x')) this.target.distance = THREE.MathUtils.clamp(this.target.distance * Math.exp(1.2 * step), 35, 5200);
+    if (this.keys.has('r')) this.target.tilt = THREE.MathUtils.clamp(this.target.tilt + 35 * step, CAMERA_LIMITS.minTilt, CAMERA_LIMITS.maxTilt);
+    if (this.keys.has('v')) this.target.tilt = THREE.MathUtils.clamp(this.target.tilt - 35 * step, CAMERA_LIMITS.minTilt, CAMERA_LIMITS.maxTilt);
+    if (this.keys.has('z')) this.target.distance = THREE.MathUtils.clamp(this.target.distance * Math.exp(-1.2 * step), CAMERA_LIMITS.minDistance, CAMERA_LIMITS.maxDistance);
+    if (this.keys.has('x')) this.target.distance = THREE.MathUtils.clamp(this.target.distance * Math.exp(1.2 * step), CAMERA_LIMITS.minDistance, CAMERA_LIMITS.maxDistance);
 
     if (this.followTarget) {
       const pos = this.followTarget();
@@ -232,16 +249,7 @@ export class MapCamera {
   }
 
   private apply(): void {
-    const tiltRad = this.cur.tilt * DEG;
-    const bearRad = this.cur.bearing * DEG;
-    const horiz = this.cur.distance * Math.cos(tiltRad);
-    const vert = this.cur.distance * Math.sin(tiltRad);
-    // Bearing 0 looks north (+mapY = -threeZ), so camera stands south (-mapY = +threeZ)
-    const eyeX = this.cur.x - Math.sin(bearRad) * horiz;
-    const eyeY = this.cur.y - Math.cos(bearRad) * horiz;
-    const eyeH = Math.max(3, this.cur.h + vert);
-    this.camera.position.set(eyeX, eyeH, -eyeY);
-    this.camera.lookAt(this.cur.x, this.cur.h, -this.cur.y);
+    placeCamera(this.camera, this.cur);
   }
 
   dispose(): void {

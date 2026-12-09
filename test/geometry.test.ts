@@ -3391,7 +3391,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     expect(stepHaze(clearHaze, caigoHaze, 0, true), 'explicit initial snap initializes weather haze cleanly').toBe(caigoHaze);
     const stageSrc = readFileSync(join(repoRoot, 'src/render/stage.ts'), 'utf8');
     expect(stageSrc, 'stage.ts must not snap haze to target when dt === 0 (R17)').not.toMatch(/dt\s*>\s*0\s*\?\s*dt\s*\*\s*2\.5\s*:\s*1/);
-    expect(stageSrc, 'stage.ts uses 3-cascade CSM shadows (M2)').toMatch(/cascades:\s*3/);
+    expect(stageSrc, 'stage.ts lights the city with one sun whose cascades follow the view').toContain('new GroundFitSunShadow(this.camera)');
+    expect(stageSrc, 'stage.ts no longer pays for one light per shadow cascade').not.toMatch(/addons\/csm\//);
     expect(stageSrc, 'stage.ts uses AgXToneMapping (M2)').toContain('AgXToneMapping');
     const postSrc = readFileSync(join(repoRoot, 'src/render/post.ts'), 'utf8');
     expect(postSrc, 'post.ts uses DepthStencilFormat DepthTexture so canal-stencil-mask is preserved (M2)').toContain('DepthStencilFormat');

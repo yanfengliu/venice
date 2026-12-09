@@ -1,16 +1,19 @@
-// Stage: WebGL2 Metal-accelerated renderer, 3-cascade directional CSM shadows, stencil-safe
-// depth-buffer SSAO + nocturnal bloom + FXAA + AgX tone mapping pipeline, procedural Venetian
-// Sky PMREM IBL, Canaletto sky shader, sun + terracotta bounce fill lighting, golden-hour
-// atmosphere, starry night sky, lagoon caigo fog and rain particles.
+// Stage: WebGL2 Metal-accelerated renderer, one sun whose two shadow cascades are fitted to the
+// visible city, stencil-safe depth-buffer SSAO + nocturnal bloom + FXAA + AgX tone mapping pipeline,
+// procedural Venetian Sky PMREM IBL, Canaletto sky shader, sun + terracotta bounce fill lighting,
+// golden-hour atmosphere, starry night sky, lagoon caigo fog and rain particles.
 
 import * as THREE from 'three';
-import { CSM } from 'three/addons/csm/CSM.js';
+import { SunLight } from 'three/addons/lights/SunLight.js';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { daylight, goldenHour, sunAt } from '../shared/sun.ts';
 import type { WeatherState } from '../sim/water/weather.ts';
 import { PostPipeline } from './post.ts';
+import { GroundFitSunShadow } from './sun-shadow.ts';
 
 const DEG = Math.PI / 180;
+/** Side of each of the sun's two shadow cascades, texels. */
+const SHADOW_CASCADE_SIZE = 2048;
 const tmpNightZenith = new THREE.Vector3();
 const tmpCaigoAdd = new THREE.Vector3();
 const tmpWarmSun = new THREE.Color();
@@ -104,7 +107,9 @@ export class Stage {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene = new THREE.Scene();
   readonly camera: THREE.PerspectiveCamera;
-  readonly csm: CSM;
+  /** The sun by day and the moon by night: the only light that casts shadows. */
+  readonly sun = new SunLight(0xfff4e0, 3.75);
+  readonly sunShadow: GroundFitSunShadow;
   readonly hemisphere = new THREE.HemisphereLight(0xc2daff, 0x7c6652, 1.12);
   readonly sky = new Sky();
   readonly fog = new THREE.FogExp2(0xc4d8e8, 0.000058);
@@ -119,7 +124,6 @@ export class Stage {
   private readonly envGolden: THREE.WebGLRenderTarget;
   private readonly envNight: THREE.WebGLRenderTarget;
   private readonly reflectiveMats: THREE.MeshStandardMaterial[] = [];
-  private readonly csmMats = new Set<THREE.Material>();
   private activeEnv: 'day' | 'golden' | 'night' = 'day';
   private readonly stars: THREE.Points;
   private readonly rainPoints: THREE.Points;
@@ -171,31 +175,16 @@ export class Stage {
     this.sky.material.needsUpdate = true;
     this.scene.add(this.sky);
 
-    // 3-cascade directional CSM: razor-sharp street shadows (0..115 m), piazza/canal (115..450 m) & wide lagoon (450..1850 m)
-    this.csm = new CSM({
-      camera: this.camera,
-      parent: this.scene,
-      cascades: 3,
-      maxFar: 1850,
-      mode: 'custom',
-      customSplitsCallback: (_cascades, _near, _far, breaks) => {
-        breaks.push(0.062, 0.245, 1.0);
-      },
-      shadowMapSize: 1536,
-      lightNear: 1,
-      lightFar: 3200,
-      lightMargin: 360,
-      lightDirection: new THREE.Vector3(-0.4, -0.6, 0.5).normalize(),
-      lightIntensity: 3.75,
-      shadowBias: -0.00018,
-    });
-    this.csm.fade = true;
-    const cascadeBiases = [-0.00012, -0.00022, -0.00040];
-    const cascadeNormalBiases = [0.06, 0.20, 0.48];
-    for (let i = 0; i < this.csm.lights.length; i += 1) {
-      this.csm.lights[i].shadow.bias = cascadeBiases[i] ?? -0.00025;
-      this.csm.lights[i].shadow.normalBias = cascadeNormalBiases[i] ?? 0.30;
-    }
+    // One sun with two shadow cascades in a single atlas, fitted every frame to the ground in view.
+    // (Three lights with one cascade each made every lit pixel pay for three lights.)
+    this.sun.shadow.dispose();
+    this.sunShadow = new GroundFitSunShadow(this.camera);
+    this.sunShadow.mapSize.set(SHADOW_CASCADE_SIZE, SHADOW_CASCADE_SIZE);
+    this.sunShadow.radius = 1.25;
+    this.sun.shadow = this.sunShadow;
+    this.sun.castShadow = true;
+    this.sun.position.set(0.4, 0.6, -0.5).normalize();
+    this.scene.add(this.sun);
     this.scene.add(this.hemisphere);
 
     this.stars = makeStars();
@@ -240,7 +229,7 @@ export class Stage {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
-    this.csm.updateFrustums();
+    this.renderer.shadowMap.needsUpdate = true;
     for (let i = 0; i < this.resizeCallbacks.length; i += 1) {
       this.resizeCallbacks[i](w, h);
     }
@@ -251,7 +240,7 @@ export class Stage {
     this.renderer.shadowMap.needsUpdate = true;
   }
 
-  /** Chain 3-cascade CSM onto every lit material (preserving custom onBeforeCompile hooks) and bind selective PMREM. */
+  /** Bind the sky environment map to every material under `root` that reflects it. */
   bindReflectiveMaterials(root: THREE.Object3D): void {
     const seenRefl = new Set<THREE.MeshStandardMaterial>(this.reflectiveMats);
     const tex =
@@ -264,26 +253,6 @@ export class Stage {
       if (!(obj instanceof THREE.Mesh)) return;
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const m of mats) {
-        if (
-          (m instanceof THREE.MeshStandardMaterial ||
-            m instanceof THREE.MeshLambertMaterial ||
-            m instanceof THREE.MeshPhongMaterial) &&
-          !this.csmMats.has(m)
-        ) {
-          this.csmMats.add(m);
-          const prevCompile = m.onBeforeCompile;
-          const prevKey = m.customProgramCacheKey ? m.customProgramCacheKey.bind(m) : null;
-          this.csm.setupMaterial(m);
-          const csmCompile = m.onBeforeCompile;
-          m.onBeforeCompile = (shader, renderer) => {
-            csmCompile(shader, renderer);
-            prevCompile(shader, renderer);
-          };
-          if (prevKey) {
-            m.customProgramCacheKey = () => `csm3-${prevKey()}`;
-          }
-          m.needsUpdate = true;
-        }
         if (m instanceof THREE.MeshStandardMaterial && !m.userData.skipEnvMap && !seenRefl.has(m)) {
           seenRefl.add(m);
           const scale = typeof m.userData.envScale === 'number' ? m.userData.envScale : 1.0;
@@ -296,7 +265,7 @@ export class Stage {
     });
   }
 
-  /** Update sun, 3-cascade CSM, Canaletto sky, IBL environment, fog, night stars and rain. */
+  /** Update sun and its shadow, Canaletto sky, IBL environment, fog, night stars and rain. */
   updateAtmosphere(
     secondsOfDay: number,
     weather: WeatherState,
@@ -346,22 +315,20 @@ export class Stage {
     tmpCaigoAdd.set(0.45, 0.49, 0.52).multiplyScalar(this.haze * this.day * 0.42);
     u.skyAdd.value.copy(tmpNightZenith).add(tmpCaigoAdd);
 
-    // 3-cascade CSM directional sunlight / moonlight (CSM.lightDirection points FROM light TOWARD ground)
+    // Sunlight by day, moonlight by night. A SunLight shines from its position toward the origin.
     let lightIntensity: number;
     if (pos.elevation > -4 * DEG) {
-      tmpLightDir.set(-sx, -sy, -sz).normalize();
+      tmpLightDir.set(sx, sy, sz).normalize();
       tmpWarmSun.setHex(0xfff4e0).lerp(tmpGoldSun, this.golden * 0.88);
       lightIntensity = THREE.MathUtils.lerp(0.35, 3.85, this.day) * (1 - weather.clouds * 0.52);
     } else {
-      tmpLightDir.set(0.55, -0.74, -0.39).normalize();
+      tmpLightDir.set(-0.55, 0.74, 0.39).normalize();
       tmpWarmSun.copy(tmpMoonCol);
       lightIntensity = 0.56;
     }
-    this.csm.lightDirection.copy(tmpLightDir);
-    for (let i = 0; i < this.csm.lights.length; i += 1) {
-      this.csm.lights[i].color.copy(tmpWarmSun);
-      this.csm.lights[i].intensity = lightIntensity;
-    }
+    this.sun.position.copy(tmpLightDir);
+    this.sun.color.copy(tmpWarmSun);
+    this.sun.intensity = lightIntensity;
 
     this.shadowFrame += 1;
     this.camera.updateMatrixWorld();
@@ -373,7 +340,6 @@ export class Stage {
       !(Math.abs(sunKey - this.lastShadowSun) < 0.004) ||
       this.shadowFrame % 30 === 0
     ) {
-      this.csm.update();
       this.renderer.shadowMap.needsUpdate = true;
       this.lastShadowCamKey = camKey;
       this.lastShadowSun = sunKey;
@@ -424,7 +390,7 @@ export class Stage {
   dispose(): void {
     for (const off of this.listeners) off();
     this.post.dispose();
-    this.csm.dispose();
+    this.sun.dispose();
     this.envDay.dispose();
     this.envGolden.dispose();
     this.envNight.dispose();
