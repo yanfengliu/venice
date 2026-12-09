@@ -1048,10 +1048,10 @@ describe('the real Venetian footprints', async () => {
   });
 
   it('are all roofed quickly enough to do while the city loads', () => {
-    // The target is 250 ms for the whole city; on the development machine it measures about 80 ms once warm and
-    // 140 ms on the first pass. This is not that measurement: the machine that runs the tests is shared and can
-    // be several times slower under load, so the bound is loose and only catches a change that makes the
-    // algorithm an order of magnitude slower.
+    // The target is 250 ms for the whole city. With a performance core free it measured about 140 ms on the
+    // first pass and 80 to 95 ms on later ones; with every core taken by other work, two to three times that.
+    // This is not that measurement: the bound is loose because the machine that runs the tests is shared, and
+    // it only catches a change that makes the algorithm several times slower.
     let best = Infinity;
     for (let pass = 0; pass < 3; pass += 1) {
       const start = performance.now();
