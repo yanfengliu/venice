@@ -116,6 +116,15 @@ export function closestOnSegment(p: Vec2, a: Vec2, b: Vec2): { point: Vec2; t: n
   return { point, t, distance: dist(p, point) };
 }
 
+/** `closestOnSegment([px, py], [ax, ay], [bx, by]).distance` without allocating: the same arithmetic, same bits. */
+export function pointSegmentDistance(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+  return hypot2(ax + dx * t - px, ay + dy * t - py);
+}
+
 export function distanceToPolyline(p: Vec2, points: readonly Vec2[]): number {
   let best = Infinity;
   for (let i = 1; i < points.length; i += 1) {
@@ -190,6 +199,63 @@ export function alongFlatPolyline(pts: readonly number[], s: number): { x: numbe
     remaining -= len;
   }
   return { x: pts[0], y: pts[1], heading: 0 };
+}
+
+/** Segment lengths and headings of a flat polyline, computed once so repeated sampling skips the hypot/atan2 calls. */
+export interface FlatPolylineIndex {
+  readonly pts: readonly number[];
+  /** `segLen[k]` and `segHeading[k]` belong to the segment ending at point k + 1. */
+  readonly segLen: Float64Array;
+  readonly segHeading: Float64Array;
+}
+
+export function indexFlatPolyline(pts: readonly number[]): FlatPolylineIndex {
+  const count = Math.max(0, (pts.length >> 1) - 1);
+  const segLen = new Float64Array(count);
+  const segHeading = new Float64Array(count);
+  for (let k = 0; k < count; k += 1) {
+    const i = (k + 1) * 2;
+    const ax = pts[i - 2];
+    const ay = pts[i - 1];
+    const bx = pts[i];
+    const by = pts[i + 1];
+    segLen[k] = Math.hypot(bx - ax, by - ay);
+    segHeading[k] = Math.atan2(by - ay, bx - ax);
+  }
+  return { pts, segLen, segHeading };
+}
+
+/** Result slot of `alongIndexedPolyline` (overwritten by every call). */
+export const POLYLINE_SAMPLE = { x: 0, y: 0, heading: 0 };
+
+/** `alongFlatPolyline(index.pts, s)` with the same bits, written into `POLYLINE_SAMPLE` instead of a new object. */
+export function alongIndexedPolyline(index: FlatPolylineIndex, s: number): void {
+  const pts = index.pts;
+  const out = POLYLINE_SAMPLE;
+  if (pts.length < 4) {
+    out.x = pts[0] ?? 0;
+    out.y = pts[1] ?? 0;
+    out.heading = 0;
+    return;
+  }
+  const segLen = index.segLen;
+  let remaining = Math.max(0, s);
+  for (let i = 2; i < pts.length; i += 2) {
+    const len = segLen[(i >> 1) - 1];
+    if (remaining <= len || i === pts.length - 2) {
+      const ax = pts[i - 2];
+      const ay = pts[i - 1];
+      const t = len === 0 ? 0 : Math.min(1, remaining / len);
+      out.x = ax + (pts[i] - ax) * t;
+      out.y = ay + (pts[i + 1] - ay) * t;
+      out.heading = index.segHeading[(i >> 1) - 1];
+      return;
+    }
+    remaining -= len;
+  }
+  out.x = pts[0];
+  out.y = pts[1];
+  out.heading = 0;
 }
 
 /** Shared Venetian segmental bridge arch height offset above abutment deck at span fraction t in [0, 1].
