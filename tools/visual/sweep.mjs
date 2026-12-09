@@ -6,11 +6,11 @@
 
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { availableParallelism, loadavg } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { ARTIFACTS, prune, sweepFolder } from './prune.ts';
+import { BUSY, DEVICE_PIXEL_RATIO, loadPerCore, WINDOWS } from './windows.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const dist = join(root, 'dist');
@@ -159,12 +159,8 @@ try {
     // while it orbits, at peak load. The app chooses how many pixels the 3D view is drawn with to hold the
     // frame rate, so each measurement also has to keep that ratio at or above the window's floor: a frame
     // rate bought with a blurred picture does not pass.
-    const WINDOWS = [
-      { name: '5k', width: 2560, height: 1440, minRatio: 1.25 },
-      { name: 'air', width: 1470, height: 956, minRatio: 1.5 },
-    ];
     const LIMITS = { still: 55, orbit: 55, fast: 30 };
-    const perfContext = await browser.newContext({ viewport: { width: WINDOWS[0].width, height: WINDOWS[0].height }, deviceScaleFactor: 2 });
+    const perfContext = await browser.newContext({ viewport: { width: WINDOWS[0].width, height: WINDOWS[0].height }, deviceScaleFactor: DEVICE_PIXEL_RATIO });
     const perfPage = await perfContext.newPage();
     perfPage.on('pageerror', (e) => errors.push(`pageerror (perf): ${e.message}`));
     // Build realistic peak midday tourism workload (08:30 -> 13:30) before measuring peak GPU FPS!
@@ -296,8 +292,8 @@ try {
         await perfPage.click('[data-speed="0"]');
       }
     }
-    const busy = loadavg()[0] / availableParallelism();
-    if (perf.some((p) => !p.pass) && busy > 0.5) {
+    const busy = loadPerCore();
+    if (perf.some((p) => !p.pass) && busy > BUSY) {
       errors.push(`perf: the machine was busy during this run (load per core ${busy.toFixed(2)}), which lowers every frame rate: rerun on a quiet machine before believing these failures`);
     }
     await perfContext.close();

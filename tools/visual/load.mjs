@@ -14,11 +14,11 @@
 
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { availableParallelism, loadavg } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { sweepFolder } from './prune.ts';
+import { BUSY, DEVICE_PIXEL_RATIO, loadPerCore, minRatioFor } from './windows.mjs';
 
 const LIMITS = { firstFrameMs: 3000, longestTaskMs: 1000, longestFrameMs: 250 };
 const WATCH_MS = 5000;
@@ -32,7 +32,7 @@ if (!existsSync(join(dist, 'index.html'))) {
   process.exit(2);
 }
 const [width, height] = option('size', '2560x1440').split('x').map(Number);
-const dpr = Number(option('dpr', '2'));
+const dpr = Number(option('dpr', String(DEVICE_PIXEL_RATIO)));
 const runs = Math.max(1, Number(option('runs', '3')));
 const extraQuery = option('query', '');
 const outDir = resolve(option('out', join(root, 'artifacts', 'visual', sweepFolder(new Date()))));
@@ -73,7 +73,6 @@ const median = (values) => {
 };
 
 /** Machine load per core over the last minute: above about 0.5, something else is competing for the machine. */
-const loadPerCore = () => loadavg()[0] / availableParallelism();
 
 const errors = [];
 const results = [];
@@ -120,8 +119,10 @@ try {
           let lastTime = start;
           let longest = 0;
           let drawn = 0;
+          let minRatio = info().pixelRatio;
           const tick = (now) => {
-            const frame = info().frame;
+            const { frame, pixelRatio } = info();
+            minRatio = Math.min(minRatio, pixelRatio);
             if (frame > lastFrame) {
               longest = Math.max(longest, now - lastTime);
               drawn += frame - lastFrame;
@@ -129,7 +130,7 @@ try {
               lastTime = now;
             }
             if (now - start < ms) requestAnimationFrame(tick);
-            else done({ longestFrameMs: Math.max(longest, now - lastTime), fps: (drawn * 1000) / Math.max(1, now - start) });
+            else done({ longestFrameMs: Math.max(longest, now - lastTime), fps: (drawn * 1000) / Math.max(1, now - start), minRatio });
           };
           requestAnimationFrame(tick);
         }),
@@ -150,6 +151,9 @@ try {
         startup: window.__venice.startup,
         gpu: window.__venice.gpu,
         drawingBuffer: [window.__venice.stage.renderer.domElement.width, window.__venice.stage.renderer.domElement.height],
+        devicePixelRatio: window.devicePixelRatio,
+        pixelRatio: window.__venice.renderInfo().pixelRatio,
+        pixelRatioAuto: window.__venice.renderInfo().pixelRatioAuto,
         activePeople: st.activePeople,
         vesselsUnderway: st.vesselsUnderway,
         rendered: window.__venice.renderedInstances(),
@@ -169,6 +173,10 @@ try {
       longTasks,
       gpu: report.gpu,
       drawingBuffer: report.drawingBuffer,
+      devicePixelRatio: report.devicePixelRatio,
+      pixelRatio: report.pixelRatio,
+      pixelRatioAuto: report.pixelRatioAuto,
+      minPixelRatio: watched.minRatio,
       activePeople: report.activePeople,
       vesselsUnderway: report.vesselsUnderway,
       rendered: report.rendered,
@@ -186,13 +194,15 @@ try {
   }
 
   const loadAfter = loadPerCore();
-  const busy = Math.max(loadBefore, loadAfter) > 0.5;
+  const busy = Math.max(loadBefore, loadAfter) > BUSY;
   const summary = {
     firstFrameMs: median(results.map((r) => r.firstFrameMs)),
     longestTaskMs: median(results.map((r) => r.longestTaskMs)),
     longestFrameMs: median(results.map((r) => r.longestFrameMs)),
   };
   const failures = [];
+  const pinned = /(^|&)(ratio|capture)=/.test(extraQuery);
+  const minRatio = Math.min(dpr, minRatioFor(width, height));
   if (!(summary.firstFrameMs <= LIMITS.firstFrameMs)) failures.push(`first frame after ${summary.firstFrameMs} ms (limit ${LIMITS.firstFrameMs})`);
   if (!(summary.longestTaskMs <= LIMITS.longestTaskMs)) failures.push(`a main-thread task of ${summary.longestTaskMs} ms (limit ${LIMITS.longestTaskMs})`);
   if (!(summary.longestFrameMs <= LIMITS.longestFrameMs)) failures.push(`a frame of ${summary.longestFrameMs} ms after loading (limit ${LIMITS.longestFrameMs})`);
@@ -204,8 +214,15 @@ try {
     if (!(r.programs.programsAtReady > 0)) failures.push(`run ${i + 1}: no shader programs were counted at start-up`);
     // "Living" means the city is already busy when the card lifts
     if (!(r.activePeople > 0 && r.vesselsUnderway > 0)) failures.push(`run ${i + 1}: Venice was empty at the first frame`);
-    if (r.drawingBuffer[0] !== Math.round(width * Math.min(dpr, 2))) {
-      failures.push(`run ${i + 1}: drew ${r.drawingBuffer.join('x')}, not ${width * Math.min(dpr, 2)} pixels wide`);
+    // Measured as the owner sees it: on a display of the density asked for, with the 3D view choosing its own
+    // resolution, and without that resolution falling under the window's floor to make the times
+    if (r.devicePixelRatio !== dpr) failures.push(`run ${i + 1}: the page ran at device pixel ratio ${r.devicePixelRatio}, not ${dpr}`);
+    if (!pinned && r.pixelRatioAuto !== true) failures.push(`run ${i + 1}: the 3D view's resolution was pinned, not chosen by the app`);
+    if (r.drawingBuffer[0] !== Math.floor(width * r.pixelRatio)) {
+      failures.push(`run ${i + 1}: drew ${r.drawingBuffer.join('x')}, not ${Math.floor(width * r.pixelRatio)} pixels wide (ratio ${r.pixelRatio})`);
+    }
+    if (!pinned && !(r.minPixelRatio >= minRatio)) {
+      failures.push(`run ${i + 1}: the 3D view dropped to ${r.minPixelRatio} pixels per CSS pixel (floor ${minRatio})`);
     }
   }
   console.log(
@@ -214,7 +231,7 @@ try {
   );
   for (const f of failures) errors.push(`load: ${f}`);
   if (failures.length && busy) {
-    errors.push('load: the machine was busy during this run (load per core above 0.5), which inflates every time: rerun on a quiet machine before believing these failures');
+    errors.push(`load: the machine was busy during this run (load per core above ${BUSY}), which inflates every time: rerun on a quiet machine before believing these failures`);
   }
   writeFileSync(
     join(outDir, 'load.json'),
