@@ -362,6 +362,27 @@ const PASS_GAIT_SINS = [-1, 1, -0.5, 0.5, -0.75, 0.75, -0.25, 0.25, -0.875, 0.87
 const BR_GAIT_SINS = [-1, 1, -0.5, 0.5, -0.75, 0.75, -0.25, 0.25] as const;
 const COMPLEX_GAIT_SINS = [-1, 1, -0.5, 0.5] as const;
 const FLAT_GAIT_SINS = [-1, 1] as const;
+/** The stride amplitudes the stride search tries, and for each of them and each phase of a table the cosine and sine
+ *  of the leg swing `gSin * 0.44 * ampFrac`: the very expression the search evaluated on every call. */
+const STRIDE_AMPS = [1.0, 0.72, 0.48, 0.30, 0.18, 0.10] as const;
+function swingTable(sins: readonly number[]): Float64Array {
+  const out = new Float64Array(STRIDE_AMPS.length * sins.length * 2);
+  for (let ai = 0; ai < STRIDE_AMPS.length; ai += 1) {
+    for (let si = 0; si < sins.length; si += 1) {
+      const gSwing = sins[si] * 0.44 * STRIDE_AMPS[ai];
+      out[(ai * sins.length + si) * 2] = Math.cos(gSwing);
+      out[(ai * sins.length + si) * 2 + 1] = Math.sin(gSwing);
+    }
+  }
+  return out;
+}
+const PASS_SWING = swingTable(PASS_GAIT_SINS);
+const BR_SWING = swingTable(BR_GAIT_SINS);
+const COMPLEX_SWING = swingTable(COMPLEX_GAIT_SINS);
+const FLAT_SWING = swingTable(FLAT_GAIT_SINS);
+function strideAmpIndex(ampFrac: number): number {
+  return ampFrac === 1.0 ? 0 : ampFrac === 0.72 ? 1 : ampFrac === 0.48 ? 2 : ampFrac === 0.30 ? 3 : ampFrac === 0.18 ? 4 : ampFrac === 0.10 ? 5 : -1;
+}
 
 /** Exact tight 8-halfplane outer bounding octagon strictly enclosing 100% of `raw` points in <= 8 vertices (R22). */
 function boundingOctagon2D(raw: readonly [number, number][]): [number, number][] {
@@ -715,6 +736,25 @@ export class PeopleLayer {
   private lastCulled = 0;
   /** Lowest wheel (or chassis) vertex of the handcart model, for the far pose's cart height; NaN until first used. */
   private cartMinY = NaN;
+  /** One-entry memos of cosine and sine: of the last heading (`hd*`), of the last heading + 90 degrees (`th*`), and
+   *  of the leg swing (`sw*`) and arm swing (`ar*`) at the two extreme phases for the last stride amplitude. The same
+   *  argument always gives the same result, so reuse is exact; one solve asks for the same few angles dozens of times. */
+  private hdKey = 0;
+  private hdCos = 1;
+  private hdSin = 0;
+  private thKey = 0;
+  private thCos = 1;
+  private thSin = 0;
+  private swKey = 0;
+  private swCosNeg = 1;
+  private swSinNeg = 0;
+  private swCosPos = 1;
+  private swSinPos = 0;
+  private arKey = 0;
+  private arCosNeg = 1;
+  private arSinNeg = 0;
+  private arCosPos = 1;
+  private arSinPos = 0;
   /** Why the last `isModelSupported` call returned false: 1 = centre rejected (same for every pitch and spread),
    *  2 = a vertex or the penetration check rejected (same for every spread), 3 = the vertical spread limit rejected. */
   private supFailKind = 0;
@@ -1464,8 +1504,13 @@ export class PeopleLayer {
       const br = bList[i];
       if (rx < br.minX || rx > br.maxX || ry < br.minY || ry > br.maxY) continue;
       if (!hasTrig) {
-        hx = Math.cos(heading);
-        hy = Math.sin(heading);
+        if (!Object.is(heading, this.hdKey)) {
+          this.hdKey = heading;
+          this.hdCos = Math.cos(heading);
+          this.hdSin = Math.sin(heading);
+        }
+        hx = this.hdCos;
+        hy = this.hdSin;
         cs = -hy;
         sn = hx;
         hasTrig = true;
@@ -1523,14 +1568,30 @@ export class PeopleLayer {
         const gVerts = this.gaitVerts;
         // When strictly inside inner parapets, arms (ty >= 0.72) can never hit a parapet or deck slab if rz + 0.72*s > innerMaxDz - 0.018
         const skipArms = strictlyInsideInner && rz + 0.72 * s > innerMaxDz - 0.018;
+        if (!Object.is(gAmp, this.swKey)) {
+          this.swKey = gAmp;
+          const swNeg = -1 * 0.44 * gAmp;
+          const swPos = 1 * 0.44 * gAmp;
+          this.swCosNeg = Math.cos(swNeg);
+          this.swSinNeg = Math.sin(swNeg);
+          this.swCosPos = Math.cos(swPos);
+          this.swSinPos = Math.sin(swPos);
+        }
+        if (!Object.is(gAmp, this.arKey)) {
+          this.arKey = gAmp;
+          const arNeg = -1 * 0.44 * gAmp * 0.72;
+          const arPos = 1 * 0.44 * gAmp * 0.72;
+          this.arCosNeg = Math.cos(arNeg);
+          this.arSinNeg = Math.sin(arNeg);
+          this.arCosPos = Math.cos(arPos);
+          this.arSinPos = Math.sin(arPos);
+        }
         for (let gi = 0; gi < 2; gi += 1) {
           const gSin = gi === 0 ? -1 : 1;
-          const gSwing = gSin * 0.44 * gAmp;
-          const cL = Math.cos(gSwing);
-          const sPos = Math.sin(gSwing);
-          const armA = gSwing * 0.72;
-          const cA = Math.cos(armA);
-          const sAPos = Math.sin(armA);
+          const cL = gi === 0 ? this.swCosNeg : this.swCosPos;
+          const sPos = gi === 0 ? this.swSinNeg : this.swSinPos;
+          const cA = gi === 0 ? this.arCosNeg : this.arCosPos;
+          const sAPos = gi === 0 ? this.arSinNeg : this.arSinPos;
           const bobH = Math.abs(gSin) * 0.032 * gAmp;
           for (let k = 0; k < gVerts.length; k += 3) {
             const origY = gVerts[k + 1];
@@ -1595,8 +1656,13 @@ export class PeopleLayer {
       if (bestZ >= maxDz + 0.004) continue;
       if (!hasTrig) {
         const th = heading + Math.PI * 0.5;
-        cs = Math.cos(th);
-        sn = Math.sin(th);
+        if (!Object.is(th, this.thKey)) {
+          this.thKey = th;
+          this.thCos = Math.cos(th);
+          this.thSin = Math.sin(th);
+        }
+        cs = this.thCos;
+        sn = this.thSin;
         hasTrig = true;
       }
       const vList = bestZ >= maxDz - 0.25 && this.soleVerts.length > 0 ? this.soleVerts : verts;
@@ -1671,8 +1737,13 @@ export class PeopleLayer {
       if (bestZ >= maxDz + 0.005) continue;
       if (!hasTrig) {
         const th = heading + Math.PI * 0.5;
-        cs = Math.cos(th);
-        sn = Math.sin(th);
+        if (!Object.is(th, this.thKey)) {
+          this.thKey = th;
+          this.thCos = Math.cos(th);
+          this.thSin = Math.sin(th);
+        }
+        cs = this.thCos;
+        sn = this.thSin;
         if (hasExactPhase) exactSin = Math.sin(gPhase!);
         hasTrig = true;
       }
@@ -1759,11 +1830,29 @@ export class PeopleLayer {
         const canTouchSeam = projC > -0.65 && projC < len + 0.65;
         const vySole = this.minSoleY;
         const dySole = vySole - 0.80;
+        if (!hasExactPhase && !Object.is(gAmp, this.swKey)) {
+          this.swKey = gAmp;
+          const swNeg = -1 * 0.44 * gAmp;
+          const swPos = 1 * 0.44 * gAmp;
+          this.swCosNeg = Math.cos(swNeg);
+          this.swSinNeg = Math.sin(swNeg);
+          this.swCosPos = Math.cos(swPos);
+          this.swSinPos = Math.sin(swPos);
+        }
         for (let si = 0; si < nPhases; si += 1) {
-          const gSin = hasExactPhase ? exactSin : si === 0 ? -1 : 1;
-          const gSwing = gSin * 0.44 * gAmp;
-          const cL = Math.cos(gSwing);
-          const sPos = Math.sin(gSwing);
+          let cL: number;
+          let sPos: number;
+          if (hasExactPhase) {
+            const gSwing = exactSin * 0.44 * gAmp;
+            cL = Math.cos(gSwing);
+            sPos = Math.sin(gSwing);
+          } else if (si === 0) {
+            cL = this.swCosNeg;
+            sPos = this.swSinNeg;
+          } else {
+            cL = this.swCosPos;
+            sPos = this.swSinPos;
+          }
           for (let k = 0; k < soleVerts.length; k += 3) {
             const vx = soleVerts[k];
             const vy = soleVerts[k + 1];
@@ -2018,10 +2107,17 @@ export class PeopleLayer {
       return false;
     }
     const theta = heading + Math.PI / 2;
-    const cT = Math.cos(theta);
-    const sT = Math.sin(theta);
-    const cP = Math.cos(pitch);
-    const sP = Math.sin(pitch);
+    if (!Object.is(theta, this.thKey)) {
+      this.thKey = theta;
+      this.thCos = Math.cos(theta);
+      this.thSin = Math.sin(theta);
+    }
+    const cT = this.thCos;
+    const sT = this.thSin;
+    // cos(+0) is exactly 1 and sin(+0) exactly +0.
+    const flat = Object.is(pitch, 0);
+    const cP = flat ? 1 : Math.cos(pitch);
+    const sP = flat ? 0 : Math.sin(pitch);
     if (nearBridge) {
       for (let i = 0; i < verts.length; i += 3) {
         const lx0 = verts[i] * s;
@@ -2621,8 +2717,13 @@ export class PeopleLayer {
     if (!nearBridge && !nearPass && this.isSolidDisk(rx, ry, 0.72 * Math.max(1, s)) && !this.isNearGroundStep(rx, ry, baseZ)) {
       return Math.min(1.0, capScale);
     }
-    const hx = Math.cos(heading);
-    const hy = Math.sin(heading);
+    if (!Object.is(heading, this.hdKey)) {
+      this.hdKey = heading;
+      this.hdCos = Math.cos(heading);
+      this.hdSin = Math.sin(heading);
+    }
+    const hx = this.hdCos;
+    const hy = this.hdSin;
     const cs = -hy;
     const sn = hx;
     const rawDeck = nearBridge ? this.deckInfoAt(rx, ry, maxDeckZ) : null;
@@ -2674,10 +2775,18 @@ export class PeopleLayer {
           // instead of freezing legs rigid on steep arches (R19)!
           const fitsSingleBr = (ampFrac: number): boolean => {
             let maxLift = 0;
+            const ai = strideAmpIndex(ampFrac);
             for (let si = 0; si < BR_GAIT_SINS.length; si += 1) {
-              const gSwing = BR_GAIT_SINS[si] * 0.44 * ampFrac;
-              const cL = Math.cos(gSwing);
-              const sPos = Math.sin(gSwing);
+              let cL: number;
+              let sPos: number;
+              if (ai >= 0) {
+                cL = BR_SWING[(ai * BR_GAIT_SINS.length + si) * 2];
+                sPos = BR_SWING[(ai * BR_GAIT_SINS.length + si) * 2 + 1];
+              } else {
+                const gSwing = BR_GAIT_SINS[si] * 0.44 * ampFrac;
+                cL = Math.cos(gSwing);
+                sPos = Math.sin(gSwing);
+              }
               for (let vi = 0; vi < verts.length; vi += 3) {
                 const vx = verts[vi];
                 const vy = verts[vi + 1];
@@ -2766,16 +2875,25 @@ export class PeopleLayer {
         : nearComplex
           ? COMPLEX_GAIT_SINS
           : FLAT_GAIT_SINS;
+    const swing = elevatedOnTimber ? PASS_SWING : nearBridge ? BR_SWING : nearComplex ? COMPLEX_SWING : FLAT_SWING;
     const fits = (ampFrac: number): boolean => {
       const checkZ = allowBridgeLift ? this.bridgeDeckFloorZ(rx, ry, baseZ, heading, s, ampFrac) : baseZ;
       if (allowBridgeLift && checkZ - restBridgeZ > 0.055) return false;
       if (nearBridge && this.hitsBridgeParapet(rx, ry, checkZ, heading, s, true, ampFrac, 0.018, true)) {
         return false;
       }
-      for (const gSin of gSins) {
-        const gSwing = gSin * 0.44 * ampFrac;
-        const cL = Math.cos(gSwing);
-        const sPos = Math.sin(gSwing);
+      const ai = strideAmpIndex(ampFrac);
+      for (let gi = 0; gi < gSins.length; gi += 1) {
+        let cL: number;
+        let sPos: number;
+        if (ai >= 0) {
+          cL = swing[(ai * gSins.length + gi) * 2];
+          sPos = swing[(ai * gSins.length + gi) * 2 + 1];
+        } else {
+          const gSwing = gSins[gi] * 0.44 * ampFrac;
+          cL = Math.cos(gSwing);
+          sPos = Math.sin(gSwing);
+        }
         for (let i = 0; i < verts.length; i += 3) {
           const vx = verts[i];
           const vy = verts[i + 1];
@@ -2872,10 +2990,16 @@ export class PeopleLayer {
     }
     let bestBase = -Infinity;
     const theta = heading + Math.PI / 2;
-    const cT = Math.cos(theta);
-    const sT = Math.sin(theta);
-    const cP = Math.cos(pitch);
-    const sP = Math.sin(pitch);
+    if (!Object.is(theta, this.thKey)) {
+      this.thKey = theta;
+      this.thCos = Math.cos(theta);
+      this.thSin = Math.sin(theta);
+    }
+    const cT = this.thCos;
+    const sT = this.thSin;
+    const flat = Object.is(pitch, 0);
+    const cP = flat ? 1 : Math.cos(pitch);
+    const sP = flat ? 0 : Math.sin(pitch);
     for (let i = 0; i < verts.length; i += 3) {
       const lx0 = verts[i] * s;
       const ly0 = verts[i + 1] * s;
@@ -2892,8 +3016,13 @@ export class PeopleLayer {
 
   /** Estimate longitudinal slope pitch (rad) so a pushed handcart hugs sloped Venetian bridge decks cleanly (F32). */
   private cartPitchAt(cx: number, cy: number, heading: number, passerelleDeployed: boolean): number {
-    const fdx = Math.cos(heading) * 0.55;
-    const fdy = Math.sin(heading) * 0.55;
+    if (!Object.is(heading, this.hdKey)) {
+      this.hdKey = heading;
+      this.hdCos = Math.cos(heading);
+      this.hdSin = Math.sin(heading);
+    }
+    const fdx = this.hdCos * 0.55;
+    const fdy = this.hdSin * 0.55;
     const zF = this.surfaceAt(cx + fdx, cy + fdy, passerelleDeployed);
     const zB = this.surfaceAt(cx - fdx, cy - fdy, passerelleDeployed);
     const dz = zF - zB;
