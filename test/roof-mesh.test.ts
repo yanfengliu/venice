@@ -29,6 +29,7 @@ import { pointInFlatRing, ringCentroid, type Vec2 } from '../src/shared/geo.ts';
 import type { BuildingData } from '../src/shared/layout.ts';
 import { elevationAt } from '../src/shared/sestieri.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
+import { asEmitted } from './helpers/emitted.ts';
 
 function ringArea2(ring: readonly number[]): number {
   let a = 0;
@@ -106,7 +107,7 @@ interface RoofStats {
 
 /** Measures every triangle of a roof geometry against its own footprint. */
 function measureRoof(geometry: THREE.BufferGeometry, b: BuildingData): RoofStats {
-  const pos = geometry.getAttribute('position');
+  const pos = asEmitted(geometry).getAttribute('position');
   const stats: RoofStats = {
     triangles: pos.count / 3,
     slopedArea: 0,
@@ -314,7 +315,7 @@ describe('pitched roofs on the straight skeleton', async () => {
       let leadSloped = 0;
       if (lead && b.landmark) {
         // A landmark's lead roof shares the dome mesh with its domes; count only its planar slopes
-        const pos = lead.geometry.getAttribute('position');
+        const pos = asEmitted(lead.geometry).getAttribute('position');
         for (let t = 0; t < pos.count; t += 3) {
           const ax = pos.getX(t);
           const ay = -pos.getZ(t);
@@ -517,7 +518,7 @@ describe('pitched roofs on the straight skeleton', async () => {
       const builder = new MeshBuilder();
       emitPitchedRoof(builder, roof, 0, rgb(0xb86647), 0.14, 0, 0);
       const geometry = builder.build();
-      const pos = geometry.getAttribute('position');
+      const pos = asEmitted(geometry).getAttribute('position');
       for (let t = 0; t < pos.count; t += 3) {
         const mx = (pos.getX(t) + pos.getX(t + 1) + pos.getX(t + 2)) / 3;
         const my = -(pos.getZ(t) + pos.getZ(t + 1) + pos.getZ(t + 2)) / 3;

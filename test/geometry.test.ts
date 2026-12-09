@@ -43,6 +43,7 @@ import { CONFIG } from '../src/sim/config.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { WEATHER_PRESETS } from '../src/sim/water/weather.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
+import { asEmitted } from './helpers/emitted.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -923,7 +924,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     let saluteVerts = 0;
     saluteWorld.group.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      const pos = obj.geometry.getAttribute('position');
+      const pos = asEmitted(obj.geometry).getAttribute('position');
       saluteVerts += pos.count;
       for (let i = 0; i < pos.count; i += 1) {
         const x = pos.getX(i);
@@ -956,7 +957,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const campGroup = buildBuildings([campB]).group;
     const campStone = campGroup.getObjectByName('venice-landmarks-and-stone') as THREE.Mesh;
     const campRoof = campGroup.getObjectByName('venice-roofs') as THREE.Mesh;
-    const csPos = campStone.geometry.getAttribute('position');
+    const csPos = asEmitted(campStone.geometry).getAttribute('position');
     let campOutside = 0;
     for (let i = 0; i < csPos.count; i += 1) {
       const vx = csPos.getX(i);
@@ -1750,7 +1751,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     // have strictly zero intersections with rendered embankments, bridges, bridge roofs, rails, bricole/poles,
     // solid island paving, and live-tide floating ACTV pontoons across opening clear tide and extreme Acqua Alta (seed 13).
     const wallMesh = gnd.group.getObjectByName('venice-embankments') as THREE.Mesh;
-    const wPos = wallMesh.geometry.getAttribute('position');
+    const wPos = asEmitted(wallMesh.geometry).getAttribute('position');
     expect(wPos.count).toBeGreaterThan(1000);
     gnd.group.updateMatrixWorld(true);
     const CELL = 20;
@@ -3352,8 +3353,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const propsCheck = buildProps(layout.canals, layout.places, layout.land, layout.buildings, layout.streets);
     const globesMesh = propsCheck.group.getObjectByName('venice-lantern-globes') as THREE.Mesh;
     const postsMesh = propsCheck.group.getObjectByName('venice-lantern-posts') as THREE.Mesh;
-    const gPos = globesMesh.geometry.getAttribute('position');
-    const postPos = postsMesh.geometry.getAttribute('position');
+    const gPos = asEmitted(globesMesh.geometry).getAttribute('position');
+    const postPos = asEmitted(postsMesh.geometry).getAttribute('position');
     const bldgBBoxes = layout.buildings.map((b) => {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (let k = 0; k < b.poly.length; k += 2) {

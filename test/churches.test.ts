@@ -14,6 +14,7 @@ import { pointInFlatRing } from '../src/shared/geo.ts';
 import type { BuildingData } from '../src/shared/layout.ts';
 import { elevationAt } from '../src/shared/sestieri.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
+import { asEmitted } from './helpers/emitted.ts';
 
 /** The glass colour as a mesh stores it. */
 function storedGlass(): [number, number, number] {
@@ -55,8 +56,9 @@ const vertexCount = (group: THREE.Object3D, name: string): number =>
 /** Map positions [x, y, height above the ground] of a building's glass. */
 function glassVertices(b: BuildingData, glass: readonly number[]): [number, number, number][] {
   const mesh = buildBuildings([b]).group.getObjectByName('venice-landmarks-and-stone') as THREE.Mesh | undefined;
-  const pos = mesh?.geometry.getAttribute('position');
-  const col = mesh?.geometry.getAttribute('color');
+  const drawn = mesh ? asEmitted(mesh.geometry) : undefined;
+  const pos = drawn?.getAttribute('position');
+  const col = drawn?.getAttribute('color');
   const [cx, cy] = centroid(b.poly);
   const ground = elevationAt(cx, cy);
   const out: [number, number, number][] = [];
@@ -95,8 +97,9 @@ describe('church walls', async () => {
   it('are brick: red-brown walls, not the cream of a plastered house', () => {
     for (const b of churches) {
       const mesh = buildBuildings([b]).group.getObjectByName('venice-landmarks-and-stone') as THREE.Mesh;
-      const pos = mesh.geometry.getAttribute('position');
-      const col = mesh.geometry.getAttribute('color');
+      const drawn = asEmitted(mesh.geometry);
+      const pos = drawn.getAttribute('position');
+      const col = drawn.getAttribute('color');
       const [cx, cy] = centroid(b.poly);
       // Below the eaves there is only wall and glass; the white stone of a drum and lantern starts above them
       const eaves = elevationAt(cx, cy) + b.h - GROUND_SLACK_M;
