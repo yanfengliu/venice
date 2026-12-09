@@ -346,6 +346,25 @@ export function hullsOverlap(
   return true;
 }
 
+/** Rail spans are bucketed over the Santa Lucia corridor box (the box `isHullClearOfBridges` gates on). */
+const RAIL_CELL = 16;
+const RAIL_X0 = -1650;
+const RAIL_Y0 = 350;
+const RAIL_NX = 34;
+const RAIL_NY = 42;
+
+/** Cell of a coordinate on one axis of the rail grid, held inside the grid (outliers fall in the edge cells). */
+function railCell(v: number, origin: number, count: number): number {
+  const c = Math.floor((v - origin) / RAIL_CELL);
+  return c < 0 ? 0 : c >= count ? count - 1 : c;
+}
+
+/** Scratch list of the committed slots near one peel sweep segment (filled and read inside one `segClear` call). */
+const SWEEP_SLOTS: BerthSlot[] = [];
+
+/** Where `MarineSim.scanLaneAhead` leaves its three answers (read at once by its only caller). */
+const LANE_AHEAD = { maxAllowedProgress: Infinity, minGap: Infinity, leaderSpeed: 0 };
+
 /**
  * `hullsOverlap` for callers that test one hull against many and already hold the terms it derives: the centre
  * offset (dx, dy) = b - a, the reach `(aLen + bLen) * 0.5 + margin + 1`, each hull's heading cosine and sine,
@@ -558,6 +577,15 @@ export class MarineSim {
     minY: number;
     maxY: number;
   }[] = [];
+  /** `railSpans` indices bucketed by the grid cell holding each span box's low corner (cell order, then span order),
+   *  so the bridge test reads the spans near a hull instead of all of them. */
+  private railCellStart = new Int32Array(RAIL_NX * RAIL_NY + 1);
+  private railCellSpans = new Int32Array(0);
+  /** Spans the grid cannot place (a non-finite box); every query tests them. */
+  private railLooseSpans: number[] = [];
+  /** Widest and tallest placed span box: how far below a query box a span's low corner can lie. */
+  private railMaxBoxW = 0;
+  private railMaxBoxH = 0;
   /** Minimum distance (m) from each canal node to the nearest solid street node so occupied craft never disembark mid-lagoon (F13). */
   private readonly canalNodeShoreDist: Float32Array;
   /** Global single-row class-partitioned open-water berth slots per canal node (F0, F37). */
@@ -695,18 +723,8 @@ export class MarineSim {
           });
         }
       }
-      const sNodes = streets.nodes;
-      for (let i = 0; i < canals.nodes.length; i += 1) {
-        const cn = canals.nodes[i];
-        let bestD2 = Infinity;
-        for (let k = 0; k < sNodes.length; k += 3) {
-          const ddx = sNodes[k] - cn.x;
-          const ddy = sNodes[k + 1] - cn.y;
-          const d2 = ddx * ddx + ddy * ddy;
-          if (d2 < bestD2) bestD2 = d2;
-        }
-        this.canalNodeShoreDist[i] = Math.sqrt(bestD2);
-      }
+      this.indexRailSpans();
+      this.measureShoreDistances(canals, streets);
     }
     if (land) {
       const cachedTerrain = TERRAIN_INDEX_CACHE.get(land);
@@ -944,6 +962,182 @@ export class MarineSim {
     this.buildBerthSlots();
     this.refineStopLinesForPierBerths();
     this.spawnFleet();
+  }
+
+  /** Bucket the rail spans by grid cell (see `railCellStart`). */
+  private indexRailSpans(): void {
+    const spans = this.railSpans;
+    const start = new Int32Array(RAIL_NX * RAIL_NY + 1);
+    const cellOf = new Int32Array(spans.length);
+    const loose: number[] = [];
+    let maxW = 0;
+    let maxH = 0;
+    for (let i = 0; i < spans.length; i += 1) {
+      const rs = spans[i];
+      if (!(Number.isFinite(rs.minX) && Number.isFinite(rs.maxX) && Number.isFinite(rs.minY) && Number.isFinite(rs.maxY))) {
+        cellOf[i] = -1;
+        loose.push(i);
+        continue;
+      }
+      if (rs.maxX - rs.minX > maxW) maxW = rs.maxX - rs.minX;
+      if (rs.maxY - rs.minY > maxH) maxH = rs.maxY - rs.minY;
+      const c = railCell(rs.minY, RAIL_Y0, RAIL_NY) * RAIL_NX + railCell(rs.minX, RAIL_X0, RAIL_NX);
+      cellOf[i] = c;
+      start[c + 1] += 1;
+    }
+    for (let c = 0; c < RAIL_NX * RAIL_NY; c += 1) start[c + 1] += start[c];
+    const cursor = start.slice(0, RAIL_NX * RAIL_NY);
+    const items = new Int32Array(spans.length - loose.length);
+    for (let i = 0; i < spans.length; i += 1) {
+      const c = cellOf[i];
+      if (c < 0) continue;
+      items[cursor[c]] = i;
+      cursor[c] += 1;
+    }
+    this.railCellStart = start;
+    this.railCellSpans = items;
+    this.railLooseSpans = loose;
+    this.railMaxBoxW = maxW;
+    this.railMaxBoxH = maxH;
+  }
+
+  /** Whether a hull's dense sample grid passes under rail span `rs` without the air draft to clear it. */
+  private railSpanFouls(
+    rs: (typeof this.railSpans)[number],
+    x: number,
+    y: number,
+    reach: number,
+    c: number,
+    s: number,
+    hl: number,
+    hb: number,
+    lSteps: number,
+    topZ: number,
+  ): boolean {
+    if (x + reach < rs.minX || x - reach > rs.maxX || y + reach < rs.minY || y - reach > rs.maxY) return false;
+    const railHalfLimit = 1.7;
+    const fbs = [-hb, -hb * 0.5, 0, hb * 0.5, hb];
+    for (let li = 0; li <= lSteps; li += 1) {
+      const fl = -hl + (li / lSteps) * (hl * 2);
+      for (let fi = 0; fi < 5; fi += 1) {
+        const fb = fbs[fi];
+        const px = x + c * fl - s * fb;
+        const py = y + s * fl + c * fb;
+        const u = clamp(((px - rs.ax) * rs.dx + (py - rs.ay) * rs.dy) / rs.len2, 0, 1);
+        const rx = rs.ax + rs.dx * u;
+        const ry = rs.ay + rs.dy * u;
+        const ddx = px - rx;
+        const ddy = py - ry;
+        if (ddx * ddx + ddy * ddy <= railHalfLimit * railHalfLimit) {
+          const soffit = rs.za + (rs.zb - rs.za) * u - 0.3;
+          if (topZ >= soffit) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Distance from each canal node to its nearest street node: the smallest squared distance over every street
+   *  node, as a plain scan finds it. The street nodes are bucketed so each canal node reads the rings of cells
+   *  around it and stops once no unread cell can hold a nearer node; the smallest value is the same either way. */
+  private measureShoreDistances(canals: Canals, streets: Streets): void {
+    const sNodes = streets.nodes;
+    const CELL = 40;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let placed = 0;
+    for (let k = 0; k < sNodes.length; k += 3) {
+      const sx = sNodes[k];
+      const sy = sNodes[k + 1];
+      // A node with a non-finite coordinate is at no finite distance: a scan never takes it as nearest.
+      if (!(Number.isFinite(sx) && Number.isFinite(sy))) continue;
+      placed += 1;
+      if (sx < minX) minX = sx;
+      if (sx > maxX) maxX = sx;
+      if (sy < minY) minY = sy;
+      if (sy > maxY) maxY = sy;
+    }
+    const nx = placed > 0 ? Math.floor((maxX - minX) / CELL) + 1 : 0;
+    const ny = placed > 0 ? Math.floor((maxY - minY) / CELL) + 1 : 0;
+    const gridOk = placed > 0 && nx * ny <= 4_000_000;
+    const start = new Int32Array(gridOk ? nx * ny + 1 : 1);
+    const cellX = new Float64Array(gridOk ? placed : 0);
+    const cellY = new Float64Array(cellX.length);
+    if (gridOk) {
+      for (let k = 0; k < sNodes.length; k += 3) {
+        const sx = sNodes[k];
+        const sy = sNodes[k + 1];
+        if (!(Number.isFinite(sx) && Number.isFinite(sy))) continue;
+        start[Math.floor((sy - minY) / CELL) * nx + Math.floor((sx - minX) / CELL) + 1] += 1;
+      }
+      for (let c = 0; c < nx * ny; c += 1) start[c + 1] += start[c];
+      const cursor = start.slice(0, nx * ny);
+      for (let k = 0; k < sNodes.length; k += 3) {
+        const sx = sNodes[k];
+        const sy = sNodes[k + 1];
+        if (!(Number.isFinite(sx) && Number.isFinite(sy))) continue;
+        const c = Math.floor((sy - minY) / CELL) * nx + Math.floor((sx - minX) / CELL);
+        cellX[cursor[c]] = sx;
+        cellY[cursor[c]] = sy;
+        cursor[c] += 1;
+      }
+    }
+    let bestD2 = Infinity;
+    let qNodeX = 0;
+    let qNodeY = 0;
+    const scanCell = (c: number): void => {
+      for (let k = start[c]; k < start[c + 1]; k += 1) {
+        const ddx = cellX[k] - qNodeX;
+        const ddy = cellY[k] - qNodeY;
+        const d2 = ddx * ddx + ddy * ddy;
+        if (d2 < bestD2) bestD2 = d2;
+      }
+    };
+    for (let i = 0; i < canals.nodes.length; i += 1) {
+      const cn = canals.nodes[i];
+      bestD2 = Infinity;
+      if (!gridOk || !(Number.isFinite(cn.x) && Number.isFinite(cn.y))) {
+        for (let k = 0; k < sNodes.length; k += 3) {
+          const ddx = sNodes[k] - cn.x;
+          const ddy = sNodes[k + 1] - cn.y;
+          const d2 = ddx * ddx + ddy * ddy;
+          if (d2 < bestD2) bestD2 = d2;
+        }
+        this.canalNodeShoreDist[i] = Math.sqrt(bestD2);
+        continue;
+      }
+      qNodeX = cn.x;
+      qNodeY = cn.y;
+      // The canal node's own cell may lie outside the grid; rings are clipped to it.
+      const qx = Math.floor((cn.x - minX) / CELL);
+      const qy = Math.floor((cn.y - minY) / CELL);
+      const lastRing = Math.max(qx, nx - 1 - qx, qy, ny - 1 - qy);
+      for (let r = 0; r <= lastRing; r += 1) {
+        // Rings 0..r-1 are read, so every unread node is at least (r - 1) cells from the canal node; the slack
+        // covers rounding in the cell arithmetic. Once the best is nearer than that, no unread node can beat it.
+        const bound = (r - 1) * CELL - 1e-6;
+        if (bound > 0 && bestD2 < bound * bound) break;
+        const y0 = qy - r;
+        const y1 = qy + r;
+        const x0 = qx - r;
+        const x1 = qx + r;
+        const cxLo = x0 < 0 ? 0 : x0;
+        const cxHi = x1 >= nx ? nx - 1 : x1;
+        for (let cy = y0 < 0 ? 0 : y0; cy <= y1 && cy < ny; cy += 1) {
+          const row = cy * nx;
+          if (cy === y0 || cy === y1) {
+            for (let cx = cxLo; cx <= cxHi; cx += 1) scanCell(row + cx);
+          } else {
+            // A row strictly inside the ring holds only the ring's two end cells.
+            if (x0 >= 0 && x0 < nx) scanCell(row + x0);
+            if (x1 !== x0 && x1 >= 0 && x1 < nx) scanCell(row + x1);
+          }
+        }
+      }
+      this.canalNodeShoreDist[i] = Math.sqrt(bestD2);
+    }
   }
 
   /** Fraction of scheduled ACTV calls completed overall or for a specific line (acceptance criterion >= 0.95). */
@@ -2391,25 +2585,31 @@ export class MarineSim {
       }
     }
     if (inRailBox) {
-      const railHalfLimit = 1.7;
-      for (let i = 0; i < this.railSpans.length; i += 1) {
-        const rs = this.railSpans[i];
-        if (x + reach < rs.minX || x - reach > rs.maxX || y + reach < rs.minY || y - reach > rs.maxY) continue;
-        for (let li = 0; li <= lSteps; li += 1) {
-          const fl = -hl + (li / lSteps) * (hl * 2);
-          for (const fb of [-hb, -hb * 0.5, 0, hb * 0.5, hb]) {
-            const px = x + c * fl - s * fb;
-            const py = y + s * fl + c * fb;
-            const u = clamp(((px - rs.ax) * rs.dx + (py - rs.ay) * rs.dy) / rs.len2, 0, 1);
-            const rx = rs.ax + rs.dx * u;
-            const ry = rs.ay + rs.dy * u;
-            const ddx = px - rx;
-            const ddy = py - ry;
-            if (ddx * ddx + ddy * ddy <= railHalfLimit * railHalfLimit) {
-              const soffit = rs.za + (rs.zb - rs.za) * u - 0.3;
-              if (topZ >= soffit) return false;
-            }
+      // A span is tested when its box meets the hull's reach box; only the cells that can hold such a span's low
+      // corner are read (a box reaches at most the widest box past its low corner). Any span fouling blocks, so
+      // the order they are read in does not matter.
+      const spans = this.railSpans;
+      const cx0 = railCell(x - reach - this.railMaxBoxW - 1e-6, RAIL_X0, RAIL_NX);
+      const cx1 = railCell(x + reach, RAIL_X0, RAIL_NX);
+      const cy0 = railCell(y - reach - this.railMaxBoxH - 1e-6, RAIL_Y0, RAIL_NY);
+      const cy1 = railCell(y + reach, RAIL_Y0, RAIL_NY);
+      if (cx0 <= cx1 && cy0 <= cy1) {
+        const start = this.railCellStart;
+        const items = this.railCellSpans;
+        for (let cy = cy0; cy <= cy1; cy += 1) {
+          const row = cy * RAIL_NX;
+          const kEnd = start[row + cx1 + 1];
+          for (let k = start[row + cx0]; k < kEnd; k += 1) {
+            if (this.railSpanFouls(spans[items[k]], x, y, reach, c, s, hl, hb, lSteps, topZ)) return false;
           }
+        }
+        const loose = this.railLooseSpans;
+        for (let k = 0; k < loose.length; k += 1) {
+          if (this.railSpanFouls(spans[loose[k]], x, y, reach, c, s, hl, hb, lSteps, topZ)) return false;
+        }
+      } else {
+        for (let i = 0; i < spans.length; i += 1) {
+          if (this.railSpanFouls(spans[i], x, y, reach, c, s, hl, hb, lSteps, topZ)) return false;
         }
       }
     }
@@ -2591,6 +2791,23 @@ export class MarineSim {
       const dy = y1 - y0;
       const d = Math.hypot(dx, dy);
       const steps = Math.max(2, Math.ceil(d / 3.0));
+      // Every step lies between the two ends, and a step skips a slot further than 36 m from it on either axis,
+      // so a slot more than 36 m outside the ends' box is skipped at every step: leave those out once, keeping
+      // the others in order. (Only with finite ends; otherwise every slot is tested as before.)
+      let slots = slotsToCheck;
+      if (slotsToCheck.length > 8 && x0 - x0 === 0 && y0 - y0 === 0 && x1 - x1 === 0 && y1 - y1 === 0) {
+        const loX = (x0 < x1 ? x0 : x1) - 36 - 1e-6;
+        const hiX = (x0 < x1 ? x1 : x0) + 36 + 1e-6;
+        const loY = (y0 < y1 ? y0 : y1) - 36 - 1e-6;
+        const hiY = (y0 < y1 ? y1 : y0) + 36 + 1e-6;
+        SWEEP_SLOTS.length = 0;
+        for (let i = 0; i < slotsToCheck.length; i += 1) {
+          const s = slotsToCheck[i];
+          if (s.x < loX || s.x > hiX || s.y < loY || s.y > hiY) continue;
+          SWEEP_SLOTS.push(s);
+        }
+        slots = SWEEP_SLOTS;
+      }
       for (let k = 1; k <= steps; k += 1) {
         const t = k / steps;
         const px = x0 + dx * t;
@@ -2601,8 +2818,8 @@ export class MarineSim {
           if (!this.isHullInOpenWater(px, py, ph, len, beam, 0.35)) return false;
           if (!this.isHullClearOfBridges(px, py, ph, len, beam, airDraft, 1.65)) return false;
         }
-        for (let i = 0; i < slotsToCheck.length; i += 1) {
-          const s = slotsToCheck[i];
+        for (let i = 0; i < slots.length; i += 1) {
+          const s = slots[i];
           if (s.id === ignoreSlotId) continue;
           if (Math.abs(px - s.x) > 36 || Math.abs(py - s.y) > 36) continue;
           if (hullsOverlap(px, py, ph, len, beam, s.x, s.y, s.heading, s.len, s.beam, 0.25)) return false;
@@ -6107,6 +6324,48 @@ export class MarineSim {
     this.beginSecond(timeS, secondsOfDay, dt, tide);
   }
 
+  /** Same-lane bow-to-stern spacing for an underway craft: the nearest craft ahead of `v` on `de`, in vessel order.
+   *  Writes the answers to LANE_AHEAD. It is its own small method because the engine optimises a small hot loop
+   *  at once, while the long per-second planner below spends a start-up mostly in unoptimised code. */
+  private scanLaneAhead(v: Vessel, de: DirectedEdge, vLengthM: number, targetSpeed: number): void {
+    let maxAllowedProgress = Infinity;
+    let minGap = Infinity;
+    let leaderSpeed = targetSpeed;
+    const vessels = this.vessels;
+    for (let oi = 0; oi < vessels.length; oi += 1) {
+      const other = vessels[oi];
+      if (
+        other.id === v.id ||
+        (other.state !== 'underway' && other.state !== 'waiting-rio') ||
+        other.routeIndex >= other.route.length
+      ) {
+        continue;
+      }
+      const oDe = other.route[other.routeIndex];
+      if (oDe.edgeId !== de.edgeId || oDe.reversed !== de.reversed) continue;
+      const ahead =
+        other.edgeProgressM > v.edgeProgressM ||
+        (other.edgeProgressM === v.edgeProgressM && other.id < v.id);
+      if (!ahead) continue;
+      const minHullCenterDist = (specFor(other.kind).lengthM + vLengthM) * 0.5;
+      const arcGap = other.edgeProgressM - v.edgeProgressM - minHullCenterDist;
+      const euclidGap = Math.hypot(other.x - v.x, other.y - v.y) - minHullCenterDist;
+      const gap = Math.min(arcGap, euclidGap);
+      if (gap < minGap) {
+        minGap = gap;
+        leaderSpeed = other.groundSpeedMs;
+        const allowedDelta = Math.max(0, gap - 4.0);
+        maxAllowedProgress = Math.min(
+          maxAllowedProgress,
+          Math.max(v.edgeProgressM, Math.min(other.edgeProgressM - minHullCenterDist - 4.0, v.edgeProgressM + allowedDelta)),
+        );
+      }
+    }
+    LANE_AHEAD.maxAllowedProgress = maxAllowedProgress;
+    LANE_AHEAD.minGap = minGap;
+    LANE_AHEAD.leaderSpeed = leaderSpeed;
+  }
+
   /** 1 Hz strategic/traffic/schedule/lock/hydrodynamics planner that builds verified 10 Hz kinematic trajectories. */
   beginSecond(timeS: number, secondsOfDay: number, dt: number, tide: TideSim): void {
     this.lastLagoonLevelM = tide.lagoonLevelM;
@@ -7158,37 +7417,10 @@ export class MarineSim {
       }
 
       // Same-lane bow-to-stern spacing (off-fairway waiting-berth boats do NOT block passing highway traffic!)
-      let maxAllowedProgress = Infinity;
-      let minGap = Infinity;
-      let leaderSpeed = targetSpeed;
-      for (const other of this.vessels) {
-        if (
-          other.id === v.id ||
-          (other.state !== 'underway' && other.state !== 'waiting-rio') ||
-          other.routeIndex >= other.route.length
-        ) {
-          continue;
-        }
-        const oDe = other.route[other.routeIndex];
-        if (oDe.edgeId !== de.edgeId || oDe.reversed !== de.reversed) continue;
-        const ahead =
-          other.edgeProgressM > v.edgeProgressM ||
-          (other.edgeProgressM === v.edgeProgressM && other.id < v.id);
-        if (!ahead) continue;
-        const minHullCenterDist = (specFor(other.kind).lengthM + spec.lengthM) * 0.5;
-        const arcGap = other.edgeProgressM - v.edgeProgressM - minHullCenterDist;
-        const euclidGap = Math.hypot(other.x - v.x, other.y - v.y) - minHullCenterDist;
-        const gap = Math.min(arcGap, euclidGap);
-        if (gap < minGap) {
-          minGap = gap;
-          leaderSpeed = other.groundSpeedMs;
-          const allowedDelta = Math.max(0, gap - 4.0);
-          maxAllowedProgress = Math.min(
-            maxAllowedProgress,
-            Math.max(v.edgeProgressM, Math.min(other.edgeProgressM - minHullCenterDist - 4.0, v.edgeProgressM + allowedDelta)),
-          );
-        }
-      }
+      this.scanLaneAhead(v, de, spec.lengthM, targetSpeed);
+      const maxAllowedProgress = LANE_AHEAD.maxAllowedProgress;
+      const minGap = LANE_AHEAD.minGap;
+      const leaderSpeed = LANE_AHEAD.leaderSpeed;
       if (minGap < CONFIG.marine.safeSpacingM * 2) {
         const factor = clamp((minGap - 5) / (CONFIG.marine.safeSpacingM * 1.8), 0, 1);
         targetSpeed = Math.min(targetSpeed, leaderSpeed * 0.9 + factor * targetSpeed * 0.25);

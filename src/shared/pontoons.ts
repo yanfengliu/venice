@@ -322,7 +322,8 @@ export function vaporettoHullPontoonDistance(
 }
 
 /**
- * Exactly `vaporettoHullPontoonDistance(...) > limitM` (for `limitM >= 0`), usually far cheaper.
+ * Exactly `vaporettoHullPontoonDistance(...) > limitM`, usually far cheaper (a limit that is negative or not a
+ * number takes the plain comparison).
  * First a bound: the hull lies inside a 23.6 m x 4.08 m box, so when that box and the deck are more than
  * `limitM` (plus a hair for rounding) apart along one of their four axes, every hull point is farther than
  * `limitM` from every deck point and the full distance cannot come out smaller. Otherwise the same point-to-edge
@@ -339,6 +340,7 @@ export function vaporettoHullPontoonGapExceeds(
   pWidth: number,
   limitM: number,
 ): boolean {
+  if (!(limitM >= 0)) return vaporettoHullPontoonDistance(vx, vy, vh, px, py, ph, pLen, pWidth) > limitM;
   const vc = Math.cos(vh);
   const vs = Math.sin(vh);
   const pc = Math.cos(ph);
