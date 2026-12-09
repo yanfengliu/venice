@@ -29,6 +29,13 @@ export interface GovernorOptions {
 
 /** Frames judged together. */
 export const GOVERNOR_WINDOW = 24;
+/**
+ * Frames left unjudged after every change of ratio. The change resizes the canvas and every target drawn
+ * into, and on the owner's GPU the first two to four frames at a new ratio cost up to twice what the rest
+ * do (over San Marco, 20.6, 17.3, 14.9 and 16.8 ms before settling at 9.7): judged with them, a step up that
+ * fits was taken for one that failed, stepped back down and barred from being tried again.
+ */
+export const SETTLE_FRAMES = 6;
 /** Windows in a row that must show headroom before a step up. */
 const UP_HOLD_WINDOWS = 3;
 /** Windows after a step up within which a step back down counts as that step having failed. */
@@ -74,6 +81,8 @@ export class ResolutionGovernor {
   private up: { index: number; cost: number; windowsAgo: number } | null = null;
   /** A step up that failed: not to be tried again from `index` until a frame there costs less than `cost`. */
   private block: { index: number; cost: number } | null = null;
+  /** Frames at the ratio in use still to be left unjudged: the view's first frames, and those after a change. */
+  private settling = SETTLE_FRAMES;
   // Fallback (no GPU timing) state
   private probeWindows = PROBE_WINDOWS;
   private windowsSinceProbe = Number.POSITIVE_INFINITY;
@@ -108,14 +117,20 @@ export class ResolutionGovernor {
     this.index = index;
     this.samples.length = 0;
     this.calmWindows = 0;
+    this.settling = SETTLE_FRAMES;
   }
 
   /**
    * Feed the GPU time of one frame and the ratio it was drawn at; returns the ratio to draw at from now on.
-   * Results arrive a few frames late, so a frame drawn before the last change is ignored.
+   * Results arrive a few frames late, so a frame drawn before the last change is ignored, and so are the
+   * first few frames drawn after it, which pay for the resize.
    */
   frame(gpuMs: number, atRatio: number): number {
     if (atRatio !== this.ratio || !(gpuMs >= 0)) return this.ratio;
+    if (this.settling > 0) {
+      this.settling -= 1;
+      return this.ratio;
+    }
     this.samples.push(gpuMs);
     if (this.samples.length < GOVERNOR_WINDOW) return this.ratio;
     // The slow frames decide: a mirror or shadow refresh every few frames must fit in a frame too

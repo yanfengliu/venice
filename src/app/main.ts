@@ -145,7 +145,7 @@ async function start(): Promise<void> {
   mark('layers');
   // Every shader program a frame needs starts compiling now, on the GPU's own threads, while this thread
   // goes on to warm the simulation up. Drawing them cold instead froze the first frame for over a second.
-  const programsReady = Promise.all([stage.compileAsync(), world.compileAsync(stage.renderer, stage.camera)]).then(() => {
+  const programsReady = Promise.all([stage.compileAsync(), world.compileAsync(stage.renderer, stage.scene, stage.camera)]).then(() => {
     mark('programs');
     startup.programsCompiledAhead = stage.programCount;
   });

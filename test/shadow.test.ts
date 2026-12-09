@@ -2,6 +2,7 @@
 // player can reach. Checked by brute force over view rays, with no GPU: the cascade the shader
 // would pick for a point has to contain that point.
 
+import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
 import { SunLight } from 'three/addons/lights/SunLight.js';
 import { describe, expect, it } from 'vitest';
@@ -14,8 +15,13 @@ import {
   SHADOW_REACH_PER_FOCUS,
   SHADOW_SCENE_FLOOR_M,
   SHADOW_SCENE_TOP_M,
+  unrollSunShadowCascades,
+  unrollSunShadowChunk,
   visibleShadowRange,
 } from '../src/render/sun-shadow.ts';
+
+/** The sun shadow chunk as the renderer has it before any shadow is made (the bundle strips its comments). */
+const BUILT_CHUNK = THREE.ShaderChunk.shadowmap_pars_fragment;
 
 const CASCADE_SIZE = 2048;
 const ASPECTS = [2560 / 1440, 1470 / 956, 1280 / 720, 1.0, 21 / 9];
@@ -225,5 +231,55 @@ describe("the sun's fitted shadow cascades", () => {
       fixed.add(`${r.near.toFixed(6)}/${r.far.toFixed(6)}`);
     }
     expect(fixed.size, 'pan and orbit do not change the range').toBe(1);
+  });
+});
+
+/** The sun shadow chunk as three.js ships it, read from the package itself. */
+function shippedShadowChunk(): string {
+  const file = readFileSync(new URL('../node_modules/three/src/renderers/shaders/ShaderChunk/shadowmap_pars_fragment.glsl.js', import.meta.url), 'utf8');
+  return file.slice(file.indexOf('`') + 1, file.lastIndexOf('`'));
+}
+
+describe("the sun shadow's lookup in the shaders", () => {
+  // The cascade loop is the one thing changed. It is matched here by its indentation, independently of how
+  // sun-shadow.ts finds the end of it by counting braces.
+  const LOOP = /\t\t\tfor \( int i = SUN_LIGHT_CASCADES - 1; i >= 0; i -- \) \{([\s\S]*?)\n\t\t\t\}\n/;
+
+  it('writes the cascade loop out far cascade first, each block with its own constant index and the body word for word', () => {
+    const shipped = shippedShadowChunk();
+    const loop = LOOP.exec(shipped);
+    expect(loop, 'three.js still ships the cascade loop this is written against').not.toBeNull();
+    expect(shipped).toContain('#define SUN_LIGHT_CASCADES 2');
+    const body = `${loop![1]}\n\t\t\t`;
+    const expected = shipped.replace(LOOP, () => `\t\t\t{ const int i = 1;${body}}\n{ const int i = 0;${body}}\n`);
+    expect(unrollSunShadowCascades(shipped)).toBe(expected);
+    expect(expected).not.toMatch(/for \( int i = SUN_LIGHT_CASCADES/);
+    // Each block still reads its cascade's bounds and matrix through the loop's own index expressions
+    expect(expected.match(/sunShadowCascade\[ cascadeOffset \+ i \]/g)).toHaveLength(2);
+    expect(expected.match(/sunShadowMatrix\[ cascadeOffset \+ i \]/g)).toHaveLength(2);
+  });
+
+  it('is in three.js before any program is built once the sun casts a shadow, and only once', () => {
+    expect(BUILT_CHUNK, 'the chunk as the bundle has it, before any shadow was made').toMatch(/for \( int i = SUN_LIGHT_CASCADES - 1; i >= 0; i -- \) \{/);
+    const camera = new THREE.PerspectiveCamera(42, 2560 / 1440, 3, 20_000);
+    // The renderer builds programs from this chunk; making the shadow is what changes it
+    new GroundFitSunShadow(camera);
+    const after = THREE.ShaderChunk.shadowmap_pars_fragment;
+    const unrolled = unrollSunShadowCascades(BUILT_CHUNK);
+    expect(after.endsWith(unrolled)).toBe(true);
+    expect(after.slice(0, after.length - unrolled.length), 'one comment line marks the change').toMatch(/^\/\/[^\n]*\n$/);
+    expect(after).not.toMatch(/for \( int i = SUN_LIGHT_CASCADES/);
+    expect(after.indexOf('{ const int i = 1;')).toBeLessThan(after.indexOf('{ const int i = 0;'));
+    new GroundFitSunShadow(camera);
+    unrollSunShadowChunk();
+    expect(THREE.ShaderChunk.shadowmap_pars_fragment).toBe(after);
+  });
+
+  it('refuses a chunk whose loop it cannot write out exactly', () => {
+    const shipped = shippedShadowChunk();
+    expect(() => unrollSunShadowCascades(shipped.replace('for ( int i = SUN_LIGHT_CASCADES - 1; i >= 0; i -- ) {', 'for ( int i = 0; i < SUN_LIGHT_CASCADES; i ++ ) {'))).toThrow();
+    expect(() => unrollSunShadowCascades(shipped.replace('#define SUN_LIGHT_CASCADES 2', ''))).toThrow();
+    expect(() => unrollSunShadowCascades(shipped.replace('vec4 cascade = sunShadowCascade', 'if ( viewDepth < 0.0 ) break;\n\t\t\t\tvec4 cascade = sunShadowCascade'))).toThrow();
+    expect(() => unrollSunShadowCascades(shipped.replace('vec4 cascade = sunShadowCascade', 'i -= 1;\n\t\t\t\tvec4 cascade = sunShadowCascade'))).toThrow();
   });
 });

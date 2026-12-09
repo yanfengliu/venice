@@ -74,6 +74,54 @@ export function visibleShadowRange(camera: THREE.PerspectiveCamera, out: ShadowR
   return out;
 }
 
+/** The head of the cascade loop in three.js's `shadowmap_pars_fragment` chunk (`getSunShadow`). */
+const CASCADE_LOOP_HEAD = 'for ( int i = SUN_LIGHT_CASCADES - 1; i >= 0; i -- ) {';
+/** Opens the chunk once its cascade loop is unrolled, so the change is made only once. */
+const UNROLLED_MARK = '// venice: sun shadow cascades unrolled (src/render/sun-shadow.ts)\n';
+
+/**
+ * `chunk` with the sun shadow's cascade loop written out as one block per cascade, in the loop's own
+ * order, each with its own constant `i` and the loop's body word for word, so every fragment computes
+ * exactly what the loop computed.
+ *
+ * On the owner's GPU (Apple M5 through ANGLE's Metal backend) the loop was not unrolled, and a loop that
+ * samples the shadow map is slow there: at peak load over San Marco it took half of every frame's GPU
+ * time (25 to 28 ms at 1.5 pixels per CSS pixel on a 5K window, 13 ms written out). Throws if the chunk
+ * no longer has the loop as expected, so a change in three.js cannot quietly bring the cost back.
+ */
+export function unrollSunShadowCascades(chunk: string): string {
+  const count = /#define SUN_LIGHT_CASCADES (\d+)/.exec(chunk);
+  const at = chunk.indexOf(CASCADE_LOOP_HEAD);
+  if (!count || at < 0 || chunk.indexOf(CASCADE_LOOP_HEAD, at + 1) >= 0) {
+    throw new Error('sun shadow chunk: expected one cascade loop and its SUN_LIGHT_CASCADES');
+  }
+  const open = at + CASCADE_LOOP_HEAD.length - 1;
+  let depth = 0;
+  let close = -1;
+  for (let k = open; k < chunk.length && close < 0; k += 1) {
+    if (chunk[k] === '{') depth += 1;
+    else if (chunk[k] === '}') {
+      depth -= 1;
+      if (depth === 0) close = k;
+    }
+  }
+  const body = close > open ? chunk.slice(open + 1, close) : '';
+  // Written out, a body that jumped out of the loop or changed `i` would no longer mean what it meant
+  if (!body.includes('[ cascadeOffset + i ]') || /\b(break|continue|return)\b|\bi\s*(\+\+|--|[-+*/]?=[^=])/.test(body)) {
+    throw new Error('sun shadow chunk: the cascade loop body is not one that can be written out');
+  }
+  const blocks: string[] = [];
+  for (let i = Number(count[1]) - 1; i >= 0; i -= 1) blocks.push(`{ const int i = ${i};${body}}`);
+  return chunk.slice(0, at) + blocks.join('\n') + chunk.slice(close + 1);
+}
+
+/** Writes the sun shadow's cascade loop out in three.js's shader chunks (once; later calls do nothing). */
+export function unrollSunShadowChunk(): void {
+  const chunk = THREE.ShaderChunk.shadowmap_pars_fragment;
+  if (chunk.startsWith(UNROLLED_MARK)) return;
+  THREE.ShaderChunk.shadowmap_pars_fragment = UNROLLED_MARK + unrollSunShadowCascades(chunk);
+}
+
 /** SunLight shadow whose cascades cover `view`'s visible ground instead of its whole near-to-far range. */
 export class GroundFitSunShadow extends SunLightShadow {
   /** The depth range the cascades cover after the latest fit. */
@@ -83,10 +131,14 @@ export class GroundFitSunShadow extends SunLightShadow {
   private readonly view: THREE.PerspectiveCamera;
   private readonly fit = new THREE.PerspectiveCamera();
 
-  /** `view` is the camera the player looks through; the cascades follow it whichever pass asks for shadows. */
+  /**
+   * `view` is the camera the player looks through; the cascades follow it whichever pass asks for shadows.
+   * Every program compiled after this takes the shadow with the cascade loop written out.
+   */
   constructor(view: THREE.PerspectiveCamera) {
     super();
     this.view = view;
+    unrollSunShadowChunk();
   }
 
   override updateMatrices(light: THREE.Light): void {

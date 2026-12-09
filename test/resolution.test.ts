@@ -3,7 +3,7 @@
 // follow the scene when the scene's cost changes.
 
 import { describe, expect, it } from 'vitest';
-import { GOVERNOR_WINDOW, RATIO_STEPS, ResolutionGovernor, ratioSteps } from '../src/render/resolution.ts';
+import { GOVERNOR_WINDOW, RATIO_STEPS, ResolutionGovernor, SETTLE_FRAMES, ratioSteps } from '../src/render/resolution.ts';
 
 const CEILING = 14.5;
 const HEADROOM = 12;
@@ -32,18 +32,31 @@ const worstCost = (gpu: FakeGpu, ratio: number): number => (gpu.fixed + gpu.perP
 
 /**
  * Runs the governor against a GPU for `frames` frames, with results arriving `latency` frames late, as timer
- * queries do. Returns the ratio drawn at on each frame.
+ * queries do, and the first frames after each change of ratio costing `resize` more. Returns the ratio drawn
+ * at on each frame.
  */
-function run(governor: ResolutionGovernor, gpuAt: (frame: number) => FakeGpu, frames: number, random: () => number, latency = 4): number[] {
+function run(
+  governor: ResolutionGovernor,
+  gpuAt: (frame: number) => FakeGpu,
+  frames: number,
+  random: () => number,
+  latency = 4,
+  resize: readonly number[] = [],
+): number[] {
   const drawn: number[] = [];
   const inFlight: { ms: number; ratio: number }[] = [];
   let ratio = governor.ratio;
+  // Frames drawn since the ratio last changed (the view's first frames count as after a change)
+  let sinceChange = 0;
   for (let f = 0; f < frames; f += 1) {
     const gpu = gpuAt(f);
+    if (f > 0 && ratio !== drawn[f - 1]) sinceChange = 0;
     drawn.push(ratio);
     const jitter = 1 + (random() * 2 - 1) * gpu.noise;
     const heavy = gpu.heavyEvery > 0 && f % gpu.heavyEvery === 0 ? gpu.heavyExtra : 0;
-    inFlight.push({ ms: (gpu.fixed + gpu.perPixel * ratio * ratio) * jitter + heavy, ratio });
+    const resizing = resize[sinceChange] ?? 0;
+    sinceChange += 1;
+    inFlight.push({ ms: (gpu.fixed + gpu.perPixel * ratio * ratio) * jitter + heavy + resizing, ratio });
     if (inFlight.length > latency) {
       const done = inFlight.shift()!;
       ratio = governor.frame(done.ms, done.ratio);
@@ -213,10 +226,46 @@ describe('resolution governor with GPU timing', () => {
     // A flood of terrible timings, but for another ratio: nothing to do with what is drawn now
     for (let i = 0; i < 500; i += 1) expect(governor.frame(80, 1.5)).toBe(2);
     for (let i = 0; i < 500; i += 1) expect(governor.frame(Number.NaN, 2)).toBe(2);
-    // The same timings for the ratio in use do count
+    // The same timings for the ratio in use do count, once the view's first frames have passed
     let ratio = 2;
-    for (let i = 0; i < GOVERNOR_WINDOW; i += 1) ratio = governor.frame(80, 2);
+    for (let i = 0; i < SETTLE_FRAMES + GOVERNOR_WINDOW - 1; i += 1) ratio = governor.frame(80, 2);
+    expect(ratio).toBe(2);
+    ratio = governor.frame(80, 2);
     expect(ratio).toBe(1);
+  });
+
+  it('judges a new ratio by the frames after the resize, not by the resize', () => {
+    // On the owner's GPU the first frames at a new ratio pay for resizing the canvas and every target: over
+    // San Marco 20.6, 17.3, 14.9 and 16.8 ms before settling at 9.7 (11.7 on the frames that refresh the
+    // mirror). Judged with them, the step to 1.25 that fits was taken for one that failed and barred.
+    const RESIZE = [11, 7.6, 5.2, 7.1];
+    const sanMarco: FakeGpu = { fixed: 2, perPixel: 6.1, noise: 0.01, heavyEvery: 4, heavyExtra: 2 };
+    expect(worstCost(sanMarco, 1.25)).toBeLessThan(CEILING);
+    expect(worstCost(sanMarco, 1.5)).toBeGreaterThan(CEILING);
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    const drawn = run(governor, () => sanMarco, 3000, rng(5), 4, RESIZE);
+    expect(drawn[drawn.length - 1]).toBe(1.25);
+    expect(drawn.slice(300).every((r) => r === 1.25), 'never softer than what fits once settled').toBe(true);
+
+    // And across every kind of scene, the resize changes nothing about where the governor settles
+    const random = rng(17);
+    for (let k = 0; k < 200; k += 1) {
+      const gpu: FakeGpu = {
+        fixed: random() * 9,
+        perPixel: 0.4 + random() * 9,
+        noise: random() * 0.04,
+        heavyEvery: random() < 0.5 ? 4 : 0,
+        heavyExtra: random() * 2.5,
+      };
+      const cssWidth = 1470 + Math.floor(random() * 1100);
+      const seed = Math.floor(random() * 1e9);
+      const calm = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight: 956 }), () => gpu, 6000, rng(seed));
+      const resized = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight: 956 }), () => gpu, 6000, rng(seed), 4, RESIZE);
+      const label = `scene ${k}: fixed ${gpu.fixed.toFixed(2)} per-pixel ${gpu.perPixel.toFixed(2)}`;
+      expect(resized[resized.length - 1], label).toBe(calm[calm.length - 1]);
+      expect(reversals(resized), label).toBeLessThanOrEqual(2);
+      expect(reversals(resized.slice(1000)), label).toBe(0);
+    }
   });
 
   it('judges by the slow frames, so a refresh every fourth frame has to fit too', () => {
