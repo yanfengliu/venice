@@ -82,9 +82,11 @@ Airport's method: a study script in `tools/studies/` measures, from the app's ow
   - **Clusters.** Four clusters met the touched set, written from the diff before the results were seen. An independent reviewer read the raw snapshots and an instrumented run that only logs, and ruled that none is a deadlock the fixes created.
   - **Rejected.** Queue priority at the junction, inner stop lines, and local gondola tours (design document, section 8).
   - **Mutation proof.** The rio-mouth test in `test/marine.test.ts` fails with only the San Zaccaria change applied.
-- [x] R1 review, rounds 0 and 1 (`reviews/`).
+- [x] R1 review, rounds 0, 1 and 2 (`reviews/`).
   - **F0 (round 0).** The bridge join's links through buildings. Accepted in part; repaired, then held back to R2 (see Scope).
   - **F1 (round 1).** The depth measure took the first of overlapping footprints. Accepted and fixed, with a unit test.
+  - **F2 (round 2, the resolution governor's fix).** A lone window just over the ceiling, read as the first window after a step up, still taught the governor a wrong share of the cost that follows the pixels, and the view stayed a step soft. Accepted and repaired (`6df34ce`), with a test.
+  - **F3 (round 2).** Minor: after a resize that keeps the ratio, up to 2 of the first window's 24 frames can be timer results from the old size. Noted, not repaired.
   - **What R1 keeps.** The measure (`tools/osm/lib/footprint-depth.ts`) and the ratchet in `test/walk-net.test.ts`. Red proof: one more link through a building fails it.
   - **The sweep's crowd check** (`tools/visual/sweep.mjs`).
     - The old floor of 1,200 people on foot at 13:30 counted people drawn in the street while they were indoors, 1,694 in all.
@@ -96,7 +98,7 @@ Airport's method: a study script in `tools/studies/` measures, from the app's ow
     - **A/B.** `main`, R1 before the new cargo boat and R1 ran the gate's frame-rate flow in turn, twice each. Five of the six runs failed, `main` once, and runs failed with nothing else running. The two R1 builds were the same bundle.
     - **Pinned ratios.** On the 1470×956 window a fresh page held 60 fps at ratio 2, and read 10 to 12 ms of GPU a frame at ratio 1, 1.5 and 2 alike: the GPU clocks down while lightly loaded. On the 2560×1440 window ratio 2 is too heavy (48 fps, 17 ms a frame) and 1.5 holds 60 fps.
     - **Trace.** Every governor judgement through the gate's flow was logged. 3 of 316 windows of 24 frames read 14.5 to 15 ms, never two in a row, and each stepped the view down. At the lower ratio the frames read the same, so no step up looked affordable. The 1470×956 pass, which runs on the same page after the 2560×1440 one, kept the softest ratio.
-    - **The fix** (`7bb6ea2`). A new view size starts the governor again, and a window between the 14.5 ms ceiling and 16.2 ms steps down only when the one before it was over too. Two tests in `test/resolution.test.ts` hold it, each failing with its half of the fix taken out. Traced again, the 2560×1440 window held 1.5 and the 1470×956 window held 2 throughout.
+    - **The fix** (`7bb6ea2`, and `6df34ce` after review 2). A new view size starts the governor again. A window between the 14.5 ms ceiling and 16.2 ms steps down only when the one before it was over too, and teaches the governor nothing. Three tests in `test/resolution.test.ts` hold it, each failing with its part of the fix taken out. Traced again, the 2560×1440 window held 1.5 and the 1470×956 window held 2 throughout.
   - **Close-ups.** `tools/visual/closeups.mjs` hid the HUD before clicking pause, so the click waited 30 s on a hidden button and its failure was swallowed: the city ran on, and the gondola sailed out of its shot. It now pauses first and fails if the city still moves.
 - [x] The owner's report during R1's landing, of the cargo boat in the people-and-porter close-up: "That boat is ugly".
   - **The defect.** `makeCargoBarge` (`tools/models/original/vessels.ts`) built the boat as a box: one width for 12 of its 14.4 m, a bow that 5 % of its length behind the stem was still 86 % as wide as amidships, a sheer that rose 0.16 m, a white wheelhouse box and four bare blocks for cargo. No test measured a boat model's form, only its bounds, deck and draft.
