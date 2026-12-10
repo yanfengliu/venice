@@ -371,6 +371,43 @@ describe('resolution governor with GPU timing', () => {
     }
   });
 
+  /** How a slow stretch can read on such a GPU: the stretch's frame cost, and what it is. */
+  const stretches: [string, FakeGpu][] = [
+    ['twice the cost at every ratio', { ...clockedDown, fixed: 22.4, perPixel: 0.4 }],
+    ['a cost no ratio changes', { ...clockedDown, fixed: 20, perPixel: 0 }],
+    // The view finds a lower ratio on time while it lasts, and every try at the ratio above fails until it ends
+    ['a cost that follows the pixels', { ...clockedDown, fixed: 6, perPixel: 4 }],
+  ];
+  const SECOND = 60;
+
+  it('climbs back after a slow stretch to where a fresh page holds, though a lower ratio reads no cheaper', () => {
+    // 2026-12-10, the frame-rate gate: a macOS XProtect scan beside the page stepped the 5K window's view from 1.5 to 1
+    // in each of three loads, and it stayed at 1. On a GPU that clocks down the frames read the same at 1 as at 1.5, so
+    // no prediction from 1 ever showed room to climb, and the view stayed soft for as long as the page was open.
+    for (const [cssWidth, cssHeight, home] of [
+      [1470, 956, 2],
+      [2560, 1440, 1.5],
+    ]) {
+      for (const [kind, stretch] of stretches) {
+        for (const seconds of [1, 10, 120]) {
+          const from = 60 * SECOND;
+          const to = from + seconds * SECOND;
+          const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight });
+          const drawn = run(governor, (f) => (f >= from && f < to ? stretch : clockedDown), to + (seconds + 60) * SECOND, rng(81));
+          const label = `${cssWidth}x${cssHeight}, ${seconds} s of ${kind}`;
+          expect(drawn[from - 1], label).toBe(home);
+          // The stretch stepped the view down, as it should
+          expect(Math.min(...drawn.slice(from, to + SECOND)), label).toBeLessThan(home);
+          // And once it has passed, the view is back where it was within the stretch's own length and 20 s, and stays
+          let lastAway = drawn.length - 1;
+          while (lastAway >= 0 && drawn[lastAway] === home) lastAway -= 1;
+          expect(lastAway + 1, label).toBeGreaterThan(to);
+          expect(lastAway + 1, label).toBeLessThanOrEqual(to + (seconds + 20) * SECOND);
+        }
+      }
+    }
+  });
+
   it('starts again at a new view size, as if the page had opened at it', () => {
     // On a 5K window the view settles where that window's cost allows; moved to the MacBook Air's panel it starts at
     // full density, and on a GPU that clocks down it stays there, where carried over it stayed as soft as on the 5K

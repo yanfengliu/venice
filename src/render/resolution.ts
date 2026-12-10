@@ -71,6 +71,36 @@ export const CPU_STALL_MS = 40;
  * the lower ratio the frames read the same and no step up ever looked affordable.
  */
 export const LATE_MS = 16.2;
+/**
+ * Below the step the view can return to (where it started at this size, or the highest step it has held since: on
+ * time for `CLIMB_WINDOWS` windows in a row), the windows on time before trying the step above whatever the prediction
+ * says: 25 (about 10 s) when that step has held, 450 (about 3 minutes) when it has not, twice as many after each try
+ * that stepped back down, and never more than 1600 (about 11 minutes). A try whose step is on time for three windows is
+ * followed at once by a try at the next, up to where the view can return to: one wait for the way back, not one a step.
+ *
+ * On a GPU that clocks down while lightly loaded, a lower ratio reads no cheaper than a higher one (see `LATE_MS`): on
+ * the owner's M5 (2026-12-10) the slowest tenth of a window read 11 to 14 ms at every ratio from 1 to 2, on the 5K
+ * window and on the MacBook Air's alike. So once a slow stretch has stepped the view down, no prediction from the lower
+ * ratio ever shows the room there is above it, and only a try can: before these tries, a macOS XProtect scan beside
+ * the page took the 5K window's view from 1.5 to 1, and it stayed at 1 after the scan had ended.
+ *
+ * A step the view was knocked down from had held, and is tried again soon. A step that fell by a hair on its own was at
+ * its limit (`LIMIT_SPREAD`), and one the view started at but never held may be more than the GPU can draw at all: a
+ * try at either costs about half a second of slow frames and may well fail, so they are tried only every few minutes,
+ * and no try goes above a step at its limit.
+ */
+export const CLIMB_WINDOWS = 25;
+export const CLIMB_WINDOWS_UNPROVEN = 450;
+export const CLIMB_WINDOWS_MAX = 1600;
+/**
+ * A step taken down by a hair, by windows over the ceiling that missed no frame, was at its limit when they cost no more
+ * than this much over what its windows on time typically cost, and was knocked down by something else when they cost
+ * more. In the 600 random-scene runs of test/resolution.test.ts, whose frames vary by up to 4 %, the 11 steps that fell
+ * at their limit were taken down by windows 0 to 1.9 % over their typical cost. On the owner's M5 at peak load
+ * (2026-12-10) the typical window at the step a view held was 11.6 to 13.7 ms, so a window over the ceiling there is at
+ * least 6 % over it, and a step there that falls is tried again soon.
+ */
+export const LIMIT_SPREAD = 0.05;
 /** Without GPU timing: calm windows before trying a step up, to begin with and at most. */
 const PROBE_WINDOWS = 25;
 const PROBE_WINDOWS_MAX = 1600;
@@ -114,6 +144,24 @@ export class ResolutionGovernor {
   private block: { index: number; cost: number } | null = null;
   /** Frames at the ratio in use still to be left unjudged: the view's first frames, and those after a change. */
   private settling = SETTLE_FRAMES;
+  /** Where the view started at this size. */
+  private startIndex: number;
+  /** The highest step that has held at this size, `CLIMB_WINDOWS` windows in a row on time there; -1 before any has. */
+  private heldIndex = -1;
+  /** The lowest step that fell at its limit since the view was last knocked down (`LIMIT_SPREAD`): no try goes above it. */
+  private limitIndex = Number.POSITIVE_INFINITY;
+  /** Windows on time in a row at the ratio in use, since it was taken or since a window there was over the ceiling. */
+  private onTime = 0;
+  /** What the last windows on time at the ratio in use cost, `CLIMB_WINDOWS` at most. */
+  private readonly onTimeCosts: number[] = [];
+  /** A try at the step above (`CLIMB_WINDOWS`): under way until its step has held or the view has come back down. */
+  private climb: 'trying' | null = null;
+  /**
+   * Each doubles the wait before the next try: a try that stepped back down, or a step that fell at its limit. Only the
+   * view being knocked down (`LIMIT_SPREAD`), a new episode, starts the count again: a step at its limit that holds for
+   * a while after a try and falls again is tried less and less often.
+   */
+  private climbFails = 0;
   // Fallback (no GPU timing) state
   private probeWindows = PROBE_WINDOWS;
   private windowsSinceProbe = Number.POSITIVE_INFINITY;
@@ -124,11 +172,12 @@ export class ResolutionGovernor {
     this.headroomMs = options.headroomMs ?? 12;
     this.cssWidth = options.cssWidth;
     this.cssHeight = options.cssHeight;
-    this.index = this.startIndex();
+    this.startIndex = this.firstStep();
+    this.index = this.startIndex;
   }
 
   /** The highest step that draws no more than a 4K frame at the view's size; measurements take it from there. */
-  private startIndex(): number {
+  private firstStep(): number {
     const cssPixels = Math.max(1, this.cssWidth * this.cssHeight);
     let start = this.steps.length - 1;
     while (start > 0 && cssPixels * this.steps[start] * this.steps[start] > START_PIXELS) start -= 1;
@@ -145,7 +194,14 @@ export class ResolutionGovernor {
     if (cssWidth === this.cssWidth && cssHeight === this.cssHeight) return;
     this.cssWidth = cssWidth;
     this.cssHeight = cssHeight;
-    this.index = this.startIndex();
+    this.startIndex = this.firstStep();
+    this.index = this.startIndex;
+    this.heldIndex = -1;
+    this.limitIndex = Number.POSITIVE_INFINITY;
+    this.onTime = 0;
+    this.onTimeCosts.length = 0;
+    this.climb = null;
+    this.climbFails = 0;
     this.samples.length = 0;
     this.calmWindows = 0;
     this.overCeiling = false;
@@ -179,7 +235,18 @@ export class ResolutionGovernor {
     this.samples.length = 0;
     this.calmWindows = 0;
     this.overCeiling = false;
+    this.onTime = 0;
+    this.onTimeCosts.length = 0;
+    this.climb = null;
     this.settling = SETTLE_FRAMES;
+  }
+
+  /** Windows on time to wait at the ratio in use before trying the step above whatever the prediction (`CLIMB_WINDOWS`). */
+  private climbWait(): number {
+    // On a step a try took, on time for a few windows: on to the next
+    if (this.climb === 'trying') return UP_TRIAL_WINDOWS + 1;
+    const held = this.index + 1 <= this.heldIndex;
+    return Math.min(CLIMB_WINDOWS_MAX, (held ? CLIMB_WINDOWS : CLIMB_WINDOWS_UNPROVEN) * 2 ** this.climbFails);
   }
 
   /**
@@ -232,6 +299,7 @@ export class ResolutionGovernor {
 
     if (cost > this.ceilingMs) {
       this.overCeiling = true;
+      this.onTime = 0;
       if (lone) {
         // Wait for the next window: over the ceiling too, it steps down
         this.calmWindows = 0;
@@ -252,11 +320,35 @@ export class ResolutionGovernor {
         // The step up just taken did not hold. Do not try it again until the scene is clearly lighter.
         this.block = { index: this.up.index, cost: this.up.cost * RETRY_BELOW };
       }
+      // How the view came down decides how soon it tries to go back up (CLIMB_WINDOWS)
+      const typical = this.onTimeCosts.length > 0 ? percentile(this.onTimeCosts, 0.5) : Number.NaN;
+      if (this.climb === 'trying') {
+        // A try at the step above that did not hold: wait twice as long before the next
+        this.climbFails += 1;
+      } else if (cost > LATE_MS || cost > typical * (1 + LIMIT_SPREAD)) {
+        // Knocked down, by frames that missed the display or by a jump in what they cost: what held is tried again soon
+        this.climbFails = 0;
+        this.limitIndex = Number.POSITIVE_INFINITY;
+      } else if (cost <= typical * (1 + LIMIT_SPREAD)) {
+        // Down by a hair from what the step typically costs: it was at its limit, is no longer known to fit, and no step
+        // above it will fit either
+        this.heldIndex = Math.min(this.heldIndex, next);
+        this.limitIndex = Math.min(this.limitIndex, this.index);
+        this.climbFails += 1;
+      }
       this.up = null;
       this.moveTo(next, cost);
       return;
     }
     this.overCeiling = false;
+    this.onTime += 1;
+    this.onTimeCosts.push(cost);
+    if (this.onTimeCosts.length > CLIMB_WINDOWS) this.onTimeCosts.shift();
+    // A step on time for as long as a try waits has held: the view can come back to it, and a try that took it is over
+    if (this.onTime >= CLIMB_WINDOWS) {
+      if (this.index > this.heldIndex) this.heldIndex = this.index;
+      this.climb = null;
+    }
     if (this.index >= this.steps.length - 1) return;
     const predicted = this.predict(cost, this.steps[this.index + 1]);
     const blocked = this.block !== null && this.block.index === this.index && cost >= this.block.cost;
@@ -267,9 +359,18 @@ export class ResolutionGovernor {
       if (this.calmWindows >= UP_HOLD_WINDOWS) {
         this.up = { index: this.index, cost, windowsAgo: 0 };
         this.moveTo(this.index + 1, cost);
+        return;
       }
     } else {
       this.calmWindows = 0;
+    }
+    // Below where the view started or has held: now and then, try the step above whatever the prediction, since on a
+    // GPU that clocks down a lower ratio reads no cheaper and no prediction can show the room above it (CLIMB_WINDOWS)
+    const home = Math.min(Math.max(this.startIndex, this.heldIndex), this.limitIndex);
+    if (this.index < home && this.onTime >= this.climbWait()) {
+      this.up = { index: this.index, cost, windowsAgo: 0 };
+      this.moveTo(this.index + 1, cost);
+      this.climb = 'trying';
     }
   }
 
