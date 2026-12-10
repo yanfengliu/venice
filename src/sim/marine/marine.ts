@@ -8277,21 +8277,22 @@ export class MarineSim {
           sp.mode = 1;
           sp.startLat = lat;
           sp.endLat = lat;
-          // Guard against outside-bend polyline normal kinks jumping > spec.maxSpeedMs * dtMove on one 0.1 s sub-step
-          if (sp.startDe.edge.pts.length > 4 && Math.abs(lat) > 0.1) {
-            const subCap = specFor(v.kind).maxSpeedMs * CONFIG.dtMove + 1e-4;
-            let px = sp.startX;
-            let py = sp.startY;
-            for (let k = 1; k <= CONFIG.moveSubsteps; k += 1) {
-              const f = k / CONFIG.moveSubsteps;
-              const pk = k === CONFIG.moveSubsteps ? { x: sp.endX, y: sp.endY } : this.net.sampleDirected(sp.startDe, sp.startProg + (sp.endProg - sp.startProg) * f, lat);
-              if (Math.hypot(pk.x - px, pk.y - py) > subCap) {
-                sp.mode = 3;
-                break;
-              }
-              px = pk.x;
-              py = pk.y;
+          // Guard against any sub-step longer than spec.maxSpeedMs * dtMove: an outside-bend polyline normal kink, or a
+          // start or end up to 5 cm off the lane line (accepted above), which the first or last sub-step would make up
+          // alone. So it checks straight edges and the centre line too: a gondola that entered a straight edge 2.6 cm
+          // off its lane made the gap up in one sub-step, at 2.21 m/s against its 2.05 (seed 7, 11:38:29).
+          const subCap = specFor(v.kind).maxSpeedMs * CONFIG.dtMove + 1e-4;
+          let px = sp.startX;
+          let py = sp.startY;
+          for (let k = 1; k <= CONFIG.moveSubsteps; k += 1) {
+            const f = k / CONFIG.moveSubsteps;
+            const pk = k === CONFIG.moveSubsteps ? { x: sp.endX, y: sp.endY } : this.net.sampleDirected(sp.startDe, sp.startProg + (sp.endProg - sp.startProg) * f, lat);
+            if (Math.hypot(pk.x - px, pk.y - py) > subCap) {
+              sp.mode = 3;
+              break;
             }
+            px = pk.x;
+            py = pk.y;
           }
         } else {
           sp.mode = 3;
