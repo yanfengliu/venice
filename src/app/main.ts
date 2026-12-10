@@ -13,6 +13,7 @@ import { buildStreetLife } from '../render/static/street-life.ts';
 import { buildStaticWorldStaged } from '../render/world.ts';
 import { formatClock } from '../shared/sun.ts';
 import { CONFIG } from '../sim/config.ts';
+import { isOnStreet } from '../sim/people/people.ts';
 import type { Sim } from '../sim/sim.ts';
 import { WARM_UP_S, coldSimAt, settleSim } from '../sim/start.ts';
 import type { MoseMode } from '../sim/water/tide.ts';
@@ -385,6 +386,8 @@ async function start(): Promise<void> {
       speedEnforcement: sim.marine.speedEnforcement,
       wakeEnergy: Math.round(sim.marine.totalWakeEnergy * 10) / 10,
       activePeople: sim.people.people.length,
+      // Out of doors and not aboard: the people the crowd layer is given to draw (see `isOnStreet`)
+      peopleOnStreet: sim.people.people.reduce((n, p) => n + (isOnStreet(p) ? 1 : 0), 0),
       vaporettoBoardings: sim.people.totalVaporettoBoardings,
       porterDeliveries: sim.people.totalPorterDeliveries,
       cityGdpEur: Math.round(sim.economy.totalCityGdpEur()),
