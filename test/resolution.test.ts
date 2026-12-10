@@ -410,7 +410,8 @@ describe('resolution governor with GPU timing', () => {
   it('climbs back after a slow stretch to where a fresh page holds, though a lower ratio reads no cheaper', () => {
     // 2026-12-10, the frame-rate gate: a macOS XProtect scan beside the page stepped the 5K window's view from 1.5 to 1
     // in each of three loads, and it stayed at 1. On a GPU that clocks down the frames read the same at 1 as at 1.5, so
-    // no prediction from 1 ever showed room to climb, and the view stayed soft for as long as the page was open.
+    // no prediction from 1 ever showed room to climb, and the view stayed soft for as long as the page was open. Outside
+    // the stretch, a lone window every 20 s, as such a GPU reads now and then (on the owner's M5, one window in 100 to 200).
     for (const [cssWidth, cssHeight, home] of [
       [1470, 956, 2],
       [2560, 1440, 1.5],
@@ -420,7 +421,7 @@ describe('resolution governor with GPU timing', () => {
           const from = 60 * SECOND;
           const to = from + seconds * SECOND;
           const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight });
-          const drawn = run(governor, (f) => (f >= from && f < to ? stretch : clockedDown), to + (seconds + 60) * SECOND, rng(81));
+          const drawn = run(governor, (f) => (f >= from && f < to ? stretch : lagging(f)), to + (seconds + 60) * SECOND, rng(81));
           const label = `${cssWidth}x${cssHeight}, ${seconds} s of ${kind}`;
           expect(drawn[from - 1], label).toBe(home);
           // The stretch stepped the view down, as it should
@@ -437,7 +438,8 @@ describe('resolution governor with GPU timing', () => {
 
   it('climbs to where a fresh page starts once a slow stretch it opened in has passed, trying that only every few minutes', () => {
     // A page that opens during a slow stretch never holds the step it starts at, which may be more than the GPU can draw
-    // at all, so that step is tried only after CLIMB_WINDOWS_UNPROVEN windows on time; once a try holds, the next follows
+    // at all, so that step is tried only after CLIMB_WINDOWS_UNPROVEN windows on time; once a try holds, the next follows.
+    // A lone window every 20 s after the stretch neither counts towards that wait nor starts it again.
     for (const [cssWidth, cssHeight, start] of [
       [1470, 956, 2],
       [2560, 1440, 1.5],
@@ -445,7 +447,7 @@ describe('resolution governor with GPU timing', () => {
       for (const [kind, stretch] of stretches) {
         for (const seconds of [10, 120]) {
           const to = seconds * SECOND;
-          const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight }), (f) => (f < to ? stretch : clockedDown), to + 10 * MINUTE, rng(91));
+          const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight }), (f) => (f < to ? stretch : lagging(f)), to + 10 * MINUTE, rng(91));
           const label = `${cssWidth}x${cssHeight}, opened in ${seconds} s of ${kind}`;
           const down = drawn.findIndex((r) => r < start);
           expect(down, label).toBeGreaterThan(0);
@@ -455,7 +457,7 @@ describe('resolution governor with GPU timing', () => {
           // And back where it started within that wait of the stretch's end, its steps one after another, and there it stays
           let lastAway = drawn.length - 1;
           while (lastAway >= 0 && drawn[lastAway] === start) lastAway -= 1;
-          expect(lastAway + 1, label).toBeLessThanOrEqual(to + (CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW) / 60 * SECOND + 20 * SECOND);
+          expect(lastAway + 1, label).toBeLessThanOrEqual(to + CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW + 20 * SECOND);
           expect(lastAway + 1 - first.at, label).toBeLessThanOrEqual(10 * SECOND);
         }
       }
@@ -505,17 +507,29 @@ describe('resolution governor with GPU timing', () => {
     const atLimit: FakeGpu = { fixed: 8.05, perPixel: 2.56, noise: 0.0326, heavyEvery: 4, heavyExtra: 0.38 };
     expect(worstCost(atLimit, 1.5)).toBeGreaterThan(CEILING);
     expect(worstCost(atLimit, 1.5)).toBeLessThan(CEILING * (1 + LIMIT_SPREAD));
-    for (const seed of [95, 96, 97]) {
-      const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth: 1530, cssHeight: 956 }), () => atLimit, 60 * MINUTE, rng(seed));
-      const label = `seed ${seed}`;
-      const first = drawn.indexOf(1.5);
-      expect(drawn.slice(first).reduce((top, r) => Math.max(top, r), 0), label).toBe(1.5);
-      expect(changes(drawn.slice(first)), label).toBeLessThanOrEqual(12);
-      // Every fall at the limit waits a few minutes before the step is tried again
-      for (let f = first + 1; f < drawn.length; f += 1) {
-        if (drawn[f] >= drawn[f - 1]) continue;
-        const back = drawn.indexOf(1.5, f);
-        if (back > 0) expect(back - f, `${label}, fall at ${(f / MINUTE).toFixed(1)} min`).toBeGreaterThanOrEqual(CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW);
+    expect(worstCost(atLimit, 1.75)).toBeGreaterThan(LATE_MS);
+    // On the 5K window the view starts at 1.5 and never goes above it. On a 1530x956 window it starts at 2: 1.75 is then
+    // a step towards a start that never held, tried once after a few minutes like any such (the test before this one),
+    // and once 1.5 has fallen at its limit nothing above it is tried again
+    for (const [cssWidth, cssHeight, start] of [
+      [2560, 1440, 1.5],
+      [1530, 956, 2],
+    ]) {
+      for (const seed of [95, 96, 97]) {
+        const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight }), () => atLimit, 60 * MINUTE, rng(seed));
+        const label = `${cssWidth}x${cssHeight}, seed ${seed}`;
+        expect(drawn[0], label).toBe(start);
+        const falls: number[] = [];
+        for (let f = 1; f < drawn.length; f += 1) if (drawn[f - 1] === 1.5 && drawn[f] < 1.5) falls.push(f);
+        expect(falls.length, label).toBeGreaterThan(0);
+        const above = (from: number): number => drawn.slice(from).reduce((top, r) => Math.max(top, r), 0);
+        expect(above(start === 1.5 ? 0 : falls[0]), label).toBe(1.5);
+        expect(changes(drawn.slice(drawn.indexOf(1.5))), label).toBeLessThanOrEqual(12);
+        // Every fall at the limit waits a few minutes before the step is tried again
+        for (const f of falls) {
+          const back = drawn.indexOf(1.5, f);
+          if (back > 0) expect(back - f, `${label}, fall at ${(f / MINUTE).toFixed(1)} min`).toBeGreaterThanOrEqual(CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW);
+        }
       }
     }
   });

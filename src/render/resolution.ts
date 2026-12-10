@@ -77,6 +77,8 @@ export const LATE_MS = 16.2;
  * says: 25 (about 10 s) when that step has held, 450 (about 3 minutes) when it has not, twice as many after each try
  * that stepped back down, and never more than 1600 (about 11 minutes). A try whose step is on time for three windows is
  * followed at once by a try at the next, up to where the view can return to: one wait for the way back, not one a step.
+ * A lone window (`LATE_MS`) neither counts towards these windows nor starts them again: on the owner's M5 one window in
+ * 100 to 200 at peak load was lone, and a wait of 450 windows with none of them between would have lasted an hour.
  *
  * On a GPU that clocks down while lightly loaded, a lower ratio reads no cheaper than a higher one (see `LATE_MS`): on
  * the owner's M5 (2026-12-10) the slowest tenth of a window read 11 to 14 ms at every ratio from 1 to 2, on the 5K
@@ -150,7 +152,7 @@ export class ResolutionGovernor {
   private heldIndex = -1;
   /** The lowest step that fell at its limit since the view was last knocked down (`LIMIT_SPREAD`): no try goes above it. */
   private limitIndex = Number.POSITIVE_INFINITY;
-  /** Windows on time in a row at the ratio in use, since it was taken or since a window there was over the ceiling. */
+  /** Windows on time in a row at the ratio in use, since it was taken or since a window there that was not lone was over the ceiling. */
   private onTime = 0;
   /** What the last windows on time at the ratio in use cost, `CLIMB_WINDOWS` at most. */
   private readonly onTimeCosts: number[] = [];
@@ -299,12 +301,14 @@ export class ResolutionGovernor {
 
     if (cost > this.ceilingMs) {
       this.overCeiling = true;
-      this.onTime = 0;
       if (lone) {
-        // Wait for the next window: over the ceiling too, it steps down
+        // Wait for the next window: over the ceiling too, it steps down. Nor does it break a run of windows on time
+        // (CLIMB_WINDOWS): on the owner's M5 about one window in a hundred is lone, and a try that waits for 450
+        // windows on time with none of them between would wait an hour, and a doubled wait for good
         this.calmWindows = 0;
         return;
       }
+      this.onTime = 0;
       // Too slow: go straight to the highest step predicted to fit. If the prediction was too hopeful,
       // the next window steps down again.
       let next = this.index;
