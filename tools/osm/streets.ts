@@ -4,6 +4,7 @@
 import { bridgeArchOffset, closestOnSegment, dist, pointInFlatRing, polylineLength, project, round1, simplify, type Vec2 } from '../../src/shared/geo.ts';
 import type { BridgeData, BridgeStyle, BuildingData, Land, Portal, StreetEdge, StreetKind, Streets } from '../../src/shared/layout.ts';
 import { elevationAt, sestiereAt } from '../../src/shared/sestieri.ts';
+import { footprintDepth } from './lib/footprint-depth.ts';
 import type { OsmData, OsmWay } from './lib/osm.ts';
 import { flat } from './land.ts';
 
@@ -1184,44 +1185,9 @@ export function buildStreets(
     }
     return false;
   };
-  // How deep a point lies inside a building: its distance to the nearest ring (outer or courtyard) of the footprint
-  // that contains it, 0 outside every footprint. Footprints are found through a 20 m grid.
-  const BLDG_CELL = 20;
-  const bldgGridEarly = new Map<string, number[]>();
-  for (let i = 0; i < bldgBoxesEarly.length; i += 1) {
-    const b = bldgBoxesEarly[i];
-    for (let gx = Math.floor(b.minX / BLDG_CELL); gx <= Math.floor(b.maxX / BLDG_CELL); gx += 1) {
-      for (let gy = Math.floor(b.minY / BLDG_CELL); gy <= Math.floor(b.maxY / BLDG_CELL); gy += 1) {
-        const k = `${gx},${gy}`;
-        let list = bldgGridEarly.get(k);
-        if (!list) bldgGridEarly.set(k, (list = []));
-        list.push(i);
-      }
-    }
-  }
-  const ringDistance = (x: number, y: number, ring: readonly number[]): number => {
-    let best = Infinity;
-    for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
-      const ax = ring[j];
-      const ay = ring[j + 1];
-      const dx = ring[i] - ax;
-      const dy = ring[i + 1] - ay;
-      const l2 = dx * dx + dy * dy;
-      const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
-      best = Math.min(best, Math.hypot(x - (ax + dx * t), y - (ay + dy * t)));
-    }
-    return best;
-  };
-  const bldgDepthAt = (x: number, y: number): number => {
-    for (const i of bldgGridEarly.get(`${Math.floor(x / BLDG_CELL)},${Math.floor(y / BLDG_CELL)}`) ?? []) {
-      const b = bldgBoxesEarly[i];
-      if (!inPolyBox(x, y, b)) continue;
-      let d = ringDistance(x, y, b.outer);
-      for (const h of b.holes) d = Math.min(d, ringDistance(x, y, h));
-      return d;
-    }
-    return 0;
-  };
+  // How deep a point lies inside the drawn buildings: the deepest of every footprint that contains it, 0 outside them all
+  // (`lib/footprint-depth.ts`, which the test of how far walkable streets run inside buildings uses too).
+  const bldgDepthAt = footprintDepth(buildings);
   const bGeoms = rawBridges.map((br) => {
     const dx = br.x1 - br.x0;
     const dy = br.y1 - br.y0;
