@@ -82,10 +82,10 @@ Airport's method: a study script in `tools/studies/` measures, from the app's ow
   - **Clusters.** Four clusters met the touched set, written from the diff before the results were seen. An independent reviewer read the raw snapshots and an instrumented run that only logs, and ruled that none is a deadlock the fixes created.
   - **Rejected.** Queue priority at the junction, inner stop lines, and local gondola tours (design document, section 8).
   - **Mutation proof.** The rio-mouth test in `test/marine.test.ts` fails with only the San Zaccaria change applied.
-- [x] R1 review, rounds 0, 1 and 2 (`reviews/`).
+- [x] R1 review, rounds 0 to 3 (`reviews/`).
   - **F0 (round 0).** The bridge join's links through buildings. Accepted in part; repaired, then held back to R2 (see Scope).
   - **F1 (round 1).** The depth measure took the first of overlapping footprints. Accepted and fixed, with a unit test.
-  - **F2 (round 2, the resolution governor's fix).** A lone window just over the ceiling, read as the first window after a step up, still taught the governor a wrong share of the cost that follows the pixels, and the view stayed a step soft. Accepted and repaired (`6df34ce`), with a test.
+  - **F2 (round 2, the resolution governor's fix).** A lone window just over the ceiling, read as the first window after a step up, still taught the governor a wrong share of the cost that follows the pixels, and the view stayed a step soft. Accepted and repaired (`6df34ce`), with a test; round 3 checked the repair and approved it.
   - **F3 (round 2).** Minor: after a resize that keeps the ratio, up to 2 of the first window's 24 frames can be timer results from the old size. Noted, not repaired.
   - **What R1 keeps.** The measure (`tools/osm/lib/footprint-depth.ts`) and the ratchet in `test/walk-net.test.ts`. Red proof: one more link through a building fails it.
   - **The sweep's crowd check** (`tools/visual/sweep.mjs`).
