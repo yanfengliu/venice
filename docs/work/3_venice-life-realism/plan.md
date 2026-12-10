@@ -59,8 +59,8 @@ Airport's method: a study script in `tools/studies/` measures, from the app's ow
 ## Acceptance criteria
 
 - [x] **R1 crowds.** `test/crowd.test.ts` and the height check in `test/people-layer-view.test.ts` pass, and each fails under its mutation (list in Implementation steps). The crowd study at seed 7, 11:30 shows no two standing people within 0.35 m at any second of ten minutes, no turn faster than 270° a second and no step over 0.20 m. On the final tree: 0 such pairs in 601 checks, the fastest turn exactly 270° a second (the cap) and the longest step 0.189 m.
-- [ ] **R1 bridges and water.** The helpers' tests pass on the merged tree and fail under their mutations; captures show no bridge ending in mid-air or water.
-- [ ] **Each milestone.** `npm run typecheck`, `npm test`, `npm run build`, `npm run audit` and `npm run visual` pass on the merged tree (the timing gates as Work Unit 2 leaves them); captures and close-ups inspected at full resolution; bounded independent review recorded under `reviews/`.
+- [x] **R1 bridges and water.** The helpers' tests pass on the merged tree and fail under their mutations; captures show no bridge ending in mid-air or water. On R1's final tree, each mutation applied alone in a scratch worktree: main's data fails all three bridge tests in `test/walk-net.test.ts` (204 landings not joined to their bank, the Rialto's far landing reaching 3 nodes, 5 classic walks over their bound); main's three-constituent tide fails all three tide checks in `test/tide.test.ts` (all 126 official extremes missed, a spring high water of 0.957 m against at most 0.80 m, and a clear year reaching 0.957 m against the lowest street's 0.82 m); main's speed-only wake law and its renderer fail four of the six tests in `test/wake.test.ts` (wakes behind gondolas, 0.369 behind a vaporetto at the Grand Canal limit against a ripple's 0.1, and a drawn wake behind a gondola), while its two guards pass. In the sweep's captures and the close-ups every bridge in view stands on its quays at both ends, the Rialto, Accademia, Paglia, Scalzi and Costituzione among them.
+- [ ] **Each milestone.** `npm run typecheck`, `npm test`, `npm run build`, `npm run audit` and `npm run visual` pass on the merged tree (the timing gates as Work Unit 2 leaves them); captures and close-ups inspected at full resolution; bounded independent review recorded under `reviews/`. R1 met it on its final tree: typecheck, build and audit pass, `npm test` passes (31 files, 299 tests), `npm run visual` waits on a run with nothing else on the GPU (see Implementation steps, Frame rates), and review rounds 0 and 1 are under `reviews/`.
 - [x] **Records.** Each owner-visible defect class in `docs/learning/defect-register.md` with its test; the design document describes standing places, lanes in the simulation and per-person traits (section 7) and, for R1's boat rules, how boat traffic is kept moving (section 8).
 
 ## Implementation steps
@@ -90,9 +90,26 @@ Airport's method: a study script in `tools/studies/` measures, from the app's ow
     - The old floor of 1,200 people on foot at 13:30 counted people drawn in the street while they were indoors, 1,694 in all.
     - With them indoors, 1,085 remain. So the crowd layer must now account for exactly the simulation's count of people out of doors (`peopleOnStreet` in the page's state), and the floor is 900.
 - [ ] Owner's question, not blocking: the tide's mean sea level is the 1999-2008 mean (+0.26 m); the 2023 tables' +0.33 m would also be defensible and would flood the Piazza on some clear spring days.
-- [ ] R1 pinned results re-derived, gates, captures, review; merge after Work Unit 2.
+- [ ] R1 pinned results re-derived, gates, captures, review; merged after Work Unit 2.
+  - **Pins.** `test/startup-equivalence.test.ts` and `test/people-layer-equivalence.test.ts` are re-derived on R1's data by their documented procedures.
+  - **Frame rates.** No run on R1's tree has passed yet, and none ran with the GPU to itself.
+    - The first sweep on the final tree ran while other sessions loaded the machine (0.93 per core) and missed its frame rates in 46 places, with no crowd-count error.
+    - The run on the tree with the new cargo boat waited for a low load, then ran beside another session's headless render, which started in the same second. Every peak-load view held 60 fps, but each settled at 1 pixel per CSS pixel. On the 1470×956 window it then needed 6.2 to 11.1 ms of GPU a frame, about what Work Unit 2's final run needed at ratio 2, four times the pixels.
+    - The rerun waits until no other browser is running and no process is busy, and logs anything that starts beside it.
+  - **Close-ups.** `tools/visual/closeups.mjs` hid the HUD before clicking pause, so the click waited 30 s on a hidden button and its failure was swallowed: the city ran on, and the gondola sailed out of its shot. It now pauses first and fails if the city still moves.
+- [x] The owner's report during R1's landing, of the cargo boat in the people-and-porter close-up: "That boat is ugly".
+  - **The defect.** `makeCargoBarge` (`tools/models/original/vessels.ts`) built the boat as a box: one width for 12 of its 14.4 m, a bow that 5 % of its length behind the stem was still 86 % as wide as amidships, a sheer that rose 0.16 m, a white wheelhouse box and four bare blocks for cargo. No test measured a boat model's form, only its bounds, deck and draft.
+  - **The fix.** A mototopo, the motor cargo boat of Venice's deliveries: a flared hull rising to a raked, pointed bow, bulwarks, tyre fenders, a helm under a canvas canopy, a crane with its jib stowed, and a load of cartons, bottled water, kegs and crates on pallets (1,688 triangles, 34.8 KiB).
+  - **The test.** `test/vessel-form.test.ts` cuts every shipped vessel model across at 97 stations (`test/helpers/vessel-form.ts`) and holds its bow fineness and sheer to the boat it stands for, and fails if a vessel ships without a pinned form. The old model fails it (bow 0.86 against at most 0.40); the new one has 0.32 and a 0.67 m sheer.
+  - **Tools.** `tools/models/build-models.ts` takes `VENICE_MAKER_ROOT` for a worktree with no 3d-maker checkout beside it; a rebuild from that root reproduced every committed model byte for byte before the change. `tools/visual/closeups.mjs` adds close-up 14, a cargo boat over its bow quarter, and its clear-sight check now looks along the camera's own line (it looked along the line's east-west mirror, at the asked distance rather than the 35 m the camera keeps to at least). The fix is `fb5b795`.
 - [ ] R2, R3, R4, each from its study.
 
 ## Outcome
 
-Pending.
+- **R1, crowds, bridges and water** (not yet merged: the frame-rate gate is pending).
+  - At the app's opening (seed 7, 11:30): 0 standing pairs within 0.35 m in 601 checks (437 before); the fastest turn 270° a second (1,800° before); the longest step 0.189 m. Each person walks at their own pace and height, nobody indoors is drawn, campi draw by their appeal, and porters go home at night.
+  - Every bridge landing is joined to its bank. 60 of 492 bridge edges stay dead ends, each with its reason, where 259 of 482 led into small pieces before; eight classic walks stay within 1.6 times the straight line.
+  - The tide follows Venice's eight harmonic constituents: the 126 official extremes of 25 September to 28 October 2023 within 0.75 cm and 3 minutes, and no clear day floods the street (18 of 30 did). Wakes follow the hull's Froude number.
+  - The 24-hour marine test's three days peak at 151, 144 and 149 s. 15 of 44 held-out days still lock up somewhere, as on `main`: R2 takes that first, with the bridge join's building repair and gondola rowing speed held back from R1.
+  - The cargo boat the owner called ugly is a Venetian mototopo, and every boat model's hull is held to the boat it stands for.
+- **R2, R3, R4:** pending.
