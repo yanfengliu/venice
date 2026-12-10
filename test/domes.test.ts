@@ -14,6 +14,7 @@ import { pointInFlatRing } from '../src/shared/geo.ts';
 import type { BuildingData } from '../src/shared/layout.ts';
 import { elevationAt } from '../src/shared/sestieri.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
+import { asEmitted } from './helpers/emitted.ts';
 
 /** Churches the map marks a cupola on. A refreshed extract that adds one is a reason to look at it, then add it here. */
 const MAPPED = [
@@ -60,7 +61,7 @@ const centroid = (poly: readonly number[]): [number, number] => {
 function leadVertices(b: BuildingData): [number, number, number][] {
   const world = buildBuildings([b]);
   const mesh = world.group.getObjectByName('venice-domes') as THREE.Mesh | undefined;
-  const pos = mesh?.geometry.getAttribute('position');
+  const pos = mesh ? asEmitted(mesh.geometry).getAttribute('position') : undefined;
   const [cx, cy] = centroid(b.poly);
   const wallTop = elevationAt(cx, cy) + b.h;
   const out: [number, number, number][] = [];

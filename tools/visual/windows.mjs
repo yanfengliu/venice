@@ -27,6 +27,11 @@ export function minRatioFor(width, height) {
   return atLeastAsLarge.length ? Math.max(...atLeastAsLarge.map((w) => w.minRatio)) : Math.min(...WINDOWS.map((w) => w.minRatio));
 }
 
-/** One-minute load average per core. Above BUSY the machine is doing other work and every timing is inflated. */
+/**
+ * Load average per core, the larger of the last minute's and the last five minutes'. Above BUSY the machine is
+ * doing other work, or was until a few minutes ago, and every timing is inflated: a fanless machine (the owner's
+ * MacBook Air) stays hot and slow for minutes after heavy work. On 2026-12-09 the frame-rate sweep run straight
+ * after the five-minute test suite read GPU times 10 to 50 % above a run a few minutes later.
+ */
 export const BUSY = 0.5;
-export const loadPerCore = () => loadavg()[0] / availableParallelism();
+export const loadPerCore = () => Math.max(loadavg()[0], loadavg()[1]) / availableParallelism();

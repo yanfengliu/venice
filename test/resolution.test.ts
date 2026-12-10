@@ -3,7 +3,7 @@
 // follow the scene when the scene's cost changes.
 
 import { describe, expect, it } from 'vitest';
-import { GOVERNOR_WINDOW, RATIO_STEPS, ResolutionGovernor, ratioSteps } from '../src/render/resolution.ts';
+import { CPU_STALL_MS, GOVERNOR_WINDOW, RATIO_STEPS, ResolutionGovernor, SETTLE_FRAMES, ratioSteps } from '../src/render/resolution.ts';
 
 const CEILING = 14.5;
 const HEADROOM = 12;
@@ -32,21 +32,35 @@ const worstCost = (gpu: FakeGpu, ratio: number): number => (gpu.fixed + gpu.perP
 
 /**
  * Runs the governor against a GPU for `frames` frames, with results arriving `latency` frames late, as timer
- * queries do. Returns the ratio drawn at on each frame.
+ * queries do, and the first frames after each change of ratio costing `resize` more. `cpuAt` gives each frame's
+ * CPU time (2 ms if omitted). Returns the ratio drawn at on each frame.
  */
-function run(governor: ResolutionGovernor, gpuAt: (frame: number) => FakeGpu, frames: number, random: () => number, latency = 4): number[] {
+function run(
+  governor: ResolutionGovernor,
+  gpuAt: (frame: number) => FakeGpu,
+  frames: number,
+  random: () => number,
+  latency = 4,
+  resize: readonly number[] = [],
+  cpuAt: (frame: number) => number = () => 2,
+): number[] {
   const drawn: number[] = [];
-  const inFlight: { ms: number; ratio: number }[] = [];
+  const inFlight: { ms: number; ratio: number; cpu: number }[] = [];
   let ratio = governor.ratio;
+  // Frames drawn since the ratio last changed (the view's first frames count as after a change)
+  let sinceChange = 0;
   for (let f = 0; f < frames; f += 1) {
     const gpu = gpuAt(f);
+    if (f > 0 && ratio !== drawn[f - 1]) sinceChange = 0;
     drawn.push(ratio);
     const jitter = 1 + (random() * 2 - 1) * gpu.noise;
     const heavy = gpu.heavyEvery > 0 && f % gpu.heavyEvery === 0 ? gpu.heavyExtra : 0;
-    inFlight.push({ ms: (gpu.fixed + gpu.perPixel * ratio * ratio) * jitter + heavy, ratio });
+    const resizing = resize[sinceChange] ?? 0;
+    sinceChange += 1;
+    inFlight.push({ ms: (gpu.fixed + gpu.perPixel * ratio * ratio) * jitter + heavy + resizing, ratio, cpu: cpuAt(f) });
     if (inFlight.length > latency) {
       const done = inFlight.shift()!;
-      ratio = governor.frame(done.ms, done.ratio);
+      ratio = governor.frame(done.ms, done.ratio, done.cpu);
     }
   }
   return drawn;
@@ -213,10 +227,81 @@ describe('resolution governor with GPU timing', () => {
     // A flood of terrible timings, but for another ratio: nothing to do with what is drawn now
     for (let i = 0; i < 500; i += 1) expect(governor.frame(80, 1.5)).toBe(2);
     for (let i = 0; i < 500; i += 1) expect(governor.frame(Number.NaN, 2)).toBe(2);
-    // The same timings for the ratio in use do count
+    // The same timings for the ratio in use do count, once the view's first frames have passed
     let ratio = 2;
-    for (let i = 0; i < GOVERNOR_WINDOW; i += 1) ratio = governor.frame(80, 2);
+    for (let i = 0; i < SETTLE_FRAMES + GOVERNOR_WINDOW - 1; i += 1) ratio = governor.frame(80, 2);
+    expect(ratio).toBe(2);
+    ratio = governor.frame(80, 2);
     expect(ratio).toBe(1);
+  });
+
+  it('judges a new ratio by the frames after the resize, not by the resize', () => {
+    // On the owner's GPU the first frames at a new ratio pay for resizing the canvas and every target: over
+    // San Marco 20.6, 17.3, 14.9 and 16.8 ms before settling at 9.7 (11.7 on the frames that refresh the
+    // mirror). Judged with them, the step to 1.25 that fits was taken for one that failed and barred.
+    const RESIZE = [11, 7.6, 5.2, 7.1];
+    const sanMarco: FakeGpu = { fixed: 2, perPixel: 6.1, noise: 0.01, heavyEvery: 4, heavyExtra: 2 };
+    expect(worstCost(sanMarco, 1.25)).toBeLessThan(CEILING);
+    expect(worstCost(sanMarco, 1.5)).toBeGreaterThan(CEILING);
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    const drawn = run(governor, () => sanMarco, 3000, rng(5), 4, RESIZE);
+    expect(drawn[drawn.length - 1]).toBe(1.25);
+    expect(drawn.slice(300).every((r) => r === 1.25), 'never softer than what fits once settled').toBe(true);
+
+    // And across every kind of scene, the resize changes nothing about where the governor settles
+    const random = rng(17);
+    for (let k = 0; k < 200; k += 1) {
+      const gpu: FakeGpu = {
+        fixed: random() * 9,
+        perPixel: 0.4 + random() * 9,
+        noise: random() * 0.04,
+        heavyEvery: random() < 0.5 ? 4 : 0,
+        heavyExtra: random() * 2.5,
+      };
+      const cssWidth = 1470 + Math.floor(random() * 1100);
+      const seed = Math.floor(random() * 1e9);
+      const calm = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight: 956 }), () => gpu, 6000, rng(seed));
+      const resized = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight: 956 }), () => gpu, 6000, rng(seed), 4, RESIZE);
+      const label = `scene ${k}: fixed ${gpu.fixed.toFixed(2)} per-pixel ${gpu.perPixel.toFixed(2)}`;
+      expect(resized[resized.length - 1], label).toBe(calm[calm.length - 1]);
+      expect(reversals(resized), label).toBeLessThanOrEqual(2);
+      expect(reversals(resized.slice(1000)), label).toBe(0);
+    }
+  });
+
+  // San Marco at 60x on a 2560x1440 window at DPR 2: 11.5 ms at 1.25, 14.8 at 1.5, which does not fit
+  const sanMarcoFast = steady(4, 4.8);
+  /** The same scene with every frame's GPU time doubled, from frame `from` for `frames` frames. */
+  const doubled =
+    (from: number, frames: number) =>
+    (f: number): FakeGpu =>
+      f >= from && f < from + frames ? { ...sanMarcoFast, fixed: 8, perPixel: 9.6 } : sanMarcoFast;
+
+  it('does not take a stall on the CPU for the cost of the picture', () => {
+    // A second of 100 ms frames, as a deoptimised crowd update gave over San Marco at 60x (2026-12-09): the GPU,
+    // idle while it waited, clocks down and each of those frames costs it twice its usual time
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    const stalled = (f: number): boolean => f >= 2000 && f < 2010;
+    const drawn = run(governor, doubled(2000, 10), 4000, rng(8), 4, [], (f) => (stalled(f) ? 100 : 2));
+    expect(drawn[1999]).toBe(1.25);
+    expect(drawn.slice(1999).every((r) => r === 1.25)).toBe(true);
+    // The same frames with an ordinary CPU time are judged: that is what makes this test bite
+    const judged = run(new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 }), doubled(2000, 10), 4000, rng(8));
+    expect(Math.min(...judged.slice(2000, 2200))).toBe(1);
+    expect(100).toBeGreaterThan(CPU_STALL_MS);
+  });
+
+  it('comes back after a spike it cannot explain, instead of learning that all of the cost follows the pixels', () => {
+    // Ten frames at twice the cost with nothing to show why (another program on the GPU, say). Stepping down
+    // for them is fair; staying down once they have passed is not.
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    const drawn = run(governor, doubled(2000, 10), 4000, rng(9));
+    expect(drawn[1999]).toBe(1.25);
+    expect(Math.min(...drawn.slice(2000, 2200))).toBe(1);
+    const back = drawn.findIndex((r, f) => f > 2010 && r === 1.25 && drawn[f - 1] === 1);
+    expect(back).toBeGreaterThan(2010);
+    expect(back).toBeLessThanOrEqual(2010 + 360);
+    expect(drawn.slice(back).every((r) => r === 1.25)).toBe(true);
   });
 
   it('judges by the slow frames, so a refresh every fourth frame has to fit too', () => {

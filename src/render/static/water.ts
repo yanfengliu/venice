@@ -10,6 +10,7 @@
 
 import * as THREE from 'three';
 import type { TideSim } from '../../sim/water/tide.ts';
+import { compileAhead, withoutObjects } from '../compile.ts';
 
 export const MAX_WAKES = 84;
 
@@ -75,8 +76,17 @@ export interface WaterLayer {
   ): { calls: number; triangles: number };
   /** Draw this frame's wakes into the wake map the water samples. Call before the main scene render. */
   renderWakes(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): { calls: number; triangles: number };
-  /** Starts compiling the wake pass's program and resolves when it is ready. Draws nothing. */
-  compileAsync(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): Promise<void>;
+  /**
+   * Starts compiling the programs of the water's own passes, the wake map's and those `scene` is mirrored
+   * with, and resolves when they are ready. Draws nothing. `hiddenObjects` is what renderReflection will be
+   * told to hide: the mirror never draws it, so nothing is compiled for it.
+   */
+  compileAsync(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    hiddenObjects?: readonly THREE.Object3D[],
+  ): Promise<void>;
   resize(width: number, height: number): void;
   dispose(): void;
 }
@@ -469,11 +479,9 @@ export function createWaterLayer(): WaterLayer {
   const lookAtPos = new THREE.Vector3();
   const camUp = new THREE.Vector3();
   const mirrorTarget = new THREE.Vector3();
-  const planeNormal = new THREE.Vector3(0, 1, 0);
-  const planePoint = new THREE.Vector3();
-  const mirrorPlane = new THREE.Plane();
-  const clipPlane = new THREE.Vector4();
-  const clipQ = new THREE.Vector4();
+  // Cuts what is under the water out of its mirror (see renderReflection); set to the waterline before each use
+  const waterline = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  const waterlinePlanes = [waterline];
   const prevClearColor = new THREE.Color();
   const drawingSize = new THREE.Vector2();
   const savedVis: boolean[] = [];
@@ -581,12 +589,23 @@ export function createWaterLayer(): WaterLayer {
     resize(width, height): void {
       syncTargetSize(width, height);
     },
-    compileAsync(renderer, camera): Promise<void> {
+    compileAsync(renderer, scene, camera, hiddenObjects = []): Promise<void> {
       const prevRT = renderer.getRenderTarget();
-      renderer.setRenderTarget(wakeRT);
-      const wait = renderer.compileAsync(wakeScene, camera);
-      renderer.setRenderTarget(prevRT);
-      return wait.then(() => undefined);
+      const prevClipping = renderer.clippingPlanes;
+      return compileAhead(renderer, () => {
+        try {
+          renderer.setRenderTarget(wakeRT);
+          renderer.compile(wakeScene, camera);
+          // The mirror draws the scene with the waterline plane, which gives its materials programs of their
+          // own, and without the water and what renderReflection is told to hide, which it does not draw
+          renderer.setRenderTarget(reflectionRT);
+          renderer.clippingPlanes = waterlinePlanes;
+          withoutObjects([mesh, ...hiddenObjects], () => renderer.compile(scene, camera));
+        } finally {
+          renderer.clippingPlanes = prevClipping;
+          renderer.setRenderTarget(prevRT);
+        }
+      });
     },
     renderWakes(renderer, camera): { calls: number; triangles: number } {
       renderer.getDrawingBufferSize(drawingSize);
@@ -668,7 +687,7 @@ export function createWaterLayer(): WaterLayer {
       mirrorCamera.updateMatrixWorld(true);
       mirrorCamera.projectionMatrix.copy(camera.projectionMatrix);
 
-      // Projective UV matrix (before oblique near-plane clip modification)
+      // Projective UV matrix
       textureMatrix.set(
         0.5, 0.0, 0.0, 0.5,
         0.0, 0.5, 0.0, 0.5,
@@ -678,24 +697,12 @@ export function createWaterLayer(): WaterLayer {
       textureMatrix.multiply(mirrorCamera.projectionMatrix);
       textureMatrix.multiply(mirrorCamera.matrixWorldInverse);
 
-      // Oblique near-plane clipping at y = waterY - 0.04 (Lengyel): prevents submerged quays & hulls bleeding into reflections
-      mirrorPlane.setFromNormalAndCoplanarPoint(planeNormal, planePoint.set(0, waterY - 0.04, 0));
-      mirrorPlane.applyMatrix4(mirrorCamera.matrixWorldInverse);
-      clipPlane.set(mirrorPlane.normal.x, mirrorPlane.normal.y, mirrorPlane.normal.z, mirrorPlane.constant);
-
-      const pm = mirrorCamera.projectionMatrix.elements;
-      clipQ.x = (Math.sign(clipPlane.x) + pm[8]) / pm[0];
-      clipQ.y = (Math.sign(clipPlane.y) + pm[9]) / pm[5];
-      clipQ.z = -1.0;
-      clipQ.w = (1.0 + pm[10]) / pm[14];
-      const denom = clipPlane.dot(clipQ);
-      if (Math.abs(denom) > 1e-6) {
-        clipPlane.multiplyScalar(2.0 / denom);
-        pm[2] = clipPlane.x;
-        pm[6] = clipPlane.y;
-        pm[10] = clipPlane.z + 1.0;
-        pm[14] = clipPlane.w;
-      }
+      // Nothing under the water may show in its mirror: submerged quay walls, piles and hulls stand between
+      // the mirror camera, under the water, and what it mirrors. A clipping plane just under the waterline
+      // drops them pixel by pixel. An oblique near plane in the projection did the same, but it had the GPU
+      // clip every quay wall and pile that crosses the waterline, 2 to 2.4 ms of every frame while the camera
+      // moved over the whole city; the plane costs one test per pixel of this small target.
+      waterline.constant = -(waterY - 0.04);
 
       const prevWaterVis = mesh.visible;
       mesh.visible = false;
@@ -723,7 +730,10 @@ export function createWaterLayer(): WaterLayer {
       renderer.setClearColor(0x000000, 0);
       renderer.state.buffers.depth.setMask(true);
       renderer.state.buffers.stencil.setMask(0xff);
+      const prevClipping = renderer.clippingPlanes;
+      renderer.clippingPlanes = waterlinePlanes;
       renderer.render(scene, mirrorCamera);
+      renderer.clippingPlanes = prevClipping;
       const calls = renderer.info.render.calls;
       const triangles = renderer.info.render.triangles;
 

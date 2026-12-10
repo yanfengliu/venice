@@ -160,6 +160,10 @@ try {
     // frame rate, so each measurement also has to keep that ratio at or above the window's floor: a frame
     // rate bought with a blurred picture does not pass.
     const LIMITS = { still: 55, orbit: 55, fast: 30 };
+    // A settled view must not stall either: no frame of a measurement may take longer than three display frames.
+    // Over four sweeps, 95 of 96 measurements held their longest frame to 18-19 ms. A deoptimised crowd update held
+    // San Marco at 60x at 117 ms for a second (2026-12-09), which the frame rate alone (55 fps) let through.
+    const LONGEST_FRAME_MS = 50;
     // People on foot are posed and drawn only where the camera can see them, so the load a view carries is
     // judged twice: the crowd the layer accounted for (drawn, or left out as outside the view) must be the
     // whole peak crowd, and each view must really show its share of it (about half of what it shows at 13:30)
@@ -267,7 +271,8 @@ try {
             measured.rendered.vessels >= 75 &&
             measured.vesselsUnderway >= 35;
           const sharpOk = measured.minRatio >= win.minRatio;
-          const pass = fps >= LIMITS[mode] && workloadOk && sharpOk;
+          const smooth = measured.longest <= LONGEST_FRAME_MS;
+          const pass = fps >= LIMITS[mode] && workloadOk && sharpOk && smooth;
           perf.push({
             window: win.name,
             size: [win.width, win.height],
@@ -292,6 +297,7 @@ try {
           );
           if (fps < LIMITS[mode]) errors.push(`slow: ${win.name} ${id} ${mode} drew ${fps} fps (< ${LIMITS[mode]})`);
           if (!sharpOk) errors.push(`soft: ${win.name} ${id} ${mode} dropped the 3D view to ${measured.minRatio} pixels per CSS pixel (< ${win.minRatio})`);
+          if (!smooth) errors.push(`stall: ${win.name} ${id} ${mode} held a frame for ${Math.round(measured.longest)} ms (> ${LONGEST_FRAME_MS})`);
           if (!workloadOk) {
             errors.push(
               `perf workload dropped at ${win.name} ${id} ${mode}: people=${measured.activePeople} (on foot=${onFoot(measured.rendered)}, drawn=${measured.rendered.people}, floor ${MIN_DRAWN[id]}), underway=${measured.vesselsUnderway} (drawn=${measured.rendered.vessels})`,

@@ -25,11 +25,109 @@ function byteOf(c: number): number {
   return b >= 255 ? 255 : b > 0 ? b | 0 : 0;
 }
 
+/** The builder's vertices, three to a triangle in the order they were emitted. */
+export interface VertexStream {
+  count: number;
+  pos: Float32Array;
+  uv: Float32Array;
+  nor: Int8Array;
+  col: Uint8Array;
+}
+
+/** A vertex stream drawn from its distinct vertices: `index` names one of them for each emitted vertex. */
+export interface WeldedStream extends VertexStream {
+  index: Uint16Array | Uint32Array;
+}
+
+/**
+ * Gives every set of bitwise-identical vertices one shared index, keeping each triangle and their order.
+ *
+ * The static city is emitted three vertices to a triangle, so the GPU shaded every corner shared by two
+ * triangles twice or more, in the main view, the water's mirror and the sun's shadow alike. Drawn through
+ * an index from its distinct vertices (49 % of the city's 4.5 million), the frame cost 1.5 to 2.6 ms less
+ * at 2560x1440 and pixel ratio 1.25 on the owner's GPU, the most while the camera moves. Only vertices equal
+ * in every stored bit are shared, so the expanded index gives back the emitted stream exactly and the GPU
+ * draws the same triangles from the same values (test/weld.test.ts).
+ */
+export function weldVertices(stream: VertexStream): WeldedStream {
+  const n = stream.count;
+  // Compare and hash the stored bits, not the values, so -0 and 0 stay apart and nothing is rounded
+  const posBits = new Uint32Array(stream.pos.buffer, stream.pos.byteOffset, n * 3);
+  const uvBits = new Uint32Array(stream.uv.buffer, stream.uv.byteOffset, n * 2);
+  const norBits = new Uint32Array(stream.nor.buffer, stream.nor.byteOffset, n);
+  const colBits = new Uint32Array(stream.col.buffer, stream.col.byteOffset, n);
+  let size = 16;
+  while (size < n * 2) size *= 2;
+  const mask = size - 1;
+  // Open addressing: each slot holds a distinct vertex's number, or -1
+  const slots = new Int32Array(size).fill(-1);
+  const firstOf = new Int32Array(n);
+  const index = new Uint32Array(n);
+  let distinct = 0;
+  for (let i = 0; i < n; i += 1) {
+    const p = i * 3;
+    const x = posBits[p];
+    const y = posBits[p + 1];
+    const z = posBits[p + 2];
+    const normal = norBits[i];
+    let h = Math.imul(x ^ 0x9e3779b9, 0xcc9e2d51);
+    h = Math.imul(h ^ (h >>> 15) ^ y, 0x1b873593);
+    h = Math.imul(h ^ (h >>> 13) ^ z, 0x85ebca6b);
+    h = Math.imul(h ^ (h >>> 16) ^ normal, 0xc2b2ae35);
+    h ^= h >>> 16;
+    let slot = h & mask;
+    for (;;) {
+      const id = slots[slot];
+      if (id < 0) {
+        slots[slot] = distinct;
+        firstOf[distinct] = i;
+        index[i] = distinct;
+        distinct += 1;
+        break;
+      }
+      const j = firstOf[id];
+      const q = j * 3;
+      if (
+        posBits[q] === x &&
+        posBits[q + 1] === y &&
+        posBits[q + 2] === z &&
+        norBits[j] === normal &&
+        colBits[j] === colBits[i] &&
+        uvBits[j * 2] === uvBits[i * 2] &&
+        uvBits[j * 2 + 1] === uvBits[i * 2 + 1]
+      ) {
+        index[i] = id;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+  const pos = new Float32Array(distinct * 3);
+  const uv = new Float32Array(distinct * 2);
+  const nor = new Int8Array(distinct * 4);
+  const col = new Uint8Array(distinct * 4);
+  const posOut = new Uint32Array(pos.buffer);
+  const uvOut = new Uint32Array(uv.buffer);
+  const norOut = new Uint32Array(nor.buffer);
+  const colOut = new Uint32Array(col.buffer);
+  for (let k = 0; k < distinct; k += 1) {
+    const j = firstOf[k];
+    posOut[k * 3] = posBits[j * 3];
+    posOut[k * 3 + 1] = posBits[j * 3 + 1];
+    posOut[k * 3 + 2] = posBits[j * 3 + 2];
+    uvOut[k * 2] = uvBits[j * 2];
+    uvOut[k * 2 + 1] = uvBits[j * 2 + 1];
+    norOut[k] = norBits[j];
+    colOut[k] = colBits[j];
+  }
+  return { count: distinct, pos, uv, nor, col, index: distinct <= 65536 ? Uint16Array.from(index) : index };
+}
+
 /** Vertices are stored compactly for the GPU: Float32 position and UV, signed-byte normal and
  *  unsigned-byte colour (28 bytes per vertex). The normal and colour buffers are padded to four bytes
  *  per vertex because Metal wants vertex strides in multiples of four. No tangents are stored:
  *  three.js derives the normal-map frame from screen-space derivatives, which is exact for this
- *  flat-shaded, non-indexed geometry. */
+ *  flat-shaded geometry. `build` welds the identical vertices of neighbouring triangles (weldVertices). */
 export class MeshBuilder {
   private pos: Float32Array;
   private uv: Float32Array;
@@ -347,11 +445,13 @@ export class MeshBuilder {
   build(): THREE.BufferGeometry {
     const n = this.n;
     const geom = new THREE.BufferGeometry();
-    const pos = this.pos.slice(0, n * 3);
+    const welded = weldVertices({ count: n, pos: this.pos, uv: this.uv, nor: this.nor, col: this.col });
+    const pos = welded.pos;
     geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geom.setAttribute('uv', new THREE.BufferAttribute(this.uv.slice(0, n * 2), 2));
-    geom.setAttribute('normal', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(this.nor.slice(0, n * 4), 4), 3, 0, true));
-    geom.setAttribute('color', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(this.col.slice(0, n * 4), 4), 3, 0, true));
+    geom.setAttribute('uv', new THREE.BufferAttribute(welded.uv, 2));
+    geom.setAttribute('normal', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(welded.nor, 4), 3, 0, true));
+    geom.setAttribute('color', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(welded.col, 4), 3, 0, true));
+    geom.setIndex(new THREE.BufferAttribute(welded.index, 1));
     // Bounds from one tight pass; the sphere circumscribes the box (never smaller than the exact one).
     let minX = Infinity;
     let minY = Infinity;

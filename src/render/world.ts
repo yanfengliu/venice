@@ -35,8 +35,16 @@ export interface StaticWorld {
   ): { calls: number; triangles: number };
   /** Draw this frame's boat wakes into the map the water samples. Call before the main scene render. */
   renderWakes(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): { calls: number; triangles: number };
-  /** Starts compiling the programs of the world's own passes (the wake map) and resolves when they are ready. */
-  compileAsync(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): Promise<void>;
+  /**
+   * Starts compiling the programs of the world's own passes (the wake map, and the mirror `scene` is drawn
+   * into without `mirrorHidden`) and resolves when they are ready.
+   */
+  compileAsync(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    mirrorHidden?: readonly THREE.Object3D[],
+  ): Promise<void>;
   resize(width: number, height: number): void;
   dispose(): void;
 }
@@ -125,8 +133,8 @@ function* worldStages(layout: Layout, models?: Models): Generator<WorldStage, St
     renderWakes(renderer, camera): { calls: number; triangles: number } {
       return water.renderWakes(renderer, camera);
     },
-    compileAsync(renderer, camera): Promise<void> {
-      return water.compileAsync(renderer, camera);
+    compileAsync(renderer, scene, camera, mirrorHidden): Promise<void> {
+      return water.compileAsync(renderer, scene, camera, mirrorHidden);
     },
     resize(width, height): void {
       water.resize(width, height);
