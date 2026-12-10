@@ -90,6 +90,13 @@ export const LATE_MS = 16.2;
  * its limit (`LIMIT_SPREAD`), and one the view started at but never held may be more than the GPU can draw at all: a
  * try at either costs about half a second of slow frames and may well fail, so they are tried only every few minutes,
  * and no try goes above a step at its limit.
+ *
+ * A step stays at its limit until the view holds there again, the prediction shows room above the step the view is on,
+ * or whatever slowed the view shows itself gone: what the step it is on typically costs, every window counted, falls
+ * more than `LIMIT_SPREAD` below the most it has cost there. On the owner's M5 a load beside the page raised what a window read at ratio 1 from about 12 to 14.3 to 14.6 ms
+ * (2026-12-10), and in a scene that does not change that cost does not move. Without this, a load that came on gradually
+ * took the view down a step at a time, each step seemingly at its limit, and it stayed capped at 1.25 once the load had
+ * gone (review 4).
  */
 export const CLIMB_WINDOWS = 25;
 export const CLIMB_WINDOWS_UNPROVEN = 450;
@@ -100,7 +107,8 @@ export const CLIMB_WINDOWS_MAX = 1600;
  * more. In the 600 random-scene runs of test/resolution.test.ts, whose frames vary by up to 4 %, the 11 steps that fell
  * at their limit were taken down by windows 0 to 1.9 % over their typical cost. On the owner's M5 at peak load
  * (2026-12-10) the typical window at the step a view held was 11.6 to 13.7 ms, so a window over the ceiling there is at
- * least 6 % over it, and a step there that falls is tried again soon.
+ * least 6 % over it, and a step there that falls is tried again soon. A step's typical cost falling by more than this
+ * says the reverse: whatever slowed the view has passed (`CLIMB_WINDOWS`).
  */
 export const LIMIT_SPREAD = 0.05;
 /** Without GPU timing: calm windows before trying a step up, to begin with and at most. */
@@ -150,18 +158,27 @@ export class ResolutionGovernor {
   private startIndex: number;
   /** The highest step that has held at this size, `CLIMB_WINDOWS` windows in a row on time there; -1 before any has. */
   private heldIndex = -1;
-  /** The lowest step that fell at its limit since the view was last knocked down (`LIMIT_SPREAD`): no try goes above it. */
+  /**
+   * The lowest step that fell at its limit (`LIMIT_SPREAD`), until the view holds there again, is knocked down, steps up
+   * on the prediction, or sees whatever slowed it pass (`CLIMB_WINDOWS`): no try goes above it, and it is itself tried
+   * only every few minutes.
+   */
   private limitIndex = Number.POSITIVE_INFINITY;
   /** Windows on time in a row at the ratio in use, since it was taken or since a window there that was not lone was over the ceiling. */
   private onTime = 0;
   /** What the last windows on time at the ratio in use cost, `CLIMB_WINDOWS` at most. */
   private readonly onTimeCosts: number[] = [];
+  /** What the last windows at the ratio in use cost, on time or not, `CLIMB_WINDOWS` at most. */
+  private readonly stepCosts: number[] = [];
+  /** The most the ratio in use has typically cost (the median of `stepCosts`) since it was taken. */
+  private stepPeak = 0;
   /** A try at the step above (`CLIMB_WINDOWS`): under way until its step has held or the view has come back down. */
   private climb: 'trying' | null = null;
   /**
-   * Each doubles the wait before the next try: a try that stepped back down, or a step that fell at its limit. Only the
-   * view being knocked down (`LIMIT_SPREAD`), a new episode, starts the count again: a step at its limit that holds for
-   * a while after a try and falls again is tried less and less often.
+   * Each doubles the wait before the next try: a try that stepped back down, or a step that fell at its limit. Only a new
+   * episode starts the count again, the view knocked down (`LIMIT_SPREAD`), a step up on the prediction, or whatever
+   * slowed the view passing (`CLIMB_WINDOWS`): a step at its limit that holds for a while after a try and falls again is
+   * tried less and less often.
    */
   private climbFails = 0;
   // Fallback (no GPU timing) state
@@ -202,6 +219,8 @@ export class ResolutionGovernor {
     this.limitIndex = Number.POSITIVE_INFINITY;
     this.onTime = 0;
     this.onTimeCosts.length = 0;
+    this.stepCosts.length = 0;
+    this.stepPeak = 0;
     this.climb = null;
     this.climbFails = 0;
     this.samples.length = 0;
@@ -239,15 +258,24 @@ export class ResolutionGovernor {
     this.overCeiling = false;
     this.onTime = 0;
     this.onTimeCosts.length = 0;
+    this.stepCosts.length = 0;
+    this.stepPeak = 0;
     this.climb = null;
     this.settling = SETTLE_FRAMES;
+  }
+
+  /** A new episode: the steps that fell at their limit and the tries that failed are forgotten (`CLIMB_WINDOWS`). */
+  private forgetLimits(): void {
+    this.climbFails = 0;
+    this.limitIndex = Number.POSITIVE_INFINITY;
   }
 
   /** Windows on time to wait at the ratio in use before trying the step above whatever the prediction (`CLIMB_WINDOWS`). */
   private climbWait(): number {
     // On a step a try took, on time for a few windows: on to the next
     if (this.climb === 'trying') return UP_TRIAL_WINDOWS + 1;
-    const held = this.index + 1 <= this.heldIndex;
+    // A step that held is tried again soon, unless it fell at its limit since
+    const held = this.index + 1 <= this.heldIndex && this.index + 1 < this.limitIndex;
     return Math.min(CLIMB_WINDOWS_MAX, (held ? CLIMB_WINDOWS : CLIMB_WINDOWS_UNPROVEN) * 2 ** this.climbFails);
   }
 
@@ -274,6 +302,19 @@ export class ResolutionGovernor {
 
   private judge(cost: number): void {
     const ratio = this.ratio;
+    // What the step typically costs, every window counted: a fall of more than LIMIT_SPREAD from the most it has cost
+    // here says whatever slowed the view has passed (CLIMB_WINDOWS)
+    this.stepCosts.push(cost);
+    if (this.stepCosts.length > CLIMB_WINDOWS) this.stepCosts.shift();
+    if (this.stepCosts.length === CLIMB_WINDOWS) {
+      const stepTypical = percentile(this.stepCosts, 0.5);
+      if (stepTypical < this.stepPeak * (1 - LIMIT_SPREAD)) {
+        this.forgetLimits();
+        this.stepPeak = stepTypical;
+      } else if (stepTypical > this.stepPeak) {
+        this.stepPeak = stepTypical;
+      }
+    }
     // Close to late but not late, and the window before it at this ratio was not over the ceiling: a lone window, which
     // may have been drawn before a GPU that had clocked down came back up (see LATE_MS). It decides nothing, and it
     // teaches nothing either: read as the first window after a step up from 1.5 to 1.75, one took 0.86 of the cost for
@@ -331,12 +372,10 @@ export class ResolutionGovernor {
         this.climbFails += 1;
       } else if (cost > LATE_MS || cost > typical * (1 + LIMIT_SPREAD)) {
         // Knocked down, by frames that missed the display or by a jump in what they cost: what held is tried again soon
-        this.climbFails = 0;
-        this.limitIndex = Number.POSITIVE_INFINITY;
+        this.forgetLimits();
       } else if (cost <= typical * (1 + LIMIT_SPREAD)) {
         // Down by a hair from what the step typically costs: it was at its limit, is no longer known to fit, and no step
         // above it will fit either
-        this.heldIndex = Math.min(this.heldIndex, next);
         this.limitIndex = Math.min(this.limitIndex, this.index);
         this.climbFails += 1;
       }
@@ -351,6 +390,8 @@ export class ResolutionGovernor {
     // A step on time for as long as a try waits has held: the view can come back to it, and a try that took it is over
     if (this.onTime >= CLIMB_WINDOWS) {
       if (this.index > this.heldIndex) this.heldIndex = this.index;
+      // Held again where it fell at its limit: it fits once more, though the wait before the step above stays long
+      if (this.index >= this.limitIndex) this.limitIndex = Number.POSITIVE_INFINITY;
       this.climb = null;
     }
     if (this.index >= this.steps.length - 1) return;
@@ -362,6 +403,8 @@ export class ResolutionGovernor {
       this.calmWindows += 1;
       if (this.calmWindows >= UP_HOLD_WINDOWS) {
         this.up = { index: this.index, cost, windowsAgo: 0 };
+        // Room measured above: a new episode, whatever limits and failed tries came before (CLIMB_WINDOWS)
+        this.forgetLimits();
         this.moveTo(this.index + 1, cost);
         return;
       }
@@ -369,7 +412,9 @@ export class ResolutionGovernor {
       this.calmWindows = 0;
     }
     // Below where the view started or has held: now and then, try the step above whatever the prediction, since on a
-    // GPU that clocks down a lower ratio reads no cheaper and no prediction can show the room above it (CLIMB_WINDOWS)
+    // GPU that clocks down a lower ratio reads no cheaper and no prediction can show the room above it (CLIMB_WINDOWS).
+    // A step at its limit caps these tries only: a step up the prediction shows room for has measured that room, and
+    // lifts the cap.
     const home = Math.min(Math.max(this.startIndex, this.heldIndex), this.limitIndex);
     if (this.index < home && this.onTime >= this.climbWait()) {
       this.up = { index: this.index, cost, windowsAgo: 0 };

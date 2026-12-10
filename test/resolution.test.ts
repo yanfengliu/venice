@@ -510,7 +510,8 @@ describe('resolution governor with GPU timing', () => {
     expect(worstCost(atLimit, 1.75)).toBeGreaterThan(LATE_MS);
     // On the 5K window the view starts at 1.5 and never goes above it. On a 1530x956 window it starts at 2: 1.75 is then
     // a step towards a start that never held, tried once after a few minutes like any such (the test before this one),
-    // and once 1.5 has fallen at its limit nothing above it is tried again
+    // and once 1.5 has fallen at its limit nothing above it is tried: when 1.5 holds again the step above waits as long
+    // as one never held, and here 1.5 falls again within minutes
     for (const [cssWidth, cssHeight, start] of [
       [2560, 1440, 1.5],
       [1530, 956, 2],
@@ -530,6 +531,69 @@ describe('resolution governor with GPU timing', () => {
           const back = drawn.indexOf(1.5, f);
           if (back > 0) expect(back - f, `${label}, fall at ${(f / MINUTE).toFixed(1)} min`).toBeGreaterThanOrEqual(CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW);
         }
+      }
+    }
+  });
+
+  it('climbs back after a load that came on gradually, though each step it left seemed at its limit', () => {
+    // Review 4: a load beside the page that rose over a minute, every frame on time, took the view down a step at a time,
+    // each fall by a hair from what that step had come to cost: at its limit, as far as the governor could tell. Once the
+    // load had gone the view stayed at 1.25, the lowest step that had so fallen, for as long as the page was open.
+    const from = MINUTE;
+    for (const [cssWidth, cssHeight, home] of [
+      [1470, 956, 2],
+      [2560, 1440, 1.5],
+    ]) {
+      // Each frame longer by `extra` ms, rising over `rise` s, held for `hold` s, and gone over `fall` s or at once
+      for (const [extra, rise, hold, fall] of [
+        [3.5, 60, 120, 60],
+        [3.5, 60, 0, 0],
+        [3, 120, 300, 120],
+      ]) {
+        const loaded = (f: number): number => {
+          const t = (f - from) / SECOND;
+          if (t < rise) return t < 0 ? 0 : (extra * t) / rise;
+          if (t < rise + hold) return extra;
+          return t < rise + hold + fall ? extra * (1 - (t - rise - hold) / fall) : 0;
+        };
+        expect(worstCost({ ...clockedDown, fixed: clockedDown.fixed + extra }, 2)).toBeLessThan(LATE_MS);
+        const end = from + (rise + hold + fall) * SECOND;
+        // Under the load the GPU stays clocked up, and no window lags
+        const gpuAt = (f: number): FakeGpu => (loaded(f) > 0 ? { ...clockedDown, fixed: clockedDown.fixed + loaded(f) } : lagging(f));
+        const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight }), gpuAt, end + 10 * MINUTE, rng(101));
+        const label = `${cssWidth}x${cssHeight}, ${extra} ms more over ${rise} s, for ${hold} s, gone over ${fall} s`;
+        expect(drawn[from - 1], label).toBe(home);
+        expect(drawn.slice(from, end).reduce((low, r) => Math.min(low, r), 2), label).toBeLessThanOrEqual(1.25);
+        // Back within 30 s of the load's end, and there it stays
+        let lastAway = drawn.length - 1;
+        while (lastAway >= 0 && drawn[lastAway] === home) lastAway -= 1;
+        expect(lastAway + 1, label).toBeLessThanOrEqual(end + 30 * SECOND);
+      }
+    }
+  });
+
+  it('lifts a step at its limit once the scene is lighter', () => {
+    // Review 4: a step that fell at its limit capped the tries until the view was knocked down, which in a scene that then
+    // got lighter nothing did. On the 1530x956 window of the test before the last, the view stayed at 1.5 or 1.75 and
+    // never came back to 2, where a page opened at that size starts.
+    const atLimit: FakeGpu = { fixed: 8.05, perPixel: 2.56, noise: 0.0326, heavyEvery: 4, heavyExtra: 0.38 };
+    const from = 10 * MINUTE;
+    const lighter: [string, FakeGpu, number][] = [
+      // The prediction sees room and takes the view up, a new episode; 2, never held at this size, is tried after its wait
+      ['a cost that follows the pixels', { fixed: 6, perPixel: 1.5, noise: 0.03, heavyEvery: 0, heavyExtra: 0 }, CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW + MINUTE],
+      // Nothing shows it: 1.5 holds again when next tried, which lifts its limit, and 2 follows after the long wait
+      ['the same cost at every ratio', { fixed: 12.3, perPixel: 0.1, noise: 0.03, heavyEvery: 0, heavyExtra: 0 }, 2 * CLIMB_WINDOWS_MAX * GOVERNOR_WINDOW + 4 * MINUTE],
+    ];
+    for (const [kind, gpu, within] of lighter) {
+      expect(worstCost(gpu, 2), kind).toBeLessThan(HEADROOM * 1.1);
+      for (const seed of [95, 96, 97]) {
+        const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth: 1530, cssHeight: 956 }), (f) => (f < from ? atLimit : gpu), from + 30 * MINUTE, rng(seed));
+        const label = `${kind}, seed ${seed}`;
+        // Below 2 when the scene changed, 1.5 having fallen at its limit
+        expect(drawn[from - 1], label).toBeLessThanOrEqual(1.5);
+        let lastAway = drawn.length - 1;
+        while (lastAway >= 0 && drawn[lastAway] === 2) lastAway -= 1;
+        expect(lastAway + 1 - from, label).toBeLessThanOrEqual(within);
       }
     }
   });
