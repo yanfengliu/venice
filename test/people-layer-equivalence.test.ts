@@ -4,6 +4,10 @@
 // 107b3ce, before its CPU work was restructured, and re-pinned on 2026-12-09 for Work Unit 3, which changed on purpose
 // how people walk and stand (simulation) and what is drawn (each person's own stature, the lane offset taken from the
 // simulation, nobody indoors); test/people-layer-view.test.ts and test/crowd.test.ts check those changes themselves.
+// Re-pinned again within that milestone for its later changes on purpose: Venice's real tide (the flood scenarios),
+// lanes kept off bridge feet and boarding ramps, handcarts seated on their wheels and a gait that follows each
+// walker's own pace (test/crowd.test.ts, test/handcarts.test.ts, test/gait.test.ts). The same table came out, byte for
+// byte, of the milestone's tree before and after it merged Work Unit 2's move of the full pose into `solveFull`.
 // The scenarios are in test/helpers/people-harness.ts.
 //
 // A failure whose message names the simulation means the simulation, the layout or the models changed, not the
@@ -14,16 +18,16 @@ import { describe, expect, it } from 'vitest';
 import { loadHarnessAssets, runScenarios } from './helpers/people-harness.ts';
 
 const PINNED = [
-  { name: 'clear-1130-1x', frames: 2400, instances: 2743782, simChecksum: 3895294369, digest: '72b9a3d913ce0dce1427c4dbe34e539d283d92a95f224dfccf8c1285764f7f01' },
-  { name: 'clear-pause-reset-jump', frames: 105, instances: 116710, simChecksum: 4061432690, digest: '35fc7347bea464cfb78c9d4262de0dddb9a9286b79bd59710314815434e0f9d0' },
-  { name: 'clear-no-atlas-no-layout', frames: 56, instances: 60984, simChecksum: 1963826840, digest: 'a2adcbe12e8a0025a91d6e0eb1b0b3195bbd06b42d1fe587b22a17a48ba28445' },
-  { name: 'peak-1330-1x', frames: 1201, instances: 1562765, simChecksum: 559330420, digest: 'd3c7535afaaba24c710f2173dd218716d2b21d62207261d44614d15485ee5e63' },
-  { name: 'peak-60x', frames: 100, instances: 129955, simChecksum: 1178185131, digest: '7937e24c27be0d5269b1481997fbd629b09b3564e775d334bf38dea2491b9be7' },
-  { name: 'dawn-60x', frames: 240, instances: 200536, simChecksum: 2362167908, digest: 'e97badf12c3b09ed33b1a6efe1993c33ab10318e41d29eef91f9929e5346e109' },
-  { name: 'dawn-1x', frames: 180, instances: 146118, simChecksum: 2358543473, digest: '019b94fa58a317873f4f154724e5ce0ef35d8480812144b610335f4a4a8158cd' },
-  { name: 'flood-1x', frames: 1200, instances: 1324410, simChecksum: 2526673205, digest: 'bcf8393c7e8c2f8e277b2c6d47e915a8bb116d5182dd869c2029646d6aa113b1' },
-  { name: 'flood-flag-flip', frames: 72, instances: 78840, simChecksum: 3454234158, digest: '451f88015a9f8946defa8fe2359e1c788d4fbeda8ea22efc549b1b77ca9dfdc9' },
-  { name: 'flood-60x', frames: 40, instances: 43664, simChecksum: 147509437, digest: '380ef4155d6638becabfbbdecc1c443afd51ea759ad903523a48b576ba8561ef' },
+  { name: 'clear-1130-1x', frames: 2400, instances: 2471568, simChecksum: 887367607, digest: 'fba862323d5e1824c7ddfaa5da8b918a47afb9f1b73395a404651a01fce67e63' },
+  { name: 'clear-pause-reset-jump', frames: 105, instances: 105577, simChecksum: 3627119266, digest: 'a53ba333836d81e75de10c3c564df5552a81a313405054ffb22da81028edc459' },
+  { name: 'clear-no-atlas-no-layout', frames: 56, instances: 55316, simChecksum: 317596220, digest: 'e64ae63fa924330d116484ff3495356885af781f7328207af2ca3ebc4fd41fa9' },
+  { name: 'peak-1330-1x', frames: 1201, instances: 1241649, simChecksum: 3215217166, digest: 'c88fcaaaa5869860957b2d658ee5b2b39780b6c1c35b569c51972d03e61799b4' },
+  { name: 'peak-60x', frames: 100, instances: 103420, simChecksum: 2526691396, digest: '64899028a5b70da07018f3b6cbe3ea4507f870894a79bdbc915c372309edb4e6' },
+  { name: 'dawn-60x', frames: 240, instances: 186262, simChecksum: 1911073420, digest: '3b11e7745696c42cb3c485483a8fb3cc4aa2e814a414faceafacea01f7552095' },
+  { name: 'dawn-1x', frames: 180, instances: 131040, simChecksum: 1979245503, digest: 'd208dcf1d2a58782fa70160dcd096bb4080c552e113eba8ccadd10c54bf76f31' },
+  { name: 'flood-1x', frames: 1200, instances: 1485264, simChecksum: 3247520455, digest: '89d28a8f2a7374c4be5de588d7481c579287343244295033ee68b74f88ee76f2' },
+  { name: 'flood-flag-flip', frames: 72, instances: 88056, simChecksum: 2999789430, digest: '0c843b41d208a8389b0b6b960fb127848d61e235e36bbcc10a8744453816cb0f' },
+  { name: 'flood-60x', frames: 40, instances: 48792, simChecksum: 134662086, digest: '2e8d0438361df064b395cb7525f0034bacacd60a5c719edd597f692cf894d869' },
 ] as const;
 
 const GROUPS = ['clear', 'peak', 'dawn', 'flood'] as const;
