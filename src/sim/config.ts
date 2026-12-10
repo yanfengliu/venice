@@ -74,6 +74,13 @@ export const CONFIG = {
     laneOffsetFraction: 0.42,
     /** Vertical bridge safety margin (m). */
     bridgeSafetyMarginM: 0.15,
+    /** Piers at the end of a long two-way approach across open water (San Zaccaria's 143.5 m from the Bacino junction)
+     *  whose vaporetti take their berth on that approach, 42 m short of the pier, and wait beside it while the berth is
+     *  full, instead of taking the berth before the junction at the approach's foot and waiting in or before that junction. */
+    approachBerthPiers: ['san-zaccaria'],
+    /** Seconds a craft at the mouth of a single-direction rio yields to a parked craft that can only depart through the
+     *  junction zone or rio lock it holds before it hands both over and waits at the mouth as a rio waiter. */
+    rioMouthHandOverYieldS: 6,
     /** Vessel class specifications. */
     classes: {
       vaporetto: {
