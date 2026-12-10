@@ -349,6 +349,28 @@ describe('resolution governor with GPU timing', () => {
     expect(Math.min(...once.slice(3000))).toBeLessThan(2);
   });
 
+  it('learns nothing from a lone window just over the ceiling, wherever it falls after a step up', () => {
+    // Review 2, F2: read as the first window after a step up from 1.5 to 1.75, such a window measured 0.86 of the cost
+    // as following the pixels where 0.03 does. Ratio 2, at 11.6 ms, then looked like 14.5 ms, past the headroom, and the
+    // view stayed at 1.75 for good. Five slow frames, every frame on time, slid across the three windows after the step.
+    const cost = (r: number): number => 11.2 + 0.1 * r * r;
+    const lag = 14.8;
+    expect(lag).toBeGreaterThan(CEILING);
+    expect(lag).toBeLessThan(LATE_MS);
+    for (let offset = 0; offset <= 3 * GOVERNOR_WINDOW; offset += 1) {
+      const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+      let ratio = governor.ratio;
+      let stepped = -1;
+      for (let f = 0; f < 3000; f += 1) {
+        if (stepped < 0 && ratio === 1.75) stepped = f;
+        const slow = stepped >= 0 && f >= stepped + offset && f < stepped + offset + 5;
+        ratio = governor.frame(slow ? lag : cost(ratio), ratio);
+      }
+      expect(stepped, `offset ${offset}`).toBeGreaterThan(0);
+      expect(ratio, `offset ${offset}`).toBe(2);
+    }
+  });
+
   it('starts again at a new view size, as if the page had opened at it', () => {
     // On a 5K window the view settles where that window's cost allows; moved to the MacBook Air's panel it starts at
     // full density, and on a GPU that clocks down it stays there, where carried over it stayed as soft as on the 5K

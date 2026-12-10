@@ -205,8 +205,13 @@ export class ResolutionGovernor {
 
   private judge(cost: number): void {
     const ratio = this.ratio;
-    if (this.moved) {
-      // First window since a change: the two costs either side of it say how much follows the pixels
+    // Close to late but not late, and the window before it at this ratio was not over the ceiling: a lone window, which
+    // may have been drawn before a GPU that had clocked down came back up (see LATE_MS). It decides nothing, and it
+    // teaches nothing either: read as the first window after a step up from 1.5 to 1.75, one took 0.86 of the cost for
+    // following the pixels where 0.03 did, and the step to 2 then never looked affordable (review 2, F2).
+    const lone = cost > this.ceilingMs && cost <= LATE_MS && !this.overCeiling;
+    if (this.moved && !lone) {
+      // First window since a change (a lone one aside): the two costs either side of it say how much follows the pixels
       const before = this.moved;
       this.moved = null;
       const perRatio2 = (before.cost - cost) / (before.ratio * before.ratio - ratio * ratio);
@@ -226,10 +231,9 @@ export class ResolutionGovernor {
     }
 
     if (cost > this.ceilingMs) {
-      // Close to late but not late, and the window before was not over: wait for the next one (see LATE_MS)
-      const confirmed = this.overCeiling || cost > LATE_MS;
       this.overCeiling = true;
-      if (!confirmed) {
+      if (lone) {
+        // Wait for the next window: over the ceiling too, it steps down
         this.calmWindows = 0;
         return;
       }
