@@ -28,7 +28,7 @@ I did not run tests, typechecking, builds, renders, or mutations, as requested. 
 
 ## Findings and disposition
 
-Pending owner disposition.
+No findings. This round checked only the repair of round 2's F2 (`6df34ceae4608535ed17214c0795263b1edc67ab63a31c2a76e8ee7da6b2763d`) and its test. Round 2's F3 stays noted, as recorded there.
 
 ## Verification
 
@@ -36,4 +36,4 @@ Pre/post `git --no-optional-locks status --porcelain` and `git diff HEAD` matche
 
 ## Round outcome
 
-Review captured; record owner dispositions and verification before merge.
+APPROVE: F2 is resolved without side effects, and the new test reproduces its path (offset 4).
