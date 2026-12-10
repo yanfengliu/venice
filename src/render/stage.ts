@@ -249,6 +249,8 @@ export class Stage {
     const w = canvas.clientWidth || window.innerWidth;
     const h = canvas.clientHeight || window.innerHeight;
     this.renderer.setSize(w, h, false);
+    // A new size starts the governor again from that size's own first step (resolution.ts, resize)
+    this.governor.resize(w, h);
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
     this.renderer.shadowMap.needsUpdate = true;

@@ -60,6 +60,17 @@ const SHARE_SLACK = 0.25;
  * the first frame after; 50 ms inflated the first such frame only, 30 ms none.
  */
 export const CPU_STALL_MS = 40;
+/**
+ * A window whose slow frames take longer than this (ms) has frames missing the display: on the owner's M5
+ * (2026-12-09) no frame was late while the slowest tenth stayed at or under 16.2 ms. Between the ceiling and this a
+ * window is close to late, not late, and steps the view down only when the window before it at the same ratio was
+ * over the ceiling too. Apple's GPUs clock down while lightly loaded, so a frame reads about the same GPU time at any
+ * ratio (10 to 12 ms on a 1470x956 window at ratio 1 and at 2, 2026-12-10), and now and then a window drawn before the
+ * clock comes back up reads just over the ceiling while every frame is on time. On the owner's M5, 3 of 316 windows
+ * did, at 14.5 to 15 ms, never two in a row; stepping down for each took the view from 1.75 to 1 for good, because at
+ * the lower ratio the frames read the same and no step up ever looked affordable.
+ */
+export const LATE_MS = 16.2;
 /** Without GPU timing: calm windows before trying a step up, to begin with and at most. */
 const PROBE_WINDOWS = 25;
 const PROBE_WINDOWS_MAX = 1600;
@@ -84,6 +95,11 @@ export class ResolutionGovernor {
   private readonly headroomMs: number;
   private readonly samples: number[] = [];
   private calmWindows = 0;
+  /** The view's size in CSS pixels, which chose where to start. */
+  private cssWidth: number;
+  private cssHeight: number;
+  /** Whether the last window judged at the ratio in use was over the ceiling (see `LATE_MS`). */
+  private overCeiling = false;
   /**
    * How much of a frame's cost, at the ratio in use, follows the pixel count; the rest (shadow maps, the
    * mirror, vertex work) costs the same at any ratio. It starts as a guess and is measured at every change
@@ -106,11 +122,41 @@ export class ResolutionGovernor {
     this.steps = ratioSteps(options.displayRatio);
     this.ceilingMs = options.ceilingMs ?? 14.5;
     this.headroomMs = options.headroomMs ?? 12;
-    // Start at the highest step that draws no more than a 4K frame; measurements take it from there
-    const cssPixels = Math.max(1, options.cssWidth * options.cssHeight);
+    this.cssWidth = options.cssWidth;
+    this.cssHeight = options.cssHeight;
+    this.index = this.startIndex();
+  }
+
+  /** The highest step that draws no more than a 4K frame at the view's size; measurements take it from there. */
+  private startIndex(): number {
+    const cssPixels = Math.max(1, this.cssWidth * this.cssHeight);
     let start = this.steps.length - 1;
     while (start > 0 && cssPixels * this.steps[start] * this.steps[start] > START_PIXELS) start -= 1;
-    this.index = start;
+    return start;
+  }
+
+  /**
+   * The view has a new size in CSS pixels: start again as if the page had opened at it. What was measured at the old
+   * size (frame costs, the share that follows the pixels, a step that failed) does not describe the new canvas, and a
+   * view the old size had pushed down could not climb back on a GPU that clocks down while lightly loaded (`LATE_MS`):
+   * a window moved from a 5K display to the MacBook Air's panel would have stayed as soft as it was on the 5K.
+   */
+  resize(cssWidth: number, cssHeight: number): void {
+    if (cssWidth === this.cssWidth && cssHeight === this.cssHeight) return;
+    this.cssWidth = cssWidth;
+    this.cssHeight = cssHeight;
+    this.index = this.startIndex();
+    this.samples.length = 0;
+    this.calmWindows = 0;
+    this.overCeiling = false;
+    this.share = PRIOR_SHARE;
+    this.learned = false;
+    this.moved = null;
+    this.up = null;
+    this.block = null;
+    this.settling = SETTLE_FRAMES;
+    this.probeWindows = PROBE_WINDOWS;
+    this.windowsSinceProbe = Number.POSITIVE_INFINITY;
   }
 
   /** The ratio to draw at now. */
@@ -132,6 +178,7 @@ export class ResolutionGovernor {
     this.index = index;
     this.samples.length = 0;
     this.calmWindows = 0;
+    this.overCeiling = false;
     this.settling = SETTLE_FRAMES;
   }
 
@@ -179,6 +226,13 @@ export class ResolutionGovernor {
     }
 
     if (cost > this.ceilingMs) {
+      // Close to late but not late, and the window before was not over: wait for the next one (see LATE_MS)
+      const confirmed = this.overCeiling || cost > LATE_MS;
+      this.overCeiling = true;
+      if (!confirmed) {
+        this.calmWindows = 0;
+        return;
+      }
       // Too slow: go straight to the highest step predicted to fit. If the prediction was too hopeful,
       // the next window steps down again.
       let next = this.index;
@@ -198,6 +252,7 @@ export class ResolutionGovernor {
       this.moveTo(next, cost);
       return;
     }
+    this.overCeiling = false;
     if (this.index >= this.steps.length - 1) return;
     const predicted = this.predict(cost, this.steps[this.index + 1]);
     const blocked = this.block !== null && this.block.index === this.index && cost >= this.block.cost;
