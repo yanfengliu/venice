@@ -91,7 +91,6 @@ try {
     }
     const vap = sim.marine.vessels.find((v) => v.kind === 'vaporetto' && v.state === 'underway') ?? sim.marine.vessels.find((v) => v.kind === 'vaporetto');
     const gond = sim.marine.vessels.find((v) => v.kind === 'gondola' && v.state === 'underway') ?? sim.marine.vessels.find((v) => v.kind === 'gondola');
-    const cargo = sim.marine.vessels.find((v) => v.kind === 'cargoBarge' && v.state === 'underway') ?? sim.marine.vessels.find((v) => v.kind === 'cargoBarge');
     const bBoxes = (sim.layout?.buildings ?? []).map((b) => {
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       const poly = b.poly ?? [];
@@ -104,12 +103,15 @@ try {
       }
       return { minX: minX - 1.5, maxX: maxX + 1.5, minY: minY - 1.5, maxY: maxY + 1.5, h: (b.h ?? 12) + 3.5 };
     });
-    const clearBearingFor = (px, py, dist, tiltDeg) => {
-      const horiz = dist * Math.cos((tiltDeg * Math.PI) / 180);
-      const vert = dist * Math.sin((tiltDeg * Math.PI) / 180);
-      for (const bearing of [40, 130, 220, 310, 0, 90, 180, 270]) {
+    // The first bearing whose line of sight from the eye to the focus clears every building. The eye stands where the
+    // camera puts it (src/render/camera.ts placeCamera: behind the focus along the bearing, at least 35 m off); it used to
+    // be mirrored east-west and drawn in at the asked distance, so this checked a line the camera never looked along.
+    const clearBearingFor = (px, py, dist, tiltDeg, bearings = [40, 130, 220, 310, 0, 90, 180, 270]) => {
+      const horiz = Math.max(35, dist) * Math.cos((tiltDeg * Math.PI) / 180);
+      const vert = Math.max(35, dist) * Math.sin((tiltDeg * Math.PI) / 180);
+      for (const bearing of bearings) {
         const rad = (bearing * Math.PI) / 180;
-        const dx = Math.sin(rad) * horiz;
+        const dx = -Math.sin(rad) * horiz;
         const dy = -Math.cos(rad) * horiz;
         let blocked = false;
         for (let k = 1; k <= 8 && !blocked; k += 1) {
@@ -150,15 +152,33 @@ try {
     }
     const vapPos = vap ? { x: vap.x, y: vap.y } : { x: 263, y: 20 };
     const vapBearing = clearBearingFor(vapPos.x, vapPos.y, 34, 24) ?? 50;
+    // A cargo boat seen over its bow quarter, so its hull, bow and load all show: a heading is radians from east, a
+    // bearing degrees clockwise from north, and the camera looks along the bearing from behind the focus.
+    const cargoPool = [
+      ...sim.marine.vessels.filter((v) => v.kind === 'cargoBarge' && v.state === 'underway' && inCentro(v)),
+      ...sim.marine.vessels.filter((v) => v.kind === 'cargoBarge' && inCentro(v)),
+      ...sim.marine.vessels.filter((v) => v.kind === 'cargoBarge'),
+    ];
+    let cargoView = { x: -400, y: -700, bearing: 30, state: 'fallback', id: -1 };
+    for (const v of cargoPool) {
+      const bow = 90 - (v.heading * 180) / Math.PI;
+      const quarters = [bow + 135, bow + 225, bow + 45, bow + 315, bow + 90, bow + 270].map((a) => ((a % 360) + 360) % 360);
+      const b = clearBearingFor(v.x, v.y, 35, 20, quarters);
+      if (b !== null) {
+        cargoView = { x: v.x, y: v.y, bearing: b, state: v.state, id: v.id };
+        break;
+      }
+    }
     return {
       vap: { ...vapPos, bearing: vapBearing },
       gond: gond ? { x: gond.x, y: gond.y } : { x: 480, y: -420 },
-      cargo: cargo ? { x: cargo.x, y: cargo.y } : { x: -400, y: -700 },
+      cargo: cargoView,
       porter: porterView,
     };
   });
   console.log(`  porter target: #${targets.porter.id} (${targets.porter.state}) at (${targets.porter.x.toFixed(1)}, ${targets.porter.y.toFixed(1)}) bearing=${targets.porter.bearing}`);
   console.log(`  vaporetto target at (${targets.vap.x.toFixed(1)}, ${targets.vap.y.toFixed(1)}) bearing=${targets.vap.bearing}`);
+  console.log(`  cargo boat target: #${targets.cargo.id} (${targets.cargo.state}) at (${targets.cargo.x.toFixed(1)}, ${targets.cargo.y.toFixed(1)}) bearing=${targets.cargo.bearing.toFixed(0)}`);
 
   const shots = [
     { name: '01-bridge-paglia', view: { x: 664, y: -428, h: 2.5, distance: 34, tilt: 28, bearing: 165 } },
@@ -174,6 +194,7 @@ try {
     { name: '11-trees-giardinetti', view: { x: 445, y: -495, h: 3.0, distance: 52, tilt: 26, bearing: 20 } },
     { name: '12-wellhead-campo', view: { x: -686.6, y: -366.9, h: 1.6, distance: 26, tilt: 26, bearing: 30 } },
     { name: '13-trains-santa-lucia', view: { x: -1025, y: 418, h: 3.0, distance: 58, tilt: 24, bearing: 45 } },
+    { name: '14-cargo-boat', view: { x: targets.cargo.x, y: targets.cargo.y, h: 1.0, distance: 35, tilt: 20, bearing: targets.cargo.bearing } },
   ];
 
   for (const s of shots) {

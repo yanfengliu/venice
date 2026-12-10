@@ -13,7 +13,7 @@ All binaries stay strictly under the 512 KiB tracked-binary limit.
 - **Venetian Gondola** (`venice-gondola`): 120 triangles, 2.3 KiB — Venetian Gondola — original Venetian low-poly model (venice repo)
 - **Grand Canal Traghetto** (`venice-traghetto`): 84 triangles, 1.6 KiB — Grand Canal Traghetto — original Venetian low-poly model (venice repo)
 - **Venetian Mahogany Water Taxi (3d-maker venetian-water-taxi)** (`venice-water-taxi`): 3661 triangles, 34.7 KiB — 3d-maker venice-lagoon/venetian-water-taxi (MIT License)
-- **Venetian Motozattera Cargo Barge** (`venice-cargo-barge`): 116 triangles, 2.3 KiB — Venetian Motozattera Cargo Barge — original Venetian low-poly model (venice repo)
+- **Venetian Mototopo Cargo Boat** (`venice-cargo-barge`): 1688 triangles, 34.8 KiB — Venetian Mototopo Cargo Boat — original Venetian low-poly model (venice repo)
 - **Veritas Refuse Barge (3d-maker venetian-refuse-barge)** (`venice-waste-barge`): 1872 triangles, 18.2 KiB — 3d-maker venice-lagoon/venetian-refuse-barge (MIT License)
 - **Polizia & 118 Emergency Launch** (`venice-emergency`): 68 triangles, 1.3 KiB — Polizia & 118 Emergency Launch — original Venetian low-poly model (venice repo)
 - **Venetian Local Resident (Casual) (3d-maker hospitality-person/leisure)** (`venice-person`): 1356 triangles, 16.5 KiB — 3d-maker hotel-people/hospitality-person [leisure, crop, olive] (MIT License)
