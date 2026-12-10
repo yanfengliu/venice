@@ -8,6 +8,8 @@
 // lanes kept off bridge feet and boarding ramps, handcarts seated on their wheels and a gait that follows each
 // walker's own pace (test/crowd.test.ts, test/handcarts.test.ts, test/gait.test.ts). The same table came out, byte for
 // byte, of the milestone's tree before and after it merged Work Unit 2's move of the full pose into `solveFull`.
+// Re-pinned once more for that milestone's two boat rules: San Zaccaria's berth taken on the approach, and the
+// rio-mouth hand-over. Only the two peak scenarios changed, and their simulation checksums changed with their digests.
 // The scenarios are in test/helpers/people-harness.ts.
 //
 // A failure whose message names the simulation means the simulation, the layout or the models changed, not the
@@ -21,8 +23,8 @@ const PINNED = [
   { name: 'clear-1130-1x', frames: 2400, instances: 2471568, simChecksum: 887367607, digest: 'fba862323d5e1824c7ddfaa5da8b918a47afb9f1b73395a404651a01fce67e63' },
   { name: 'clear-pause-reset-jump', frames: 105, instances: 105577, simChecksum: 3627119266, digest: 'a53ba333836d81e75de10c3c564df5552a81a313405054ffb22da81028edc459' },
   { name: 'clear-no-atlas-no-layout', frames: 56, instances: 55316, simChecksum: 317596220, digest: 'e64ae63fa924330d116484ff3495356885af781f7328207af2ca3ebc4fd41fa9' },
-  { name: 'peak-1330-1x', frames: 1201, instances: 1241649, simChecksum: 3215217166, digest: 'c88fcaaaa5869860957b2d658ee5b2b39780b6c1c35b569c51972d03e61799b4' },
-  { name: 'peak-60x', frames: 100, instances: 103420, simChecksum: 2526691396, digest: '64899028a5b70da07018f3b6cbe3ea4507f870894a79bdbc915c372309edb4e6' },
+  { name: 'peak-1330-1x', frames: 1201, instances: 1244863, simChecksum: 316187271, digest: '8bdfd7210f59611a0e98179e122117cbb3a15f89c9dd5a86f36d36687b0a0659' },
+  { name: 'peak-60x', frames: 100, instances: 103800, simChecksum: 2786638274, digest: 'e4d976b1d2ed299981765e973e9d679d4c9a1bac1a76c95f79d1385bf05a22d2' },
   { name: 'dawn-60x', frames: 240, instances: 186262, simChecksum: 1911073420, digest: '3b11e7745696c42cb3c485483a8fb3cc4aa2e814a414faceafacea01f7552095' },
   { name: 'dawn-1x', frames: 180, instances: 131040, simChecksum: 1979245503, digest: 'd208dcf1d2a58782fa70160dcd096bb4080c552e113eba8ccadd10c54bf76f31' },
   { name: 'flood-1x', frames: 1200, instances: 1485264, simChecksum: 3247520455, digest: '89d28a8f2a7374c4be5de588d7481c579287343244295033ee68b74f88ee76f2' },

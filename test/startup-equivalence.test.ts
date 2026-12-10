@@ -22,6 +22,11 @@
 // Grand Canal node at the mouth of the Rio de San Barnaba (canals.ts anchors each pier on the nearest street node), and
 // its berth slots with it (commit ac08200 says why); the counts, 29 pontoons and 224 slots, are unchanged. They no longer compare with the simulation before the start-up speed work, which the second half of
 // this file still does index by index; they hold the start-up results against any change that is not meant.
+// Re-pinned again within that milestone for two boat rules the new tide made necessary. Vaporetti bound for San
+// Zaccaria now take their berth on the approach instead of at the Bacino junction, and a craft holding a rio mouth now
+// hands it over to a parked craft that can only leave through it. 13 of the 24 checksums B changed, all printed by the
+// same script; no checksum A changed, nor the constructed checksum, nor the pontoon and berth-slot digests, since
+// neither rule acts during start-up.
 
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
@@ -49,26 +54,26 @@ type Weather = 'clear' | 'acqua-alta';
 
 /** [seed, clock label, clock in seconds of day, weather, checksum A, checksum B]: see the header for their source. */
 const PINNED: readonly (readonly [number, string, number, Weather, number, number])[] = [
-  [7, '11:30', 11.5 * 3600, 'clear', 3823633265, 4225933698],
+  [7, '11:30', 11.5 * 3600, 'clear', 3823633265, 1351078560],
   [7, '11:30', 11.5 * 3600, 'acqua-alta', 4057593332, 2995104251],
-  [7, '08:30', 8.5 * 3600, 'clear', 804375631, 591115544],
-  [7, '08:30', 8.5 * 3600, 'acqua-alta', 745932061, 450069774],
-  [7, '19:00', 19 * 3600, 'clear', 2937908167, 563095527],
+  [7, '08:30', 8.5 * 3600, 'clear', 804375631, 1925758470],
+  [7, '08:30', 8.5 * 3600, 'acqua-alta', 745932061, 1223857944],
+  [7, '19:00', 19 * 3600, 'clear', 2937908167, 354882792],
   [7, '19:00', 19 * 3600, 'acqua-alta', 1017549414, 1273950345],
-  [1, '11:30', 11.5 * 3600, 'clear', 657882754, 3912337264],
-  [1, '11:30', 11.5 * 3600, 'acqua-alta', 2277657794, 2621190856],
-  [1, '08:30', 8.5 * 3600, 'clear', 486556210, 1679628295],
-  [1, '08:30', 8.5 * 3600, 'acqua-alta', 3302866072, 2383257673],
-  [1, '19:00', 19 * 3600, 'clear', 1853797994, 1192769053],
+  [1, '11:30', 11.5 * 3600, 'clear', 657882754, 1536297842],
+  [1, '11:30', 11.5 * 3600, 'acqua-alta', 2277657794, 1137212651],
+  [1, '08:30', 8.5 * 3600, 'clear', 486556210, 842066204],
+  [1, '08:30', 8.5 * 3600, 'acqua-alta', 3302866072, 4208283129],
+  [1, '19:00', 19 * 3600, 'clear', 1853797994, 1523706182],
   [1, '19:00', 19 * 3600, 'acqua-alta', 859001871, 3755596948],
-  [2, '11:30', 11.5 * 3600, 'clear', 3995603820, 3764783199],
+  [2, '11:30', 11.5 * 3600, 'clear', 3995603820, 2300812892],
   [2, '11:30', 11.5 * 3600, 'acqua-alta', 206330526, 1439080309],
   [2, '08:30', 8.5 * 3600, 'clear', 4123163338, 2826628511],
-  [2, '08:30', 8.5 * 3600, 'acqua-alta', 4236772086, 1113264707],
+  [2, '08:30', 8.5 * 3600, 'acqua-alta', 4236772086, 668096955],
   [2, '19:00', 19 * 3600, 'clear', 2725744016, 4197624909],
   [2, '19:00', 19 * 3600, 'acqua-alta', 174380404, 1378650323],
-  [3, '11:30', 11.5 * 3600, 'clear', 545447879, 918332617],
-  [3, '11:30', 11.5 * 3600, 'acqua-alta', 562697270, 2296596142],
+  [3, '11:30', 11.5 * 3600, 'clear', 545447879, 494836191],
+  [3, '11:30', 11.5 * 3600, 'acqua-alta', 562697270, 2703169254],
   [3, '08:30', 8.5 * 3600, 'clear', 814518330, 4026508425],
   [3, '08:30', 8.5 * 3600, 'acqua-alta', 3972613277, 1423467923],
   [3, '19:00', 19 * 3600, 'clear', 499115620, 465704813],
