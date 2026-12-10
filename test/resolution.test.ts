@@ -3,7 +3,19 @@
 // follow the scene when the scene's cost changes.
 
 import { describe, expect, it } from 'vitest';
-import { CPU_STALL_MS, GOVERNOR_WINDOW, LATE_MS, RATIO_STEPS, ResolutionGovernor, SETTLE_FRAMES, ratioSteps } from '../src/render/resolution.ts';
+import {
+  CLIMB_WINDOWS,
+  CLIMB_WINDOWS_MAX,
+  CLIMB_WINDOWS_UNPROVEN,
+  CPU_STALL_MS,
+  GOVERNOR_WINDOW,
+  LATE_MS,
+  LIMIT_SPREAD,
+  RATIO_STEPS,
+  ResolutionGovernor,
+  SETTLE_FRAMES,
+  ratioSteps,
+} from '../src/render/resolution.ts';
 
 const CEILING = 14.5;
 const HEADROOM = 12;
@@ -369,6 +381,256 @@ describe('resolution governor with GPU timing', () => {
       expect(stepped, `offset ${offset}`).toBeGreaterThan(0);
       expect(ratio, `offset ${offset}`).toBe(2);
     }
+  });
+
+  /** How a slow stretch can read on such a GPU: the stretch's frame cost, and what it is. */
+  const stretches: [string, FakeGpu][] = [
+    ['twice the cost at every ratio', { ...clockedDown, fixed: 22.4, perPixel: 0.4 }],
+    ['a cost no ratio changes', { ...clockedDown, fixed: 20, perPixel: 0 }],
+    // The view finds a lower ratio on time while it lasts, and every try at the ratio above fails until it ends
+    ['a cost that follows the pixels', { ...clockedDown, fixed: 6, perPixel: 4 }],
+    // Every frame still on time, but each window a quarter over what the step typically cost: knocked down, not at its limit
+    ['a few milliseconds more', { ...clockedDown, fixed: 14.2 }],
+  ];
+  const SECOND = 60;
+  const MINUTE = 60 * SECOND;
+
+  /** Every step up from frame `from` on: the frame it came, how many frames the view stayed above where it came from. */
+  function stepsUp(drawn: readonly number[], from: number): { at: number; frames: number }[] {
+    const out: { at: number; frames: number }[] = [];
+    for (let f = Math.max(1, from); f < drawn.length; f += 1) {
+      if (drawn[f] <= drawn[f - 1]) continue;
+      let g = f;
+      while (g < drawn.length && drawn[g] > drawn[f - 1]) g += 1;
+      out.push({ at: f, frames: g - f });
+    }
+    return out;
+  }
+
+  it('climbs back after a slow stretch to where a fresh page holds, though a lower ratio reads no cheaper', () => {
+    // 2026-12-10, the frame-rate gate: a macOS XProtect scan beside the page stepped the 5K window's view from 1.5 to 1
+    // in each of three loads, and it stayed at 1. On a GPU that clocks down the frames read the same at 1 as at 1.5, so
+    // no prediction from 1 ever showed room to climb, and the view stayed soft for as long as the page was open. Outside
+    // the stretch, a lone window every 20 s, as such a GPU reads now and then (on the owner's M5, one window in 100 to 200).
+    for (const [cssWidth, cssHeight, home] of [
+      [1470, 956, 2],
+      [2560, 1440, 1.5],
+    ]) {
+      for (const [kind, stretch] of stretches) {
+        for (const seconds of [1, 10, 120]) {
+          const from = 60 * SECOND;
+          const to = from + seconds * SECOND;
+          const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight });
+          const drawn = run(governor, (f) => (f >= from && f < to ? stretch : lagging(f)), to + (seconds + 60) * SECOND, rng(81));
+          const label = `${cssWidth}x${cssHeight}, ${seconds} s of ${kind}`;
+          expect(drawn[from - 1], label).toBe(home);
+          // The stretch stepped the view down, as it should
+          expect(Math.min(...drawn.slice(from, to + SECOND)), label).toBeLessThan(home);
+          // And once it has passed, the view is back where it was within the stretch's own length and 20 s, and stays
+          let lastAway = drawn.length - 1;
+          while (lastAway >= 0 && drawn[lastAway] === home) lastAway -= 1;
+          expect(lastAway + 1, label).toBeGreaterThan(to);
+          expect(lastAway + 1, label).toBeLessThanOrEqual(to + (seconds + 20) * SECOND);
+        }
+      }
+    }
+  });
+
+  it('climbs to where a fresh page starts once a slow stretch it opened in has passed, trying that only every few minutes', () => {
+    // A page that opens during a slow stretch never holds the step it starts at, which may be more than the GPU can draw
+    // at all, so that step is tried only after CLIMB_WINDOWS_UNPROVEN windows on time; once a try holds, the next follows.
+    // A lone window every 20 s after the stretch neither counts towards that wait nor starts it again.
+    for (const [cssWidth, cssHeight, start] of [
+      [1470, 956, 2],
+      [2560, 1440, 1.5],
+    ]) {
+      for (const [kind, stretch] of stretches) {
+        for (const seconds of [10, 120]) {
+          const to = seconds * SECOND;
+          const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight }), (f) => (f < to ? stretch : lagging(f)), to + 10 * MINUTE, rng(91));
+          const label = `${cssWidth}x${cssHeight}, opened in ${seconds} s of ${kind}`;
+          const down = drawn.findIndex((r) => r < start);
+          expect(down, label).toBeGreaterThan(0);
+          // Not tried before the wait for a step that never held: a GPU that cannot draw it is spared a try every 10 s
+          const first = stepsUp(drawn, down)[0];
+          expect(first.at - down, label).toBeGreaterThanOrEqual(CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW);
+          // And back where it started within that wait of the stretch's end, its steps one after another, and there it stays
+          let lastAway = drawn.length - 1;
+          while (lastAway >= 0 && drawn[lastAway] === start) lastAway -= 1;
+          expect(lastAway + 1, label).toBeLessThanOrEqual(to + CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW + 20 * SECOND);
+          expect(lastAway + 1 - first.at, label).toBeLessThanOrEqual(10 * SECOND);
+        }
+      }
+    }
+  });
+
+  it('tries a step that does not fit less and less often, and briefly', () => {
+    // A step the view started at that the GPU cannot hold (1.5 on the 5K window at 14.8 ms, over the ceiling but on time):
+    // tried every few minutes at first, then every eleven
+    const never = run(new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 }), () => steady(4, 4.8), 60 * MINUTE, rng(92));
+    expect(never[never.length - 1]).toBe(1.25);
+    const settled = never.indexOf(1.25);
+    const tries = stepsUp(never, settled);
+    expect(tries.length).toBeGreaterThanOrEqual(4);
+    expect(tries.length).toBeLessThanOrEqual(7);
+    expect(tries[0].at - settled).toBeGreaterThanOrEqual(CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW);
+    const gaps = tries.slice(1).map((t, i) => t.at - tries[i].at);
+    for (let i = 1; i < gaps.length; i += 1) expect(gaps[i]).toBeGreaterThanOrEqual(gaps[i - 1] - GOVERNOR_WINDOW);
+    expect(gaps[gaps.length - 1]).toBeGreaterThanOrEqual(CLIMB_WINDOWS_MAX * GOVERNOR_WINDOW);
+    // Each try lasts as long as two windows take to judge it, and all of them a fraction of a percent of the hour
+    for (const t of tries) expect(t.frames).toBeLessThanOrEqual(SETTLE_FRAMES + 2 * GOVERNOR_WINDOW + 8);
+    expect(tries.reduce((n, t) => n + t.frames, 0) / (never.length - settled)).toBeLessThan(0.002);
+
+    // A step that held, in a scene that then stays heavier: tried again after about 10 s, then twice as long after each
+    // try that fails, up to the same eleven minutes
+    const from = MINUTE;
+    const heavier = run(new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 }), (f) => (f < from ? steady(2, 2.4) : steady(2, 5.5)), 60 * MINUTE, rng(94));
+    expect(heavier[from - 1]).toBe(2);
+    expect(worstCost(steady(2, 5.5), heavier[heavier.length - 1])).toBeLessThanOrEqual(CEILING);
+    // The first try comes about 10 s after the fall (here it finds 1.5, which the prediction had passed over, and stays)
+    const ups = stepsUp(heavier, from);
+    expect(ups[0].at - from).toBeLessThanOrEqual((CLIMB_WINDOWS + 4) * GOVERNOR_WINDOW);
+    const failed = ups.filter((t) => t.at + t.frames < heavier.length);
+    expect(failed.length).toBeGreaterThanOrEqual(8);
+    expect(failed.length).toBeLessThanOrEqual(12);
+    const waits = failed.slice(1).map((t, i) => t.at - failed[i].at);
+    for (let i = 1; i < waits.length; i += 1) expect(waits[i]).toBeGreaterThanOrEqual(waits[i - 1] - GOVERNOR_WINDOW);
+    expect(waits[waits.length - 1]).toBeGreaterThanOrEqual(CLIMB_WINDOWS_MAX * GOVERNOR_WINDOW);
+    for (const t of failed) expect(t.frames).toBeLessThanOrEqual(SETTLE_FRAMES + GOVERNOR_WINDOW + 8);
+    expect(failed.reduce((n, t) => n + t.frames, 0) / (heavier.length - from)).toBeLessThan(0.005);
+  });
+
+  it('tries a step that fell at its limit only every few minutes, and nothing above it', () => {
+    // A step whose slowest frames sit at the ceiling (1.5 at 13.8 ms, 3.3 % noise, 0.38 ms more every fourth frame) falls
+    // now and then by a hair, its frames on time: the random scene 308 of the first test. Tried again every 10 s, it went
+    // back and forth; tried with the step above it, that one missed frames each time.
+    const atLimit: FakeGpu = { fixed: 8.05, perPixel: 2.56, noise: 0.0326, heavyEvery: 4, heavyExtra: 0.38 };
+    expect(worstCost(atLimit, 1.5)).toBeGreaterThan(CEILING);
+    expect(worstCost(atLimit, 1.5)).toBeLessThan(CEILING * (1 + LIMIT_SPREAD));
+    expect(worstCost(atLimit, 1.75)).toBeGreaterThan(LATE_MS);
+    // On the 5K window the view starts at 1.5 and never goes above it. On a 1530x956 window it starts at 2: 1.75 is then
+    // a step towards a start that never held, tried once after a few minutes like any such (the test before this one),
+    // and once 1.5 has fallen at its limit nothing above it is tried: when 1.5 holds again the step above waits as long
+    // as one never held, and here 1.5 falls again within minutes
+    for (const [cssWidth, cssHeight, start] of [
+      [2560, 1440, 1.5],
+      [1530, 956, 2],
+    ]) {
+      for (const seed of [95, 96, 97]) {
+        const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight }), () => atLimit, 60 * MINUTE, rng(seed));
+        const label = `${cssWidth}x${cssHeight}, seed ${seed}`;
+        expect(drawn[0], label).toBe(start);
+        const falls: number[] = [];
+        for (let f = 1; f < drawn.length; f += 1) if (drawn[f - 1] === 1.5 && drawn[f] < 1.5) falls.push(f);
+        expect(falls.length, label).toBeGreaterThan(0);
+        const above = (from: number): number => drawn.slice(from).reduce((top, r) => Math.max(top, r), 0);
+        expect(above(start === 1.5 ? 0 : falls[0]), label).toBe(1.5);
+        expect(changes(drawn.slice(drawn.indexOf(1.5))), label).toBeLessThanOrEqual(12);
+        // Every fall at the limit waits a few minutes before the step is tried again
+        for (const f of falls) {
+          const back = drawn.indexOf(1.5, f);
+          if (back > 0) expect(back - f, `${label}, fall at ${(f / MINUTE).toFixed(1)} min`).toBeGreaterThanOrEqual(CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW);
+        }
+      }
+    }
+  });
+
+  it('climbs back after a load that came on gradually, though each step it left seemed at its limit', () => {
+    // Review 4: a load beside the page that rose over a minute, every frame on time, took the view down a step at a time,
+    // each fall by a hair from what that step had come to cost: at its limit, as far as the governor could tell. Once the
+    // load had gone the view stayed at 1.25, the lowest step that had so fallen, for as long as the page was open.
+    const from = MINUTE;
+    for (const [cssWidth, cssHeight, home] of [
+      [1470, 956, 2],
+      [2560, 1440, 1.5],
+    ]) {
+      // Each frame longer by `extra` ms, rising over `rise` s, held for `hold` s, and gone over `fall` s or at once
+      for (const [extra, rise, hold, fall] of [
+        [3.5, 60, 120, 60],
+        [3.5, 60, 0, 0],
+        [3, 120, 300, 120],
+      ]) {
+        const loaded = (f: number): number => {
+          const t = (f - from) / SECOND;
+          if (t < rise) return t < 0 ? 0 : (extra * t) / rise;
+          if (t < rise + hold) return extra;
+          return t < rise + hold + fall ? extra * (1 - (t - rise - hold) / fall) : 0;
+        };
+        expect(worstCost({ ...clockedDown, fixed: clockedDown.fixed + extra }, 2)).toBeLessThan(LATE_MS);
+        const end = from + (rise + hold + fall) * SECOND;
+        // Under the load the GPU stays clocked up, and no window lags
+        const gpuAt = (f: number): FakeGpu => (loaded(f) > 0 ? { ...clockedDown, fixed: clockedDown.fixed + loaded(f) } : lagging(f));
+        const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight }), gpuAt, end + 10 * MINUTE, rng(101));
+        const label = `${cssWidth}x${cssHeight}, ${extra} ms more over ${rise} s, for ${hold} s, gone over ${fall} s`;
+        expect(drawn[from - 1], label).toBe(home);
+        expect(drawn.slice(from, end).reduce((low, r) => Math.min(low, r), 2), label).toBeLessThanOrEqual(1.25);
+        // Back within 30 s of the load's end, and there it stays
+        let lastAway = drawn.length - 1;
+        while (lastAway >= 0 && drawn[lastAway] === home) lastAway -= 1;
+        expect(lastAway + 1, label).toBeLessThanOrEqual(end + 30 * SECOND);
+      }
+    }
+  });
+
+  it('lifts a step at its limit once the scene is lighter', () => {
+    // Review 4: a step that fell at its limit capped the tries until the view was knocked down, which in a scene that then
+    // got lighter nothing did. On the 1530x956 window of the test before the last, the view stayed at 1.5 or 1.75 and
+    // never came back to 2, where a page opened at that size starts.
+    const atLimit: FakeGpu = { fixed: 8.05, perPixel: 2.56, noise: 0.0326, heavyEvery: 4, heavyExtra: 0.38 };
+    const from = 10 * MINUTE;
+    const lighter: [string, FakeGpu, number][] = [
+      // The prediction sees room and takes the view up, a new episode; 2, never held at this size, is tried after its wait
+      ['a cost that follows the pixels', { fixed: 6, perPixel: 1.5, noise: 0.03, heavyEvery: 0, heavyExtra: 0 }, CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW + MINUTE],
+      // Nothing shows it: 1.5 holds again when next tried, which lifts its limit, and 2 follows after the long wait
+      ['the same cost at every ratio', { fixed: 12.3, perPixel: 0.1, noise: 0.03, heavyEvery: 0, heavyExtra: 0 }, 2 * CLIMB_WINDOWS_MAX * GOVERNOR_WINDOW + 4 * MINUTE],
+    ];
+    for (const [kind, gpu, within] of lighter) {
+      expect(worstCost(gpu, 2), kind).toBeLessThan(HEADROOM * 1.1);
+      for (const seed of [95, 96, 97]) {
+        const drawn = run(new ResolutionGovernor({ displayRatio: 2, cssWidth: 1530, cssHeight: 956 }), (f) => (f < from ? atLimit : gpu), from + 30 * MINUTE, rng(seed));
+        const label = `${kind}, seed ${seed}`;
+        // Below 2 when the scene changed, 1.5 having fallen at its limit
+        expect(drawn[from - 1], label).toBeLessThanOrEqual(1.5);
+        let lastAway = drawn.length - 1;
+        while (lastAway >= 0 && drawn[lastAway] === 2) lastAway -= 1;
+        expect(lastAway + 1 - from, label).toBeLessThanOrEqual(within);
+      }
+    }
+  });
+
+  it('takes no lone window for a sign that whatever slowed the view has passed', () => {
+    // Review 5: what a step typically costs counted every window, lone ones too. Below a step at its limit, windows that
+    // went lone (just over the ceiling, every frame on time) every other window moved that median back and forth by more
+    // than LIMIT_SPREAD, and each time the limit and the failed tries were forgotten: the step at its limit was tried
+    // every few seconds, where it should wait minutes. Fed window by window, so that each is lone or on time throughout.
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    let ratio = governor.ratio;
+    expect(ratio).toBe(1.5);
+    let sinceChange = 0;
+    let fell = -1;
+    const tries: number[] = [];
+    const cost = (window: number): number => {
+      // Held at 1.5, typically 14.2 ms, until two windows of 14.6 ms take it down by a hair: at its limit
+      if (fell < 0) return window < 40 ? 14.2 : 14.6;
+      // Tried again, 1.5 falls again the same way; below it, every other window is lone
+      if (ratio >= 1.5) return 14.6;
+      return window % 2 === 0 ? 12 : 14.8;
+    };
+    const frames = 2100 * GOVERNOR_WINDOW;
+    for (let f = 0; f < frames; f += 1) {
+      const next = governor.frame(cost(Math.floor((sinceChange - SETTLE_FRAMES) / GOVERNOR_WINDOW)), ratio);
+      sinceChange += 1;
+      if (next === ratio) continue;
+      if (fell < 0) fell = f;
+      else if (next > ratio) tries.push(f);
+      ratio = next;
+      sinceChange = 0;
+    }
+    expect(fell).toBeGreaterThan(0);
+    // The first try after the long wait, and the next after twice as long, beyond these 2000 windows
+    expect(tries.length).toBeGreaterThan(0);
+    expect(tries.length).toBeLessThanOrEqual(2);
+    expect(tries[0] - fell).toBeGreaterThanOrEqual(CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW);
   });
 
   it('starts again at a new view size, as if the page had opened at it', () => {
