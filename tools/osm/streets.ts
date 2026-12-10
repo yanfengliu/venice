@@ -1184,6 +1184,44 @@ export function buildStreets(
     }
     return false;
   };
+  // How deep a point lies inside a building: its distance to the nearest ring (outer or courtyard) of the footprint
+  // that contains it, 0 outside every footprint. Footprints are found through a 20 m grid.
+  const BLDG_CELL = 20;
+  const bldgGridEarly = new Map<string, number[]>();
+  for (let i = 0; i < bldgBoxesEarly.length; i += 1) {
+    const b = bldgBoxesEarly[i];
+    for (let gx = Math.floor(b.minX / BLDG_CELL); gx <= Math.floor(b.maxX / BLDG_CELL); gx += 1) {
+      for (let gy = Math.floor(b.minY / BLDG_CELL); gy <= Math.floor(b.maxY / BLDG_CELL); gy += 1) {
+        const k = `${gx},${gy}`;
+        let list = bldgGridEarly.get(k);
+        if (!list) bldgGridEarly.set(k, (list = []));
+        list.push(i);
+      }
+    }
+  }
+  const ringDistance = (x: number, y: number, ring: readonly number[]): number => {
+    let best = Infinity;
+    for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+      const ax = ring[j];
+      const ay = ring[j + 1];
+      const dx = ring[i] - ax;
+      const dy = ring[i + 1] - ay;
+      const l2 = dx * dx + dy * dy;
+      const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+      best = Math.min(best, Math.hypot(x - (ax + dx * t), y - (ay + dy * t)));
+    }
+    return best;
+  };
+  const bldgDepthAt = (x: number, y: number): number => {
+    for (const i of bldgGridEarly.get(`${Math.floor(x / BLDG_CELL)},${Math.floor(y / BLDG_CELL)}`) ?? []) {
+      const b = bldgBoxesEarly[i];
+      if (!inPolyBox(x, y, b)) continue;
+      let d = ringDistance(x, y, b.outer);
+      for (const h of b.holes) d = Math.min(d, ringDistance(x, y, h));
+      return d;
+    }
+    return 0;
+  };
   const bGeoms = rawBridges.map((br) => {
     const dx = br.x1 - br.x0;
     const dy = br.y1 - br.y0;
@@ -1838,9 +1876,16 @@ export function buildStreets(
   // Rialto's far landing reached 3), so walkers took kilometre detours. For each side of each crossing that reaches
   // fewer than JOIN_BANK nodes without the bridge, link the closest pair (node of that piece, node that does reach
   // JOIN_BANK nodes without the bridge) over solid ground only, so the link cannot cross a canal to the other bank or
-  // run under a span, clear of every low bridge slab, directly or through one elbow waypoint off any building.
+  // run under a span, clear of every low bridge slab, directly or through one elbow waypoint off any building. A link
+  // with no point more than JOIN_BLDG_DEPTH inside a building's footprint is preferred: it may follow a calle whose
+  // mapped outlines overlap its middle line, but it does not cut across a block. Taking the closest pair alone, 75
+  // links cut through buildings (one ran 42 m inside a single building) until review round 0 of Work Unit 3 found it.
+  // With the preference, 36 of the 170 joined sides still cut through a building, because no clear pair lies within
+  // JOIN_MAX_D. `test/walk-net.test.ts` pins how far walkable streets run inside buildings, so the builder cannot add
+  // more.
   const JOIN_BANK = 60;
   const JOIN_MAX_D = 45;
+  const JOIN_BLDG_DEPTH = 1.0;
   {
     const jAdj: number[][] = Array.from({ length: coords.length }, () => []);
     const addAdj = (a: number, b: number): void => {
@@ -1868,8 +1913,18 @@ export function buildStreets(
       return seen;
     };
     // A link leaving the bridge's own abutment (skipBi = that bridge) may start on its deck and step off its foot.
-    const clearLink = (pa: Vec2, pb: Vec2, skipBi: number): boolean =>
-      !segmentLeavesLand(pa, pb, skipBi) && hitLowBridgeSeg(pa, pb, 0.30, 0.05, skipBi) === -1;
+    const clearOfBuildings = (pa: Vec2, pb: Vec2): boolean => {
+      const steps = Math.max(2, Math.ceil(dist(pa, pb) / 0.25));
+      for (let s = 1; s < steps; s += 1) {
+        const t = s / steps;
+        if (bldgDepthAt(pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t) > JOIN_BLDG_DEPTH) return false;
+      }
+      return true;
+    };
+    const clearLink = (pa: Vec2, pb: Vec2, skipBi: number, avoidBuildings: boolean): boolean =>
+      !segmentLeavesLand(pa, pb, skipBi) &&
+      hitLowBridgeSeg(pa, pb, 0.30, 0.05, skipBi) === -1 &&
+      (!avoidBuildings || clearOfBuildings(pa, pb));
     const JG = 16;
     const joinGrid = new Map<string, number[]>();
     for (let i = 0; i < coords.length; i += 1) {
@@ -1882,6 +1937,7 @@ export function buildStreets(
     }
     let joined = 0;
     let viaElbow = 0;
+    let throughBuilding = 0;
     const unjoined: string[] = [];
     const R = Math.ceil(JOIN_MAX_D / JG);
     for (let bi = 0; bi < bGeoms.length; bi += 1) {
@@ -1911,48 +1967,56 @@ export function buildStreets(
         pairs.sort((p, q) => p.d - q.d || p.u - q.u || p.v - q.v);
         const bankOk = new Map<number, boolean>();
         let ok = false;
-        for (const pr of pairs) {
-          let good = bankOk.get(pr.v);
-          if (good === undefined) {
-            good = reachSet(pr.v, A, B, JOIN_BANK).size >= JOIN_BANK;
-            bankOk.set(pr.v, good);
+        // A link that cuts through a building is taken only where no pair has a clear one, direct or by an elbow: leaving
+        // the landing a dead end would send walkers on the detours this join exists to remove.
+        for (const avoidBuildings of [true, false]) {
+          for (const pr of pairs) {
+            let good = bankOk.get(pr.v);
+            if (good === undefined) {
+              good = reachSet(pr.v, A, B, JOIN_BANK).size >= JOIN_BANK;
+              bankOk.set(pr.v, good);
+            }
+            if (!good) continue;
+            const skipBi = pr.u === A || pr.u === B ? bi : -1;
+            const pu = coords[pr.u];
+            const pv = coords[pr.v];
+            if (clearLink(pu, pv, skipBi, avoidBuildings)) {
+              pushPostEdge(pr.u, pr.v, 3.4, 'calle');
+              ufUnite(pr.u, pr.v);
+              ok = true;
+              break;
+            }
+            if (pr.d < 0.2) continue;
+            const nx = -(pv[1] - pu[1]) / pr.d;
+            const ny = (pv[0] - pu[0]) / pr.d;
+            elbow: for (const frac of [0.5, 0.3, 0.7, 0.15, 0.85]) {
+              for (const off of [1.2, -1.2, 2.4, -2.4, 3.8, -3.8, 5.5, -5.5, 7.5, -7.5]) {
+                const w: Vec2 = [round1(pu[0] + (pv[0] - pu[0]) * frac + nx * off), round1(pu[1] + (pv[1] - pu[1]) * frac + ny * off)];
+                if (!onSolidGround(w[0], w[1]) || inAnyBldgEarly(w[0], w[1]) || hitLowBridgeAt(w[0], w[1], 0.34, 0.08) !== -1) continue;
+                if (!clearLink(pu, w, skipBi, avoidBuildings) || !clearLink(w, pv, -1, avoidBuildings)) continue;
+                const mid = pushRawNode(w);
+                protectedPostNodes.add(mid);
+                pushPostEdge(pr.u, mid, 3.4, 'calle');
+                pushPostEdge(mid, pr.v, 3.4, 'calle');
+                ufUnite(pr.u, mid);
+                ufUnite(mid, pr.v);
+                viaElbow += 1;
+                ok = true;
+                break elbow;
+              }
+            }
+            if (ok) break;
           }
-          if (!good) continue;
-          const skipBi = pr.u === A || pr.u === B ? bi : -1;
-          const pu = coords[pr.u];
-          const pv = coords[pr.v];
-          if (clearLink(pu, pv, skipBi)) {
-            pushPostEdge(pr.u, pr.v, 3.4, 'calle');
-            ufUnite(pr.u, pr.v);
-            ok = true;
+          if (ok) {
+            if (!avoidBuildings) throughBuilding += 1;
             break;
           }
-          if (pr.d < 0.2) continue;
-          const nx = -(pv[1] - pu[1]) / pr.d;
-          const ny = (pv[0] - pu[0]) / pr.d;
-          elbow: for (const frac of [0.5, 0.3, 0.7, 0.15, 0.85]) {
-            for (const off of [1.2, -1.2, 2.4, -2.4, 3.8, -3.8, 5.5, -5.5, 7.5, -7.5]) {
-              const w: Vec2 = [round1(pu[0] + (pv[0] - pu[0]) * frac + nx * off), round1(pu[1] + (pv[1] - pu[1]) * frac + ny * off)];
-              if (!onSolidGround(w[0], w[1]) || inAnyBldgEarly(w[0], w[1]) || hitLowBridgeAt(w[0], w[1], 0.34, 0.08) !== -1) continue;
-              if (!clearLink(pu, w, skipBi) || !clearLink(w, pv, -1)) continue;
-              const mid = pushRawNode(w);
-              protectedPostNodes.add(mid);
-              pushPostEdge(pr.u, mid, 3.4, 'calle');
-              pushPostEdge(mid, pr.v, 3.4, 'calle');
-              ufUnite(pr.u, mid);
-              ufUnite(mid, pr.v);
-              viaElbow += 1;
-              ok = true;
-              break elbow;
-            }
-          }
-          if (ok) break;
         }
         if (ok) joined += 1;
         else unjoined.push(`${rawBridges[bi].name ?? `#${bi}`} (side reaches ${piece.size})`);
       }
     }
-    log(`streets bridge landings joined to their banks: ${joined} (${viaElbow} via an elbow); ${unjoined.length} sides still short of ${JOIN_BANK} nodes`);
+    log(`streets bridge landings joined to their banks: ${joined} (${viaElbow} via an elbow, ${throughBuilding} through a building for want of a clear link); ${unjoined.length} sides still short of ${JOIN_BANK} nodes`);
   }
 
   // Compact near-collinear degree-2 ground chains after rerouting so streets.json stays comfortably < 960 KiB

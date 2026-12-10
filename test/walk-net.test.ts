@@ -6,6 +6,17 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Layout } from '../src/shared/layout.ts';
 import { WalkNet } from '../src/sim/city/walk-net.ts';
 import { loadDiskLayout } from './helpers/layout.ts';
+import { deepInBuildings } from './helpers/walk-buildings.ts';
+
+/** How far walkable streets run deep inside drawn buildings (`test/helpers/walk-buildings.ts`: more than 1.5 m inside
+ *  a footprint, sampled every 0.25 m), pinned on the generated data. `main` before Work Unit 3 already had 17,100 m on
+ *  1,412 edges, mostly simplified street lines across blocks (recorded in docs/work/3_venice-life-realism/plan.md). The
+ *  bridge-landing join in `tools/osm/streets.ts` added links cut through buildings: 17,948 m on 1,476 edges until review
+ *  round 0 of Work Unit 3 found it. With the join preferring clear links, it is 17,613 m on 1,452 edges. A change that
+ *  makes walkers cross more of the buildings fails here. When a fix lowers these numbers, lower the pins with it; never
+ *  raise them without a recorded reason. */
+const DEEP_IN_BUILDINGS_MAX_M = 17_613;
+const DEEP_IN_BUILDINGS_MAX_EDGES = 1_452;
 
 /** A side of a crossing "joins its bank" when, without the bridge, it still reaches at least this many nodes. Chosen
  *  from the data: with the fix, every joined side reaches at least 93 nodes while the dead ends left reach at most
@@ -252,5 +263,13 @@ describe('walking network bridges', () => {
       if (len > bound) report.push(`${w.name}: ${len.toFixed(0)} m walked, straight ${straight.toFixed(0)} m, bound ${bound.toFixed(0)} m`);
     }
     expect(report).toEqual([]);
+  });
+
+  it('walkable streets run no deeper into buildings than the pinned data does', () => {
+    const deep = deepInBuildings(layout);
+    // Guards the measure itself: a broken helper that finds nothing inside buildings must not pass as an improvement.
+    expect(deep.metres, 'metres of street deep inside buildings (measure sanity)').toBeGreaterThan(10_000);
+    expect(deep.metres, 'metres of walkable street more than 1.5 m inside a building').toBeLessThanOrEqual(DEEP_IN_BUILDINGS_MAX_M);
+    expect(deep.edges, 'walkable edges with over 2 m deep inside a building').toBeLessThanOrEqual(DEEP_IN_BUILDINGS_MAX_EDGES);
   });
 });
