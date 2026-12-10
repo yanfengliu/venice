@@ -69,8 +69,15 @@ try {
 
   await page.goto(`http://127.0.0.1:${port}/?capture=1&t=11:30`);
   await page.waitForFunction(() => window.__venice?.ready === true, null, { timeout: 120_000 });
+  // Pause before hiding the HUD, and fail if the city keeps moving. The click used to come after the HUD was hidden, so it
+  // waited 30 s for a hidden button and its failure was swallowed: the city ran on, and the gondola drifted out of its
+  // close-up while the shots were taken.
+  await page.click('[data-speed="0"]');
+  const pausedAt = await page.evaluate(() => window.__venice.sim().time);
+  await page.waitForTimeout(500);
+  const stillAt = await page.evaluate(() => window.__venice.sim().time);
+  if (stillAt !== pausedAt) throw new Error(`closeups: the city did not pause (sim time ${pausedAt} -> ${stillAt})`);
   await page.keyboard.press('h'); // hide HUD for pure geometry inspection
-  await page.click('[data-speed="0"]').catch(() => {});
 
   // Dynamically locate a live vaporetto, gondola, and an unobstructed Centro Storico cart-bearing porter for real actor closeups
   const targets = await page.evaluate(() => {
