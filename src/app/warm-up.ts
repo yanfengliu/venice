@@ -4,8 +4,7 @@
 import { CONFIG } from '../sim/config.ts';
 import type { Sim } from '../sim/sim.ts';
 
-/** How long the simulation runs before the viewer sees it, so the city is already busy (s). */
-export const WARM_UP_S = 12 * 60;
+export { WARM_UP_S } from '../sim/start.ts';
 
 /**
  * Returns a function that hands the thread back to the browser for one turn, so it can paint and answer

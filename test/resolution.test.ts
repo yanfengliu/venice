@@ -3,7 +3,7 @@
 // follow the scene when the scene's cost changes.
 
 import { describe, expect, it } from 'vitest';
-import { CPU_STALL_MS, GOVERNOR_WINDOW, RATIO_STEPS, ResolutionGovernor, SETTLE_FRAMES, ratioSteps } from '../src/render/resolution.ts';
+import { CPU_STALL_MS, GOVERNOR_WINDOW, LATE_MS, RATIO_STEPS, ResolutionGovernor, SETTLE_FRAMES, ratioSteps } from '../src/render/resolution.ts';
 
 const CEILING = 14.5;
 const HEADROOM = 12;
@@ -310,6 +310,82 @@ describe('resolution governor with GPU timing', () => {
     const gpu: FakeGpu = { fixed: 1, perPixel: 2, noise: 0, heavyEvery: 4, heavyExtra: 7 };
     const drawn = run(governor, () => gpu, 1500, rng(3));
     expect(drawn[drawn.length - 1]).toBeLessThan(2);
+  });
+
+  // A GPU that clocks down while lightly loaded, as Apple's do: a frame reads about the same time at any ratio (on the
+  // owner's M5, 10 to 12 ms on a 1470x956 window at ratio 1 and at 2, 2026-12-10), so a step down buys nothing the
+  // governor can see, and no step up ever looks affordable.
+  const clockedDown: FakeGpu = { fixed: 11.2, perPixel: 0.2, noise: 0.03, heavyEvery: 0, heavyExtra: 0 };
+  /** Frames drawn before the clock comes back up: over the ceiling, but on time. */
+  const clockLag: FakeGpu = { ...clockedDown, fixed: 14.8 };
+  /** Five slow frames every 20 s: enough to take one window, and only one, just over the ceiling. */
+  const lagging = (f: number): FakeGpu => (f % 1200 >= 600 && f % 1200 < 605 ? clockLag : clockedDown);
+
+  it('holds the picture on a GPU that clocks down: a lone window just over the ceiling, every frame on time, does not soften it', () => {
+    // On the owner's M5, 3 of 316 windows of the frame-rate gate read 14.5 to 15 ms, never two in a row, and every
+    // frame was on time; each stepped the view down for good, from 1.75 on the 5K window to 1 on the MacBook Air's
+    expect(worstCost(clockLag, 2)).toBeGreaterThan(CEILING);
+    expect(worstCost(clockLag, 2)).toBeLessThan(LATE_MS);
+    for (const [cssWidth, cssHeight, start] of [
+      [1470, 956, 2],
+      [2560, 1440, 1.5],
+    ]) {
+      const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth, cssHeight });
+      const drawn = run(governor, lagging, 12_000, rng(61));
+      expect(drawn.filter((r) => r !== start).length, `${cssWidth}x${cssHeight}`).toBe(0);
+    }
+
+    // Two such windows in a row are a scene that has got heavier: that still steps down, within three windows
+    const heavier = new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 });
+    const drawn = run(heavier, (f) => (f >= 3000 ? clockLag : clockedDown), 3400, rng(62));
+    expect(drawn[2999]).toBe(2);
+    const down = drawn.findIndex((r, f) => f >= 3000 && r < 2);
+    expect(down).toBeGreaterThan(3000);
+    expect(down).toBeLessThanOrEqual(3000 + 3 * GOVERNOR_WINDOW + 8);
+    // And slow frames that would miss the display step down at once, alone or not
+    const late: FakeGpu = { ...clockedDown, fixed: 17 };
+    expect(worstCost(late, 1)).toBeGreaterThan(LATE_MS);
+    const once = run(new ResolutionGovernor({ displayRatio: 2, cssWidth: 1470, cssHeight: 956 }), (f) => (f >= 3000 && f < 3005 ? late : clockedDown), 3400, rng(63));
+    expect(Math.min(...once.slice(3000))).toBeLessThan(2);
+  });
+
+  it('learns nothing from a lone window just over the ceiling, wherever it falls after a step up', () => {
+    // Review 2, F2: read as the first window after a step up from 1.5 to 1.75, such a window measured 0.86 of the cost
+    // as following the pixels where 0.03 does. Ratio 2, at 11.6 ms, then looked like 14.5 ms, past the headroom, and the
+    // view stayed at 1.75 for good. Five slow frames, every frame on time, slid across the three windows after the step.
+    const cost = (r: number): number => 11.2 + 0.1 * r * r;
+    const lag = 14.8;
+    expect(lag).toBeGreaterThan(CEILING);
+    expect(lag).toBeLessThan(LATE_MS);
+    for (let offset = 0; offset <= 3 * GOVERNOR_WINDOW; offset += 1) {
+      const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+      let ratio = governor.ratio;
+      let stepped = -1;
+      for (let f = 0; f < 3000; f += 1) {
+        if (stepped < 0 && ratio === 1.75) stepped = f;
+        const slow = stepped >= 0 && f >= stepped + offset && f < stepped + offset + 5;
+        ratio = governor.frame(slow ? lag : cost(ratio), ratio);
+      }
+      expect(stepped, `offset ${offset}`).toBeGreaterThan(0);
+      expect(ratio, `offset ${offset}`).toBe(2);
+    }
+  });
+
+  it('starts again at a new view size, as if the page had opened at it', () => {
+    // On a 5K window the view settles where that window's cost allows; moved to the MacBook Air's panel it starts at
+    // full density, and on a GPU that clocks down it stays there, where carried over it stayed as soft as on the 5K
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    run(governor, () => steady(4, 14), 600, rng(71));
+    expect(governor.ratio).toBe(1);
+    governor.resize(1470, 956);
+    expect(governor.ratio).toBe(2);
+    const drawn = run(governor, lagging, 6000, rng(72));
+    expect(drawn.every((r) => r === 2)).toBe(true);
+    // The same size again changes nothing: the window was not resized
+    run(governor, () => steady(4, 14), 600, rng(73));
+    expect(governor.ratio).toBe(1);
+    governor.resize(1470, 956);
+    expect(governor.ratio).toBe(1);
   });
 });
 

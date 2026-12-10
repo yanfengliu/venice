@@ -23,6 +23,15 @@ function hexToLinear(hex: number): [number, number, number] {
   return [Math.pow(srgb[0], 2.2), Math.pow(srgb[1], 2.2), Math.pow(srgb[2], 2.2)];
 }
 
+type V3 = [number, number, number];
+const sub = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a: V3, b: V3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const unit = (a: V3): V3 => {
+  const n = Math.hypot(a[0], a[1], a[2]);
+  return [a[0] / n, a[1] / n, a[2] / n];
+};
+
 class ModelBuilder {
   private readonly pos: number[] = [];
   private readonly slots: number[] = [];
@@ -104,6 +113,89 @@ class ModelBuilder {
     if (last[2] > 0.05) {
       this.quad([-last[1], last[3], last[0]], [last[1], last[3], last[0]], [last[2], last[4], last[0]], [-last[2], last[4], last[0]], sideSlot);
     }
+  }
+
+  /** A flat convex face (three or four corners in order round it), wound so it faces away from the point `from`. */
+  faceAwayFrom(corners: readonly V3[], from: V3, slot: number): void {
+    const n = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
+    const k = 1 / corners.length;
+    const centre: V3 = [0, 0, 0];
+    for (const c of corners) for (let i = 0; i < 3; i += 1) centre[i] += c[i] * k;
+    const c = dot(n, sub(centre, from)) >= 0 ? corners : [...corners].reverse();
+    if (c.length === 3) this.tri(c[0], c[1], c[2], slot);
+    else this.quad(c[0], c[1], c[2], c[3], slot);
+  }
+
+  /** A box from `a` to `b` along its length and `size` square in section: a post, a strut, a crane's jib, a rope. */
+  beam(a: V3, b: V3, size: number, slot: number): void {
+    const u = unit(sub(b, a));
+    const v = unit(cross(u, Math.abs(u[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+    const w = unit(cross(v, u));
+    const h = size / 2;
+    const at = (end: V3, sv: number, sw: number): V3 => [
+      end[0] + (v[0] * sv + w[0] * sw) * h,
+      end[1] + (v[1] * sv + w[1] * sw) * h,
+      end[2] + (v[2] * sv + w[2] * sw) * h,
+    ];
+    const mid: V3 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+    const ring = [
+      [1, 1],
+      [-1, 1],
+      [-1, -1],
+      [1, -1],
+    ] as const;
+    for (let i = 0; i < 4; i += 1) {
+      const [s0, t0] = ring[i];
+      const [s1, t1] = ring[(i + 1) % 4];
+      this.faceAwayFrom([at(a, s0, t0), at(a, s1, t1), at(b, s1, t1), at(b, s0, t0)], mid, slot);
+    }
+    this.faceAwayFrom(ring.map(([s, t]) => at(a, s, t)), mid, slot);
+    this.faceAwayFrom(ring.map(([s, t]) => at(b, s, t)), mid, slot);
+  }
+
+  /** A cylinder of `sides` facets, `radius` and `length`, about an axis along x, y or z through (cx, cy, cz). */
+  cylinder(cx: number, cy: number, cz: number, radius: number, length: number, axis: 'x' | 'y' | 'z', sides: number, slot: number): void {
+    const at = (t: number, k: number): V3 => {
+      const p = Math.cos((2 * Math.PI * k) / sides) * radius;
+      const q = Math.sin((2 * Math.PI * k) / sides) * radius;
+      return axis === 'x' ? [cx + t, cy + p, cz + q] : axis === 'y' ? [cx + p, cy + t, cz + q] : [cx + p, cy + q, cz + t];
+    };
+    const centre: V3 = [cx, cy, cz];
+    const h = length / 2;
+    for (let k = 0; k < sides; k += 1) this.faceAwayFrom([at(-h, k), at(-h, k + 1), at(h, k + 1), at(h, k)], centre, slot);
+    for (const t of [-h, h]) {
+      const hub: V3 = axis === 'x' ? [cx + t, cy, cz] : axis === 'y' ? [cx, cy + t, cz] : [cx, cy, cz + t];
+      for (let k = 0; k < sides; k += 1) this.faceAwayFrom([hub, at(t, k), at(t, k + 1)], centre, slot);
+    }
+  }
+
+  /**
+   * Bulwarks `height` tall standing on the gunwale `line` ([z, half-width, y] from stern to stem) on both sides, with an
+   * outer face flush with the hull's side, an inner face `thick` inboard and a cap; and a wall across the transom.
+   */
+  bulwark(line: readonly (readonly [number, number, number])[], height: number, thick: number, wallSlot: number, capSlot: number): void {
+    for (const s of [-1, 1]) {
+      for (let i = 1; i < line.length; i += 1) {
+        const [z0, h0, y0] = line[i - 1];
+        const [z1, h1, y1] = line[i];
+        const in0 = Math.max(0, h0 - thick);
+        const in1 = Math.max(0, h1 - thick);
+        const mid: V3 = [0, (y0 + y1) / 2 + height / 2, (z0 + z1) / 2];
+        const out: V3 = [s * 10, mid[1], mid[2]];
+        this.faceAwayFrom([[s * h0, y0, z0], [s * h1, y1, z1], [s * h1, y1 + height, z1], [s * h0, y0 + height, z0]], mid, wallSlot);
+        this.faceAwayFrom([[s * in0, y0, z0], [s * in1, y1, z1], [s * in1, y1 + height, z1], [s * in0, y0 + height, z0]], out, wallSlot);
+        this.faceAwayFrom(
+          [[s * h0, y0 + height, z0], [s * h1, y1 + height, z1], [s * in1, y1 + height, z1], [s * in0, y0 + height, z0]],
+          [s * (h0 + h1) * 0.25, mid[1] - 2, mid[2]],
+          capSlot,
+        );
+      }
+    }
+    const [z0, h0, y0] = line[0];
+    const top = y0 + height;
+    this.faceAwayFrom([[-h0, y0, z0], [h0, y0, z0], [h0, top, z0], [-h0, top, z0]], [0, y0, z0 + 1], wallSlot);
+    this.faceAwayFrom([[-h0, y0, z0 + thick], [h0, y0, z0 + thick], [h0, top, z0 + thick], [-h0, top, z0 + thick]], [0, y0, z0 - 1], wallSlot);
+    this.faceAwayFrom([[-h0, top, z0], [h0, top, z0], [h0, top, z0 + thick], [-h0, top, z0 + thick]], [0, y0 - 1, z0], capSlot);
   }
 
   finish(id: string, name: string, category: AuthoredModel['category'], glowSlots?: number[]): AuthoredModel {
@@ -249,40 +341,162 @@ function makeWaterTaxi(): AuthoredModel {
   return b.finish('venice-water-taxi', 'Venetian Water Taxi', 'vessel', [glass]);
 }
 
-/** Venetian Logistics Cargo Barge (Motozattera: 14.5 m × 3.4 m × 2.35 m) with crane & stacked pallets. */
+/**
+ * Mototopo, the motor cargo boat that delivers to Venice's shops, bars and building sites (14.4 m × 3.13 m × 2.34 m,
+ * inside the cargo class's 14.5 × 3.4 × 2.35 m). Its hull rises to a pointed, raked bow, with bulwarks round an open
+ * well, tyres hung over the side as fenders, a helm under a canvas canopy at the stern, a hydraulic crane with its jib
+ * stowed aft, and a mixed load on pallets: cartons, bottled water, beer kegs and stacks of crates. It replaces a box of
+ * a boat the owner called ugly (2026-12-09); `test/vessel-form.test.ts` holds its bow and sheer.
+ */
 function makeCargoBarge(): AuthoredModel {
   const b = new ModelBuilder();
-  const hullBlue = b.addColor(0x2a4d68);
-  const deckRust = b.addColor(0x7a483a);
-  const cabWhite = b.addColor(0xe9e4d9);
-  const glass = b.addColor(0x2d4352);
-  const craneYellow = b.addColor(0xe4a52a);
-  const crateWood = b.addColor(0xc5975c);
-  const crateGreen = b.addColor(0x528046);
-  const crateRed = b.addColor(0xb8493c);
+  const hullNavy = b.addColor(0x26394a);
+  const stripe = b.addColor(0xe7e1d3);
+  const deckWood = b.addColor(0x8b7a62);
+  const capWood = b.addColor(0x7b4f2c);
+  const canvas = b.addColor(0xd3c9b1);
+  const glass = b.addColor(0x2a3a45);
+  const lamp = b.addColor(0xf3e6c4);
+  const steel = b.addColor(0x8f979c);
+  const ironDark = b.addColor(0x34393c);
+  const craneOchre = b.addColor(0xc58f2b);
+  const rubber = b.addColor(0x232323);
+  const rope = b.addColor(0x9c8b69);
+  const palletWood = b.addColor(0xa58456);
+  const kraft = b.addColor(0xa9814f);
+  const wrap = b.addColor(0xc8c4b8);
+  const water = b.addColor(0xa7c1cc);
+  const keg = b.addColor(0xaab0b4);
+  const crateRed = b.addColor(0x983327);
+  const crateYellow = b.addColor(0xc79631);
+  const tarp = b.addColor(0x3c4c3e);
+  const navRed = b.addColor(0xb32a20);
+  const navGreen = b.addColor(0x2a8a43);
 
-  b.hull(
-    [
-      [-7.2, 1.45, 1.68, -0.5, 0.88],
-      [4.8, 1.45, 1.68, -0.5, 0.9],
-      [7.2, 0.95, 1.35, -0.35, 1.05],
-    ],
-    hullBlue,
-    deckRust,
+  // Stations [z, half-width at the chine, at the gunwale, chine y, gunwale y], transom to stem: flat-bottomed and flared,
+  // its widest from 5 m aft to 1.4 m forward, then narrowing and rising to the stem 1.42 m above the water, its forefoot
+  // cut away so the stem rakes forward.
+  const stations: [number, number, number, number, number][] = [
+    [-7.2, 0.95, 1.2, -0.22, 0.86],
+    [-6.4, 1.15, 1.42, -0.36, 0.8],
+    [-5.0, 1.22, 1.5, -0.42, 0.75],
+    [1.4, 1.22, 1.5, -0.42, 0.72],
+    [3.4, 1.08, 1.4, -0.38, 0.78],
+    [4.9, 0.78, 1.14, -0.26, 0.9],
+    [6.0, 0.42, 0.74, -0.02, 1.06],
+    [6.75, 0.14, 0.36, 0.38, 1.26],
+    [7.2, 0.02, 0.06, 0.98, 1.42],
+  ];
+  // A white band runs under the gunwale: the hull is lofted in two layers split 0.13 m below it.
+  const band = 0.13;
+  const split = stations.map(([z, cb, ct, cy, gy]) => {
+    const y = gy - band;
+    return { z, cb, ct, cy, gy, y, w: cb + (ct - cb) * ((y - cy) / (gy - cy)) };
+  });
+  b.hull(split.map((s) => [s.z, s.cb, s.w, s.cy, s.y] as [number, number, number, number, number]), hullNavy, deckWood);
+  b.hull(split.map((s) => [s.z, s.w, s.ct, s.y, s.gy] as [number, number, number, number, number]), stripe, deckWood);
+  b.bulwark(
+    stations.map(([z, , ct, , gy]) => [z, ct, gy] as const),
+    0.26,
+    0.06,
+    hullNavy,
+    capWood,
   );
-  // Stern wheelhouse & stowed bow crane (max Y = 2.30 m <= 2.35 m airDraftM, F2)
-  b.box(0, 1.56, -5.2, 2.45, 1.46, 2.8, cabWhite);
-  b.box(0, 1.78, -4.7, 2.52, 0.58, 1.9, glass);
-  // Yellow hydraulic bow crane (stowed low for Venetian bridge clearance)
-  b.box(0.85, 1.54, 4.4, 0.38, 1.28, 0.38, craneYellow);
-  b.box(0.85, 2.15, 3.0, 0.3, 0.28, 3.2, craneYellow);
-  // Stacked cargo pallets (fresh produce, wine & retail crates)
-  b.box(-0.7, 1.48, 1.8, 1.2, 1.1, 2.0, crateWood);
-  b.box(0.65, 1.45, 0.6, 1.15, 1.05, 1.8, crateGreen);
-  b.box(-0.65, 1.45, -1.2, 1.25, 1.1, 2.1, crateRed);
-  b.box(0.65, 1.38, -1.4, 1.15, 0.95, 1.7, crateWood);
+  const deckAt = (z: number): number => {
+    for (let i = 1; i < stations.length; i += 1) {
+      const [z0, , , , y0] = stations[i - 1];
+      const [z1, , , , y1] = stations[i];
+      if (z <= z1) return y0 + (y1 - y0) * ((z - z0) / (z1 - z0));
+    }
+    return stations[stations.length - 1][4];
+  };
 
-  return b.finish('venice-cargo-barge', 'Venetian Motozattera Cargo Barge', 'vessel', [glass]);
+  // Tyres hung over both sides on ropes from the bulwark cap
+  for (const s of [-1, 1]) {
+    for (const z of [-3.6, -0.6, 2.2]) {
+      b.cylinder(s * 1.495, 0.42, z, 0.24, 0.14, 'x', 8, rubber);
+      b.beam([s * 1.47, deckAt(z) + 0.26, z], [s * 1.49, 0.66, z], 0.03, rope);
+    }
+  }
+  // Bollards on the foredeck and red and green side lights at the bow
+  for (const s of [-1, 1]) b.cylinder(s * 0.42, deckAt(5.5) + 0.11, 5.5, 0.07, 0.22, 'y', 6, ironDark);
+  b.box(-0.27, 1.6, 6.82, 0.07, 0.07, 0.07, navRed);
+  b.box(0.27, 1.6, 6.82, 0.07, 0.07, 0.07, navGreen);
+
+  // Helm at the stern: a console with a windscreen and wheel under a canvas canopy on four posts, a stern light above it
+  // (under the class's 2.35 m air draft) and the engine hatch behind
+  const helmDeck = deckAt(-5.7);
+  b.box(0, helmDeck + 0.5, -5.55, 0.95, 1.0, 0.55, capWood);
+  b.box(0, helmDeck + 1.17, -5.3, 0.9, 0.3, 0.04, glass);
+  b.cylinder(0, helmDeck + 0.38, -5.88, 0.2, 0.05, 'z', 8, ironDark);
+  for (const x of [-0.78, 0.78]) for (const z of [-6.55, -5.05]) b.beam([x, helmDeck, z], [x, 2.16, z], 0.05, steel);
+  b.box(0, 2.19, -5.8, 1.72, 0.06, 1.7, canvas);
+  b.beam([0, 2.22, -6.55], [0, 2.3, -6.55], 0.04, steel);
+  b.box(0, 2.31, -6.55, 0.07, 0.05, 0.07, lamp);
+  b.box(0, deckAt(-6.85) + 0.05, -6.85, 1.3, 0.1, 0.55, capWood);
+
+  // Hydraulic crane forward of the well, its jib stowed aft over the load with the hook hanging clear of it
+  const craneDeck = deckAt(3.55);
+  b.cylinder(0.75, craneDeck + 0.55, 3.55, 0.17, 1.1, 'y', 8, craneOchre);
+  b.box(0.75, craneDeck + 1.2, 3.55, 0.4, 0.2, 0.5, craneOchre);
+  b.beam([0.75, craneDeck + 1.23, 3.4], [0.3, 2.1, -3.2], 0.16, craneOchre);
+  b.beam([0.75, craneDeck + 0.56, 3.3], [0.66, craneDeck + 1.19, 2.5], 0.07, steel);
+  b.beam([0.3, 2.03, -3.2], [0.3, 1.7, -3.2], 0.03, ironDark);
+  b.box(0.3, 1.65, -3.2, 0.1, 0.1, 0.1, ironDark);
+
+  // The load, port (-x) and starboard (+x), in rows along the well
+  const pallet = (x: number, z: number): number => {
+    const y = deckAt(z);
+    b.box(x, y + 0.07, z, 1.1, 0.14, 0.95, palletWood);
+    return y + 0.14;
+  };
+  const wrapped = (x: number, z: number): void => {
+    const top = pallet(x, z);
+    b.box(x, top + 0.24, z, 1.04, 0.48, 0.9, kraft);
+    b.box(x, top + 0.69, z, 1.02, 0.42, 0.88, wrap);
+  };
+  const bottled = (x: number, z: number): void => {
+    const top = pallet(x, z);
+    for (let k = 0; k < 3; k += 1) b.box(x, top + 0.15 + 0.3 * k, z, 1.0 - 0.03 * k, 0.29, 0.88 - 0.03 * k, water);
+  };
+  const kegs = (x: number, z: number): void => {
+    const top = pallet(x, z);
+    for (const dx of [-0.27, 0.27]) for (const dz of [-0.24, 0.24]) b.cylinder(x + dx, top + 0.28, z + dz, 0.2, 0.56, 'y', 7, keg);
+  };
+  const crates = (x: number, z: number, first: number): void => {
+    const y = deckAt(z);
+    let n = 0;
+    for (const dx of [-0.25, 0.25]) {
+      for (const dz of [-0.22, 0.22]) {
+        const colour = (first + n) % 2 === 0 ? crateRed : crateYellow;
+        const high = 3 + ((first + n) % 2);
+        for (let k = 0; k < high; k += 1) b.box(x + dx, y + 0.15 + 0.3 * k, z + dz, 0.42, 0.28, 0.38, colour);
+        n += 1;
+      }
+    }
+  };
+  const tarped = (x: number, z: number): void => {
+    const top = pallet(x, z);
+    b.box(x, top + 0.3, z, 1.08, 0.6, 0.96, tarp);
+    b.box(x, top + 0.66, z, 0.86, 0.12, 0.76, tarp);
+  };
+  const empties = (x: number, z: number): void => {
+    const y = deckAt(z);
+    for (let k = 0; k < 4; k += 1) b.box(x, y + 0.07 + 0.14 * k, z, 1.1, 0.13, 0.95, palletWood);
+  };
+  bottled(-0.66, 2.35);
+  wrapped(0.66, 2.35);
+  kegs(-0.66, 1.2);
+  crates(0.66, 1.2, 0);
+  wrapped(-0.66, 0.05);
+  bottled(0.66, 0.05);
+  crates(-0.66, -1.1, 1);
+  kegs(0.66, -1.1);
+  tarped(-0.66, -2.25);
+  wrapped(0.66, -2.25);
+  empties(-0.66, -3.4);
+
+  return b.finish('venice-cargo-barge', 'Venetian Mototopo Cargo Boat', 'vessel', [glass, lamp]);
 }
 
 /** Veritas Municipal Waste Barge (13.5 m × 3.2 m × 2.3 m). */

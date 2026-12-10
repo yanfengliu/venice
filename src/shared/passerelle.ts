@@ -12,6 +12,9 @@ export const PASSERELLA_DECK_H = 1.48;
 export const PASSERELLA_RAMP_LEN = 2.6;
 
 export interface PasserellaRamp {
+  /** The street edge the ramp runs down, from its `a` end when `atA` (the passerella end). */
+  readonly edge: number;
+  readonly atA: boolean;
   readonly ax: number;
   readonly ay: number;
   readonly bx: number;
@@ -58,7 +61,7 @@ export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
     }
   }
   const ramps: PasserellaRamp[] = [];
-  const addRamp = (pn: number, on: number, bothEnds: boolean): void => {
+  const addRamp = (edge: number, pn: number, on: number, bothEnds: boolean): void => {
     const ax = streets.nodes[pn * 3];
     const ay = streets.nodes[pn * 3 + 1];
     const ox = streets.nodes[on * 3];
@@ -84,6 +87,8 @@ export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
     const by = ay + uy * endD;
     const zB = elevationAt(bx, by);
     ramps.push({
+      edge,
+      atA: streets.edges[edge].a === pn,
       ax: rx0,
       ay: ry0,
       bx,
@@ -100,14 +105,15 @@ export function buildPasserellaRamps(streets?: Streets): PasserellaRamp[] {
       maxY: Math.max(ry0, by) + PASSERELLA_HALF_W + 0.5,
     });
   };
-  for (const e of streets.edges) {
+  for (let ei = 0; ei < streets.edges.length; ei += 1) {
+    const e = streets.edges[ei];
     if (e.passerella || e.kind === 'bridge') continue;
     const aP = passNodes.has(e.a);
     const bP = passNodes.has(e.b);
     if (!aP && !bP) continue;
     const both = aP && bP;
-    if (aP) addRamp(e.a, e.b, both);
-    if (bP) addRamp(e.b, e.a, both);
+    if (aP) addRamp(ei, e.a, e.b, both);
+    if (bP) addRamp(ei, e.b, e.a, both);
   }
   return ramps;
 }

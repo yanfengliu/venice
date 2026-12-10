@@ -8,6 +8,9 @@ import { elevationAt } from '../../shared/sestieri.ts';
 import { crowdSpeedFactor } from '../behaviour/crowd.ts';
 import { CONFIG } from '../config.ts';
 
+/** `slopeOnEdge` measures the rise over this far either side of the point (m): a step's height shows over a pace. */
+const SLOPE_SPAN_M = 0.25;
+
 export interface WalkAdjEdge {
   edgeIdx: number;
   to: number;
@@ -605,6 +608,21 @@ export class WalkNet {
       path.reverse();
     }
     return path;
+  }
+
+  /** How steeply the walking surface rises or falls along edge `edgeIdx` at `t` (0 at its a end, 1 at its b end), in
+   *  metres of height per metre walked, over `SLOPE_SPAN_M` either side; 0 off a bridge, where streets are flat. */
+  slopeOnEdge(edgeIdx: number, t: number, passerelleDeployed = false): number {
+    if (this.edgeBridgeIdx[edgeIdx] === -1) return 0;
+    const e = this.streets.edges[edgeIdx];
+    // (`t` runs along the straight line between the edge's nodes, as in `elevationOnEdge`.)
+    const len = Math.hypot(this.x(e.b) - this.x(e.a), this.y(e.b) - this.y(e.a));
+    if (len < 1e-6) return 0;
+    const dt = Math.min(0.5, SLOPE_SPAN_M / len);
+    const t0 = Math.max(0, t - dt);
+    const t1 = Math.min(1, t + dt);
+    if (t1 - t0 < 1e-9) return 0;
+    return Math.abs(this.elevationOnEdge(edgeIdx, t1, passerelleDeployed) - this.elevationOnEdge(edgeIdx, t0, passerelleDeployed)) / ((t1 - t0) * len);
   }
 
   /** Shared 3D walking surface elevation matching rendered bridge arches and deployed Acqua Alta passerelle. */

@@ -11,7 +11,7 @@ import { PRESETS, presetById } from '../src/app/presets.ts';
 import { MeshBuilder, fillFlatPolygon, rgb } from '../src/render/builder.ts';
 import { BirdsLayer } from '../src/render/dynamic/birds-layer.ts';
 import { PeopleLayer } from '../src/render/dynamic/people-layer.ts';
-import { VesselLayer } from '../src/render/dynamic/vessel-layer.ts';
+import { VesselLayer, WAKE_MIN_INTENSITY } from '../src/render/dynamic/vessel-layer.ts';
 import {
   assertRequiredModels,
   CHARACTER_MODEL_IDS,
@@ -778,32 +778,37 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     );
     smCam.lookAt(smView.x, smH, -smView.y);
     smCam.updateMatrixWorld(true);
-    const vLayer = new VesselLayer(models);
-    const wakes = vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 10, smView.x, smView.y, smCam);
     const frustum = new THREE.Frustum().setFromProjectionMatrix(
       new THREE.Matrix4().multiplyMatrices(smCam.projectionMatrix, smCam.matrixWorldInverse),
     );
-    const inFrustumMoving = sim.marine.vessels.filter((v) => {
-      if (v.wakeIntensity <= 0.02 && v.waterSpeedMs <= 0.8 && v.groundSpeedMs <= 0.8) return false;
+    const wakeInView = (v: (typeof sim.marine.vessels)[number]): boolean => {
+      if (v.wakeIntensity <= WAKE_MIN_INTENSITY) return false;
       const dx = Math.cos(v.heading);
       const dy = Math.sin(v.heading);
       const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
       const wx = v.x - dx * back;
       const wy = v.y - dy * back;
       return frustum.containsPoint(new THREE.Vector3(wx, sim.tide.lagoonLevelM, -wy));
-    });
+    };
+    // Only a boat near its hull speed leaves a wake to draw (physics.ts wakeIntensityFor), none at canal speeds, so
+    // run on, for half an hour at most, until one crosses the view: the check below then has wakes to allocate.
+    for (let s = 0; s < 1800 && !sim.marine.vessels.some(wakeInView); s += 1) sim.step();
+    const vLayer = new VesselLayer(models);
+    const wakes = vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 10, smView.x, smView.y, smCam);
+    const inFrustumMoving = sim.marine.vessels.filter(wakeInView);
     const inFrustumWakes = wakes.filter((w) => frustum.containsPoint(new THREE.Vector3(w.x, sim.tide.lagoonLevelM, -w.y)));
     expect(inFrustumMoving.length).toBeGreaterThan(0);
     expect(inFrustumWakes.length).toBe(Math.min(MAX_WAKES, inFrustumMoving.length));
     // F45: Even at 5,200 m full-lagoon Overview zoom, 100% of ALL wake-producing in-frustum vessels (including head-current
-    // craft with low groundSpeedMs but high waterSpeedMs/wakeIntensity!) receive wakes (Round 9 Finding 9)
+    // craft with low groundSpeedMs but high waterSpeedMs/wakeIntensity!) receive wakes (Round 9 Finding 9). A vessel makes
+    // a wake when the simulation says so (wakeIntensity, physics.ts wakeIntensityFor), whatever its speed over ground.
     const wideCam = new THREE.PerspectiveCamera(42, 1920 / 1080, 3, 20_000);
     wideCam.position.set(0, 3500, 3800);
     wideCam.lookAt(0, 0, 0);
     wideCam.updateMatrixWorld(true);
     const wideWakes = vLayer.update(sim.marine.vessels, sim.tide.lagoonLevelM, 0, 10, 0, 0, wideCam);
     const allWakeProducers = sim.marine.vessels.filter(
-      (v) => v.wakeIntensity > 0.02 || v.waterSpeedMs > 0.8 || v.groundSpeedMs > 0.8,
+      (v) => v.wakeIntensity > WAKE_MIN_INTENSITY,
     );
     expect(MAX_WAKES).toBeGreaterThanOrEqual(sim.marine.vessels.length);
     expect(wideWakes.length).toBe(allWakeProducers.length);
@@ -1480,7 +1485,8 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     auditPeopleSnapshot(sim.people.people, 780);
     expect(pLayer.renderedCount().people).toBeGreaterThan(200);
     // Also check seed 53 spawn (05:00:00, resident 271 & bridge-over-water nodes) and 06:39:25 / 06:46:40,
-    // seed 7 @ 07:03:38 & 07:04:16 (porter 8 cart on bridge 680 & stone approach), and seed 13 Acqua Alta passerella (resident 412)!
+    // seed 7 @ 07:03:38 & 07:04:16 (porter 8 cart on bridge 680 & stone approach), and seed 13 Acqua Alta passerelle at 10:00,
+    // when the surge on the rising spring tide (high water 11:36) stands over the Piazza!
     const sim53 = new Sim(layout, { seed: 53, startTime: 5 * 3600 });
     auditPeopleSnapshot(sim53.people.people, 0);
     sim53.run(5965);
@@ -1492,7 +1498,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     auditPeopleSnapshot(sim7m.people.people, 0);
     sim7m.run(38);
     auditPeopleSnapshot(sim7m.people.people, 0);
-    const sim13p = new Sim(layout, { seed: 13, startTime: 8 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
+    const sim13p = new Sim(layout, { seed: 13, startTime: 10 * 3600, weather: 'acqua-alta', moseMode: 'lowered' });
     expect(sim13p.tide.passerelleDeployed).toBe(true);
     auditPeopleSnapshot(sim13p.people.people, 0, true);
     expect(overWaterPeople).toBe(0);
@@ -1995,9 +2001,11 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const sim = new Sim(layout, { seed: 7, startTime: 11.25 * 3600, weather: 'clear', moseMode: 'auto' });
     sim.run(120);
 
-    // 1. Sim-level walking continuity: across 300 ticks, zero walking pedestrians teleport > maxWalkSpeed * dt + 0.15 m
+    // 1. Sim-level walking continuity: across 300 ticks, zero walking pedestrians teleport further than the fastest
+    //    walker can go in a tick (the fastest pace, plus drifting sideways across the street) + 0.15 m
     let simWalkTeleports = 0;
-    const maxWalkStep = Math.max(CONFIG.people.walkSpeedResidentMs, CONFIG.people.walkSpeedTouristMs, CONFIG.people.walkSpeedPorterMs) * CONFIG.dt + 0.15;
+    const fastestPace = Math.max(CONFIG.people.walkSpeedResidentMs, CONFIG.people.walkSpeedTouristMs, CONFIG.people.walkSpeedPorterMs) * CONFIG.people.paceClamp.max;
+    const maxWalkStep = (fastestPace + CONFIG.people.laneShiftMs) * CONFIG.dt + 0.15;
     const prevPos = new Map<number, { x: number; y: number; walking: boolean }>();
     const isWalkState = (st: string): boolean => st === 'walking' || st === 'porter-to-wharf' || st === 'porter-delivering';
     for (let s = 0; s < 300; s += 1) {
@@ -2083,7 +2091,9 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
       const pObj = personById.get(id);
       if (!pObj || !isWalkState(pObj.state) || pObj.speedMs < 0.6 || pts.length !== alphas.length) continue;
       const totalD = Math.hypot(pts[4].x - pts[0].x, pts[4].y - pts[0].y);
-      if (totalD > 2.5) {
+      // The fastest walker's tick, plus the 1.12 m the old 2.5 m bound allowed beyond a 1.38 m/s walk, when everyone
+      // walked at 1.38 m/s.
+      if (totalD > (fastestPace + CONFIG.people.laneShiftMs) * CONFIG.dt + 1.12) {
         teleportWalkers += 1;
         continue;
       }
@@ -2096,7 +2106,10 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
         const dz = Math.abs(pts[k].z - pts[k - 1].z);
         if (d > maxSub) maxSub = d;
         if (dz > maxSubZ) maxSubZ = dz;
-        if (d < minSub) minSub = d;
+        // Frozen means stopping dead for a sub-frame. A walker dropping off a bridge abutment, feet held at the
+        // step's edge while they come down, is moving.
+        const moved = Math.hypot(d, dz);
+        if (moved < minSub) minSub = moved;
       }
       const simDz = Math.abs(pObj.z - (prevSimZ.get(id) ?? pObj.z));
       if (minSub < 0.02) frozenWalkers += 1;
@@ -2535,6 +2548,32 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
     const rcStatic = new THREE.Raycaster();
     let swungTests = 0;
     let swungHits = 0;
+    // Everyone drawn, as an upright 0.6 m cylinder over their feet (a full stride's reach). A sampled leg must be in clear view of the pick
+    // camera: a click on someone standing in front of it rightly picks them, and two walkers can share a spot (on a
+    // bridge's middle line, one overtaking another).
+    const drawnBodies: { pid: number; x: number; y: number; z: number; h: number }[] = [];
+    for (const m of peopleLayer.crowdMeshes) {
+      const ids = m.userData.personIds as number[];
+      for (let i = 0; i < m.count; i += 1) {
+        m.getMatrixAt(i, tmpM);
+        const e = tmpM.elements;
+        drawnBodies.push({ pid: ids[i], x: e[12], y: e[13], z: e[14], h: 1.9 * Math.hypot(e[4], e[5], e[6]) });
+      }
+    }
+    const inClearView = (pid: number, from: THREE.Vector3, to: THREE.Vector3): boolean => {
+      const steps = Math.ceil(from.distanceTo(to) / 0.05);
+      for (const b of drawnBodies) {
+        if (b.pid === pid || Math.hypot(b.x - to.x, b.z - to.z) > 3.5) continue;
+        for (let k = 0; k <= steps; k += 1) {
+          const t = k / steps;
+          const px = from.x + (to.x - from.x) * t;
+          const py = from.y + (to.y - from.y) * t;
+          const pz = from.z + (to.z - from.z) * t;
+          if (py >= b.y && py <= b.y + b.h && Math.hypot(px - b.x, pz - b.z) < 0.6) return false;
+        }
+      }
+      return true;
+    };
     for (const pMesh of peopleLayer.crowdMeshes) {
       const posAttr = pMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
       const idxAttr = pMesh.geometry.getIndex();
@@ -2579,6 +2618,7 @@ describe('Venice 3D geometry, winding, models and occlusion-aware picking', asyn
           const ndc = cent.clone().project(pickCam);
           rcStatic.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), pickCam);
           if (rcStatic.intersectObject(pMesh, false).length > 0) continue;
+          if (!inClearView(pid, pickCam.position, cent)) continue;
           const picked = pickEntity(sim, pickCam, (ndc.x * 0.5 + 0.5) * 2560, (-ndc.y * 0.5 + 0.5) * 1440, 2560, 1440, [], vesselLayer.group, peopleLayer.group);
           swungTests += 1;
           if (picked?.kind === 'person' && picked.id === pid) swungHits += 1;

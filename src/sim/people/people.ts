@@ -8,15 +8,18 @@
 // - Handcart porters physically travel to exact wharf and business street nodes (0 remote completions).
 // - Zero-length trips (such as departing from one's arrival portal) run through the same arrival handler.
 
-import type { Layout, Pier, Stazio } from '../../shared/layout.ts';
-import { chooseNextActivity, chooseTravelMode, chooseVenueIndex, type ActivityGoal } from '../behaviour/choice.ts';
-import { clamp } from '../behaviour/geometry.ts';
+import type { CampoPlace, Layout, Pier, Stazio } from '../../shared/layout.ts';
+import { buildPasserellaRamps } from '../../shared/passerelle.ts';
+import { chooseNextActivity, chooseTravelMode, chooseVenueIndex, pickWeighted, type ActivityGoal } from '../behaviour/choice.ts';
+import { angleDiff, clamp, turnToward } from '../behaviour/geometry.ts';
 import { DEFERRED_PATH, WalkNet } from '../city/walk-net.ts';
 import { CONFIG } from '../config.ts';
 import type { BusinessState, EconomySim, WharfCrateTask } from '../economy/economy.ts';
 import type { MarineSim, Vessel } from '../marine/marine.ts';
 import type { Rng } from '../rng.ts';
 import type { TideSim } from '../water/tide.ts';
+import { StandingSpots } from './spots.ts';
+import { hash01, hashInt, traitsFor } from './traits.ts';
 
 export type PersonRole = 'resident' | 'overnight' | 'daytripper' | 'worker' | 'porter';
 
@@ -81,6 +84,77 @@ export interface Person {
   /** True ONLY after porter physically reached the wharf and moved crates onto their handcart (F8). */
   cartPickedUp: boolean;
   assignedWharfId: string | null;
+  /** Own walking pace on open paving (m/s), fixed for life; streets, crowds, floods and turning slow it. */
+  paceMs: number;
+  /** Body size relative to the model's, fixed for life. */
+  stature: number;
+  /** Side of the street this person keeps to, -1 (left) to 1 (right), fixed for life. */
+  laneSide: number;
+  /** Seed for the person's small choices (where they stand, which way they face), fixed for life. */
+  seed: number;
+  /** Sideways offset from the walking line (m), drifting toward the person's own side of the street. */
+  laneX: number;
+  laneY: number;
+  /** Inside a home, hotel, shop, café or museum while visiting: not out in the street. */
+  inside: boolean;
+  /** Standing place off the walking line: walking out to it, standing at it, walking back from it to `spotNode`, or
+   *  standing at the node itself ('node') when there is no free place or the stop is short. */
+  spotLeg: SpotLeg;
+  spotNode: number;
+  /** Index of the place held at `spotNode` (-1 when none is held). */
+  spotIdx: number;
+  /** The way between where the person stood at `spotNode` (first point) and the place (last), flat [x, y, z, ...],
+   *  its length, and how far along it the person is (m). */
+  spotRoute: number[];
+  spotRouteM: number;
+  spotPosM: number;
+  /** The way the person turns to face while standing. */
+  faceHeading: number;
+}
+
+export type SpotLeg = 'none' | 'out' | 'at' | 'back' | 'node';
+
+const SPOT_LEG_CODES: Record<SpotLeg, number> = { none: 0, out: 1, at: 2, back: 3, node: 4 };
+
+/** The route of someone holding no standing place (shared, never written). */
+const NO_ROUTE: number[] = [];
+
+export function isRiding(state: PersonState): boolean {
+  return state === 'riding-vaporetto' || state === 'riding-taxi' || state === 'riding-gondola';
+}
+
+/** Whether a person is out in the street to be seen: not aboard a boat, not inside a home, hotel, shop or café, and
+ *  not a porter waiting indoors at night. */
+export function isOnStreet(p: Person): boolean {
+  if (isRiding(p.state)) return false;
+  return !(p.inside && p.spotLeg === 'none' && (p.state === 'visiting' || p.state === 'porter-idle'));
+}
+
+/** How much of their pace a person keeps while turning from `heading` to face `want`: all of it within
+ *  `slowTurnRad`, none when facing the opposite way. */
+function turnPaceFactor(heading: number, want: number): number {
+  const err = Math.abs(angleDiff(want, heading));
+  const slow = CONFIG.people.slowTurnRad;
+  return err <= slow ? 1 : Math.max(0, (Math.PI - err) / (Math.PI - slow));
+}
+
+/** `laneRoom` tests a street every this many metres along it, and cuts a walker's offset back by these shares. */
+const LANE_SAMPLE_M = 1.5;
+const LANE_ROOM_SHARES = [1, 0.75, 0.5, 0.25] as const;
+/** `laneRoom` looks for a bridge's foot beside the lane every this many metres along it (a foot is narrow). */
+const LANE_BRIDGE_SAMPLE_M = 0.5;
+/** Walkers keep to the middle line this far past where their lane would pass a bridge's foot or the foot of a deployed
+ *  passerella's boarding ramp. */
+const LANE_CLEAR_MARGIN_M = 0.5;
+
+/** Length of a flat [x, y, z, ...] route on the ground. */
+function routeLength(route: readonly number[]): number {
+  let total = 0;
+  for (let i = 0; i + 5 < route.length; i += 3) {
+    const len = Math.hypot(route[i + 3] - route[i], route[i + 4] - route[i + 1]);
+    if (len >= 1e-9) total += len;
+  }
+  return total;
 }
 
 const FIRST_NAMES = [
@@ -145,7 +219,24 @@ export class PeopleSim {
   private readonly edgePorterMult: Float64Array;
   private readonly edgeWalkStamp: Int32Array;
   private readonly edgePorterStamp: Int32Array;
+  /** How far off a street's middle line a walker may keep (m): none on bridges, steps and passerelle. */
+  private readonly laneHalf: Float64Array;
+  /** `laneRoom` results, two per edge (right, then left of its a-to-b way); -1 until first asked for. */
+  private readonly laneRooms: Float64Array;
+  /** For each street edge's a and b ends, how far from that end the edge runs down a passerella's boarding ramp, and
+   *  the margin past its foot (0 where no ramp starts). */
+  private readonly rampZoneA: Float64Array;
+  private readonly rampZoneB: Float64Array;
+  /** For each street edge and side (`k` as in `laneRooms`), how far from its a end (`[k * 2]`) and b end
+   *  (`[k * 2 + 1]`) the lane on that side passes beside a bridge's foot, and the margin past it; set with the room. */
+  private readonly laneBridgeZones: Float64Array;
+  private readonly spots: StandingSpots;
+  private readonly campoWeights: Float64Array;
   private slowTickStamp = 0;
+  /** Results of `laneTarget` and `placeOnRoute` (scratch). */
+  private laneTx = 0;
+  private laneTy = 0;
+  private routeHeading = 0;
 
   constructor(layout: Layout, rng: Rng, economy: EconomySim, marine: MarineSim, startSecondsOfDay: number) {
     this.layout = layout;
@@ -169,6 +260,23 @@ export class PeopleSim {
     this.rng = rng;
     this.economy = economy;
     this.marine = marine;
+    this.laneHalf = new Float64Array(nEdges);
+    for (let i = 0; i < nEdges; i += 1) {
+      const e = layout.streets.edges[i];
+      const overBridge = e.kind === 'bridge' || e.kind === 'steps' || e.passerella === true || this.walkNet.edgeBridgeIdx[i] !== -1;
+      this.laneHalf[i] = overBridge ? 0 : clamp(e.width / 2 - CONFIG.people.laneWallClearM, 0, CONFIG.people.laneMaxOffsetM);
+    }
+    this.laneRooms = new Float64Array(nEdges * 2).fill(-1);
+    this.laneBridgeZones = new Float64Array(nEdges * 4);
+    this.rampZoneA = new Float64Array(nEdges);
+    this.rampZoneB = new Float64Array(nEdges);
+    for (const r of buildPasserellaRamps(layout.streets)) {
+      const zone = r.len + LANE_CLEAR_MARGIN_M;
+      if (r.atA) this.rampZoneA[r.edge] = Math.max(this.rampZoneA[r.edge], zone);
+      else this.rampZoneB[r.edge] = Math.max(this.rampZoneB[r.edge], zone);
+    }
+    this.spots = new StandingSpots(this.walkNet, layout, (x, y, clearM) => marine.isOpenGround(x, y, clearM));
+    this.campoWeights = new Float64Array(layout.places.campi.length);
 
     const santaLucia = layout.streets.portals.find((p) => p.id === 'santa-lucia') ?? layout.streets.portals[0];
     this.centroComp = this.walkNet.component[santaLucia.streetNode];
@@ -222,6 +330,8 @@ export class PeopleSim {
 
   private spawnPerson(role: PersonRole, startNode: number, homeNode: number, portalNode: number, extra: Partial<Person> = {}): Person {
     const id = this.nextPersonId++;
+    const seed = hashInt(Math.floor(this.rng.next() * 4294967296), id);
+    const traits = traitsFor(role, seed);
     const x = this.walkNet.x(startNode);
     const y = this.walkNet.y(startNode);
     const z = this.walkNet.elev(startNode);
@@ -275,6 +385,20 @@ export class PeopleSim {
       cartTask: null,
       cartPickedUp: false,
       assignedWharfId: null,
+      paceMs: traits.paceMs,
+      stature: traits.stature,
+      laneSide: traits.laneSide,
+      seed,
+      laneX: 0,
+      laneY: 0,
+      inside: false,
+      spotLeg: 'none',
+      spotNode: -1,
+      spotIdx: -1,
+      spotRoute: NO_ROUTE,
+      spotRouteM: 0,
+      spotPosM: 0,
+      faceHeading: 0,
       ...extra,
     };
     p.budgetEur = p.budgetCents / 100;
@@ -321,6 +445,7 @@ export class PeopleSim {
       const start = hour >= 7 && hour <= 21 ? this.randomCentroNode() : home;
       this.spawnPerson('resident', start, home, home, {
         dwellRemainingS: this.rng.range(3, 90),
+        inside: start === home,
       });
     }
 
@@ -339,6 +464,7 @@ export class PeopleSim {
         checkoutDay: 0,
         hotelNightPaidDay: 0,
         dwellRemainingS: this.rng.range(5, 110),
+        inside: start === home,
       });
       if (hotel) {
         const booking = this.economy.bookHotelNight(hotel, guest.budgetCents, this.marine, true);
@@ -356,8 +482,8 @@ export class PeopleSim {
       const portals = this.layout.streets.portals.filter((p) => this.walkNet.component[p.streetNode] === this.centroComp);
       for (let i = 0; i < initialTrippers; i += 1) {
         const portal = portals[i % Math.max(1, portals.length)];
-        const campo = this.rng.pick(this.layout.places.campi);
-        const start = this.walkNet.component[campo.streetNode] === this.centroComp ? campo.streetNode : this.randomCentroNode();
+        const campo = this.pickCampo('daytripper', -1, this.rng.next());
+        const start = campo ? campo.streetNode : this.randomCentroNode();
         const tripper = this.spawnPerson('daytripper', start, portal.streetNode, portal.streetNode, {
           stopsDone: this.rng.int(0, 2),
           dwellRemainingS: this.rng.range(3, 60),
@@ -378,10 +504,7 @@ export class PeopleSim {
       if (p.state === 'riding-vaporetto' && p.ridingVesselId === vessel.id && p.destPierId === pierId) {
         this.marine.alightTrackedPassenger(vessel, p.id);
         p.ridingVesselId = -1;
-        p.nodeId = pier.streetNode;
-        p.x = this.walkNet.x(p.nodeId);
-        p.y = this.walkNet.y(p.nodeId);
-        p.z = this.walkNet.elev(p.nodeId);
+        this.placeAtNode(p, pier.streetNode);
         p.destPierId = null;
         p.waitPierId = null;
         p.pendingMode = 'walk';
@@ -466,21 +589,15 @@ export class PeopleSim {
     p.destPierId = null;
     if (completed) {
       if (destPier && this.walkNet.component[destPier.streetNode] === this.centroComp) {
-        p.nodeId = destPier.streetNode;
+        this.placeAtNode(p, destPier.streetNode);
       } else {
         const cn = this.marine.net.nodes[canalNode];
-        p.nodeId = this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y);
+        this.placeAtNode(p, this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y));
       }
-      p.x = this.walkNet.x(p.nodeId);
-      p.y = this.walkNet.y(p.nodeId);
-      p.z = this.walkNet.elev(p.nodeId);
     } else if (wasAboard) {
       // Interrupted while aboard: disembark on the bank beside the taxi's ACTUAL canal node, NEVER teleport to destPier (F13)
       const cn = this.marine.net.nodes[canalNode];
-      p.nodeId = this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y);
-      p.x = this.walkNet.x(p.nodeId);
-      p.y = this.walkNet.y(p.nodeId);
-      p.z = this.walkNet.elev(p.nodeId);
+      this.placeAtNode(p, this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y));
     }
     // If !completed && !wasAboard (e.g. cancelled while waiting-taxi): leave p.nodeId untouched (0 m jump, F13)!
 
@@ -514,21 +631,15 @@ export class PeopleSim {
     p.waitStazioId = null;
     if (completed) {
       if (st && canalNode === st.canalNode && this.walkNet.component[st.streetNode] === this.centroComp) {
-        p.nodeId = st.streetNode;
+        this.placeAtNode(p, st.streetNode);
       } else {
         const cn = this.marine.net.nodes[canalNode];
-        p.nodeId = this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y);
+        this.placeAtNode(p, this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y));
       }
-      p.x = this.walkNet.x(p.nodeId);
-      p.y = this.walkNet.y(p.nodeId);
-      p.z = this.walkNet.elev(p.nodeId);
     } else if (wasAboard) {
       // Interrupted mid-canal: disembark onto the bank beside the gondola's ACTUAL canal node, NEVER teleport to stazio (F13)
       const cn = this.marine.net.nodes[canalNode];
-      p.nodeId = this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y);
-      p.x = this.walkNet.x(p.nodeId);
-      p.y = this.walkNet.y(p.nodeId);
-      p.z = this.walkNet.elev(p.nodeId);
+      this.placeAtNode(p, this.nearestCentroStreetNode(cn ? cn.x : vessel.x, cn ? cn.y : vessel.y));
     }
     p.stopsDone += 1;
     p.state = 'visiting';
@@ -546,8 +657,31 @@ export class PeopleSim {
       const b = this.economy.byId.get(p.targetBizId);
       if (b) return b.site.streetNode;
     }
-    const campo = this.rng.pick(this.layout.places.campi);
-    return this.walkNet.component[campo.streetNode] === this.centroComp ? campo.streetNode : p.homeNode;
+    const campo = this.pickCampo(p.role, p.homeNode, this.rng.next());
+    return campo ? campo.streetNode : p.homeNode;
+  }
+
+  /** A campo to go and see, drawn with `u`: visitors are drawn to the sights, residents to their own campi, nearer
+   *  ones more (`CONFIG.people.campoAppeal`). Null if no campo can be walked to. */
+  private pickCampo(role: PersonRole, homeNode: number, u: number): CampoPlace | null {
+    const campi = this.layout.places.campi;
+    const appeal = CONFIG.people.campoAppeal;
+    const local = role === 'resident' || role === 'worker' || role === 'porter';
+    const table = local ? appeal.resident : appeal.visitor;
+    const w = this.campoWeights;
+    const hx = homeNode >= 0 ? this.walkNet.x(homeNode) : 0;
+    const hy = homeNode >= 0 ? this.walkNet.y(homeNode) : 0;
+    for (let k = 0; k < campi.length; k += 1) {
+      const c = campi[k];
+      if (this.walkNet.component[c.streetNode] !== this.centroComp) {
+        w[k] = 0;
+        continue;
+      }
+      const base = table[c.id] ?? 0;
+      w[k] = local && homeNode >= 0 ? base * Math.exp(-Math.hypot(c.x - hx, c.y - hy) / appeal.residentReachM) : base;
+    }
+    const k = pickWeighted(w, u);
+    return k >= 0 ? campi[k] : null;
   }
 
   private nearestMainPier(x: number, y: number): Pier | null {
@@ -669,12 +803,15 @@ export class PeopleSim {
         }
         p.stopsDone += 1;
         p.state = 'visiting';
+        p.inside = true;
         p.dwellRemainingS = this.rng.range(480, 1200);
         return false;
       }
     }
 
     // 5. Arrived at a business: execute atomic checkout validating open hours, stock & buyer funds!
+    let servedIndoors = false;
+    let turnedAway = false;
     if (p.targetBizId) {
       const biz = this.economy.byId.get(p.targetBizId);
       if (biz && p.nodeId === biz.site.streetNode) {
@@ -695,16 +832,22 @@ export class PeopleSim {
             biz.currentCustomers += 1;
             p.checkedInBizId = biz.site.id;
           }
+          // Shops, cafés, bars, restaurants and museums are visited inside; a market is a row of stalls in the open.
+          servedIndoors = biz.site.kind !== 'market';
         } else {
           p.targetBizId = null;
+          turnedAway = true;
         }
       }
     }
 
     p.stopsDone += 1;
     p.state = 'visiting';
-    p.dwellRemainingS =
-      p.goal === 'home'
+    p.inside = servedIndoors || (p.goal === 'home' && p.nodeId === p.homeNode);
+    p.dwellRemainingS = turnedAway
+      ? // Closed, sold out or too dear: a short look round outside, then something else.
+        this.rng.range(30, 150)
+      : p.goal === 'home'
         ? this.rng.range(900, 2400)
         : p.goal === 'restaurant' || p.goal === 'museum'
           ? this.rng.range(900, 2100)
@@ -714,6 +857,7 @@ export class PeopleSim {
 
   /** Returns true if the person departed Venice immediately (zero-length departure). */
   private planNextGoal(p: Person, index: number, hour: number, tide: TideSim): boolean {
+    p.inside = false;
     // Release occupancy ONLY if this person was actually admitted via serveCustomer (F35)
     if (p.checkedInBizId) {
       const prev = this.economy.byId.get(p.checkedInBizId);
@@ -803,8 +947,8 @@ export class PeopleSim {
     } else if (goal === 'home') {
       destNode = p.homeNode;
     } else if (goal === 'campo') {
-      const c = this.rng.pick(this.layout.places.campi);
-      destNode = this.walkNet.component[c.streetNode] === this.centroComp ? c.streetNode : this.randomCentroNode();
+      const c = this.pickCampo(p.role, p.homeNode, this.rng.next());
+      destNode = c ? c.streetNode : this.randomCentroNode();
     } else {
       // Discrete-choice venue selection across open, affordable businesses of that kind
       const pool = (this.economy.byKind.get(goal) ?? []).filter(
@@ -831,8 +975,10 @@ export class PeopleSim {
         p.targetBizId = chosen.site.id;
         destNode = chosen.site.streetNode;
       } else {
+        // Nothing of the kind open or affordable: go and see a campo instead.
         p.goal = 'campo';
-        destNode = this.randomCentroNode();
+        const c = this.pickCampo(p.role, p.homeNode, this.rng.next());
+        destNode = c ? c.streetNode : this.randomCentroNode();
       }
     }
 
@@ -940,9 +1086,10 @@ export class PeopleSim {
     return false;
   }
 
-  private stepPorterSlow(p: Person, dt: number, tide: TideSim): void {
+  private stepPorterSlow(p: Person, dt: number, tide: TideSim, hour: number): void {
     if (p.state !== 'porter-idle') return;
     p.speedMs = 0;
+    p.inside = hour < CONFIG.people.porterDayStartH || hour >= CONFIG.people.porterDayEndH;
     p.dwellRemainingS -= dt;
     if (p.dwellRemainingS > 0) return;
 
@@ -972,6 +1119,7 @@ export class PeopleSim {
     }
     p.cartTask = task;
     p.cartPickedUp = false;
+    p.inside = false;
     if (path.length > 0) {
       p.path = path;
       p.pathIdx = 0;
@@ -1087,35 +1235,22 @@ export class PeopleSim {
       p.speedMs = 0;
       return;
     }
-    const baseSpeed = isPorter
-      ? CONFIG.people.walkSpeedPorterMs
-      : p.role === 'resident' || p.role === 'worker'
-        ? CONFIG.people.walkSpeedResidentMs
-        : CONFIG.people.walkSpeedTouristMs;
-
-    const edgeIdx = p.path[p.pathIdx];
-    // Reads the symmetric Pass-1 edgeOccupancy snapshot (cached per 1 Hz second across all 10 Hz movement sub-steps!)
-    const spd = baseSpeed * this.edgeSpeedMult(edgeIdx, tide, isPorter);
-    p.speedMs = spd;
-    const nextProg = p.edgeProgressM + spd * dt;
-    const curLen = this.edgeGeoLengths[edgeIdx];
     const edges = this.walkNet.streets.edges;
-    const nodes = this.walkNet.streets.nodes;
-    if (nextProg < curLen) {
-      p.edgeProgressM = nextProg;
-      const curEdge = edges[edgeIdx];
-      const fromA = curEdge.a === p.nodeId;
-      const a3 = (fromA ? curEdge.a : curEdge.b) * 3;
-      const b3 = (fromA ? curEdge.b : curEdge.a) * 3;
-      const t = nextProg / curLen;
-      p.x = nodes[a3] + (nodes[b3] - nodes[a3]) * t;
-      p.y = nodes[a3 + 1] + (nodes[b3 + 1] - nodes[a3 + 1]) * t;
-      p.z = this.walkNet.elevationOnEdge(edgeIdx, fromA ? t : 1 - t, tide.passerelleDeployed);
-      p.heading = fromA ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx];
-      return;
-    }
-
-    p.edgeProgressM = nextProg;
+    const edgeIdx = p.path[p.pathIdx];
+    const fromA0 = edges[edgeIdx].a === p.nodeId;
+    const want0 = fromA0 ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx];
+    // Reads the symmetric Pass-1 edgeOccupancy snapshot (cached per 1 Hz second across all 10 Hz movement sub-steps!);
+    // someone still turning to face the street slows to turn, and on a bridge's steps they slow where it is steep.
+    const spd = this.stairSpeed(
+      p.paceMs * this.edgeSpeedMult(edgeIdx, tide, isPorter) * turnPaceFactor(p.heading, want0),
+      p.paceMs,
+      edgeIdx,
+      fromA0,
+      p.edgeProgressM,
+      tide.passerelleDeployed,
+    );
+    p.speedMs = spd;
+    p.edgeProgressM += spd * dt;
     while (p.pathIdx < pathLen && p.edgeProgressM >= this.edgeGeoLengths[p.path[p.pathIdx]]) {
       const doneIdx = p.path[p.pathIdx];
       const doneEdge = edges[doneIdx];
@@ -1123,24 +1258,428 @@ export class PeopleSim {
       p.nodeId = doneEdge.a === p.nodeId ? doneEdge.b : doneEdge.a;
       p.pathIdx += 1;
     }
-
+    const maxTurn = CONFIG.people.turnRateRadS * dt;
     if (p.pathIdx < pathLen) {
       const curIdx = p.path[p.pathIdx];
-      const curEdge = edges[curIdx];
-      const fromA = curEdge.a === p.nodeId;
-      const a3 = (fromA ? curEdge.a : curEdge.b) * 3;
-      const b3 = (fromA ? curEdge.b : curEdge.a) * 3;
-      const t = clamp(p.edgeProgressM / this.edgeGeoLengths[curIdx], 0, 1);
-      p.x = nodes[a3] + (nodes[b3] - nodes[a3]) * t;
-      p.y = nodes[a3 + 1] + (nodes[b3 + 1] - nodes[a3 + 1]) * t;
-      p.z = this.walkNet.elevationOnEdge(curIdx, fromA ? t : 1 - t, tide.passerelleDeployed);
-      p.heading = fromA ? this.edgeHeadingAB[curIdx] : this.edgeHeadingBA[curIdx];
+      const fromA = edges[curIdx].a === p.nodeId;
+      this.laneTarget(p, curIdx, fromA, p.edgeProgressM, tide.passerelleDeployed);
+      this.easeLane(p, dt);
+      this.placeOnEdge(p, curIdx, fromA, p.edgeProgressM, tide.passerelleDeployed);
+      p.heading = turnToward(p.heading, fromA ? this.edgeHeadingAB[curIdx] : this.edgeHeadingBA[curIdx], maxTurn);
     } else {
+      this.laneTx = 0;
+      this.laneTy = 0;
+      this.easeLane(p, dt);
+      const nodes = this.walkNet.streets.nodes;
       const n3 = p.nodeId * 3;
-      p.x = nodes[n3];
-      p.y = nodes[n3 + 1];
+      p.x = nodes[n3] + p.laneX;
+      p.y = nodes[n3 + 1] + p.laneY;
       p.z = this.walkNet.elev(p.nodeId);
+      p.heading = turnToward(p.heading, want0, maxTurn);
     }
+  }
+
+  /** The speed someone making `speed` along level ground keeps at `progM` along edge `edgeIdx` (walked from its a end
+   *  when `fromA`): where a bridge's steps are steep they slow to climb or descend no faster than
+   *  `CONFIG.people.stairClimbMs`, though never below `stairMinPaceShare` of their pace, nor faster than `speed`. */
+  private stairSpeed(speed: number, paceMs: number, edgeIdx: number, fromA: boolean, progM: number, passerelleDeployed: boolean): number {
+    if (this.walkNet.edgeBridgeIdx[edgeIdx] === -1) return speed;
+    const t = clamp(progM / this.edgeGeoLengths[edgeIdx], 0, 1);
+    const slope = this.walkNet.slopeOnEdge(edgeIdx, fromA ? t : 1 - t, passerelleDeployed);
+    if (speed * slope <= CONFIG.people.stairClimbMs) return speed;
+    return Math.min(speed, Math.max(CONFIG.people.stairClimbMs / slope, CONFIG.people.stairMinPaceShare * paceMs));
+  }
+
+  /** Puts `p` at `progM` along street edge `edgeIdx` (walked from its a end when `fromA`), off the middle line by their
+   *  lane offset. The one place a walker's position is worked out, so the whole-second path matches the sub-steps. */
+  private placeOnEdge(p: Person, edgeIdx: number, fromA: boolean, progM: number, passerelleDeployed: boolean): void {
+    const nodes = this.walkNet.streets.nodes;
+    const e = this.walkNet.streets.edges[edgeIdx];
+    const a3 = (fromA ? e.a : e.b) * 3;
+    const b3 = (fromA ? e.b : e.a) * 3;
+    const t = clamp(progM / this.edgeGeoLengths[edgeIdx], 0, 1);
+    p.x = nodes[a3] + (nodes[b3] - nodes[a3]) * t + p.laneX;
+    p.y = nodes[a3 + 1] + (nodes[b3 + 1] - nodes[a3 + 1]) * t + p.laneY;
+    p.z = this.walkNet.elevationOnEdge(edgeIdx, fromA ? t : 1 - t, passerelleDeployed);
+  }
+
+  /** The lane offset `p` makes for at `progM` along edge `edgeIdx` of their path (into `laneTx`, `laneTy`): their own
+   *  side of the street, as far over as the narrowest street within `laneLookaheadM` ahead allows, and the middle line
+   *  on and before a bridge, steps or a passerella and at the end of the walk. */
+  private laneTarget(p: Person, edgeIdx: number, fromA: boolean, progM: number, passerelleDeployed: boolean): void {
+    // (The side of the way they walk: their right for a positive laneSide.)
+    const right = p.laneSide >= 0;
+    let half = this.laneRoom(edgeIdx, fromA === right);
+    const look = CONFIG.people.laneLookaheadM;
+    let ahead = this.edgeGeoLengths[edgeIdx] - progM;
+    if (
+      half > 0 &&
+      (progM < this.laneClearZone(edgeIdx, fromA === right, fromA, passerelleDeployed) ||
+        ahead < this.laneClearZone(edgeIdx, fromA === right, !fromA, passerelleDeployed) + look)
+    ) {
+      half = 0;
+    }
+    if (half > 0) {
+      const edges = this.walkNet.streets.edges;
+      let node = fromA ? edges[edgeIdx].b : edges[edgeIdx].a;
+      for (let k = p.pathIdx + 1; ahead < look && half > 0; k += 1) {
+        if (k >= p.path.length) {
+          half = 0;
+          break;
+        }
+        const next = p.path[k];
+        const nextFromA = edges[next].a === node;
+        const nextRight = nextFromA === right;
+        const room = this.laneRoom(next, nextRight);
+        if (room < half) half = room;
+        if (
+          half > 0 &&
+          (this.laneClearZone(next, nextRight, nextFromA, passerelleDeployed) > 0 ||
+            ahead + this.edgeGeoLengths[next] < this.laneClearZone(next, nextRight, !nextFromA, passerelleDeployed) + look)
+        ) {
+          half = 0;
+        }
+        ahead += this.edgeGeoLengths[next];
+        node = nextFromA ? edges[next].b : edges[next].a;
+      }
+    }
+    if (half === 0) {
+      this.laneTx = 0;
+      this.laneTy = 0;
+      return;
+    }
+    const h = fromA ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx];
+    const off = p.laneSide * half;
+    this.laneTx = Math.sin(h) * off;
+    this.laneTy = -Math.cos(h) * off;
+  }
+
+  /** How far off the middle line of edge `edgeIdx` a walker may keep on the right of its a-to-b way (`rightOfAB`) or on
+   *  its left (m): `laneHalf`, cut back (to three quarters, a half, a quarter or nothing) wherever it would take them
+   *  off open paving that the middle line is on, or within `laneBodyClearM` of a wall or the water. Worked out from the
+   *  geometry alone on first asking, and kept. */
+  private laneRoom(edgeIdx: number, rightOfAB: boolean): number {
+    const k = edgeIdx * 2 + (rightOfAB ? 0 : 1);
+    const known = this.laneRooms[k];
+    if (known >= 0) return known;
+    const half = this.laneHalf[edgeIdx];
+    let room = 0;
+    let zoneA = 0;
+    let zoneB = 0;
+    const e = this.walkNet.streets.edges[edgeIdx];
+    const ax = this.walkNet.x(e.a);
+    const ay = this.walkNet.y(e.a);
+    const dx = this.walkNet.x(e.b) - ax;
+    const dy = this.walkNet.y(e.b) - ay;
+    const len = Math.hypot(dx, dy);
+    if (half > 0 && len > 1e-6) {
+      // The right of the a-to-b way is the way turned a quarter clockwise.
+      const nx = (rightOfAB ? dy : -dy) / len;
+      const ny = (rightOfAB ? -dx : dx) / len;
+      const clear = CONFIG.people.laneBodyClearM;
+      const n = Math.max(2, Math.ceil(len / LANE_SAMPLE_M));
+      for (const share of LANE_ROOM_SHARES) {
+        const off = half * share;
+        let fits = true;
+        for (let i = 0; i < n && fits; i += 1) {
+          const t = (i + 0.5) / n;
+          const cx = ax + dx * t;
+          const cy = ay + dy * t;
+          if (!this.marine.isOpenGround(cx, cy, 0)) continue;
+          const ox = cx + nx * off;
+          const oy = cy + ny * off;
+          fits = this.marine.isOpenGround(ox, oy, clear) && this.marine.isOpenGround(ox + nx * clear, oy + ny * clear, 0);
+        }
+        if (fits) {
+          room = off;
+          break;
+        }
+      }
+      // Where the lane at that offset passes beside the foot of a bridge (one the walker crosses, or only passes by),
+      // they keep to the middle line from the nearer end of the street out to there and a margin past it, so nobody
+      // drifts onto a bridge's steps or its parapet (a foot is narrow, so the lane is tested finely).
+      if (room > 0) {
+        const geo = this.edgeGeoLengths[edgeIdx];
+        const nb = Math.max(1, Math.ceil(len / LANE_BRIDGE_SAMPLE_M));
+        for (let i = 0; i <= nb; i += 1) {
+          const t = i / nb;
+          if (!this.spots.nearBridge(ax + dx * t + nx * room, ay + dy * t + ny * room)) continue;
+          if (t <= 0.5) zoneA = Math.max(zoneA, t * geo + LANE_CLEAR_MARGIN_M);
+          else zoneB = Math.max(zoneB, (1 - t) * geo + LANE_CLEAR_MARGIN_M);
+        }
+      }
+    }
+    this.laneBridgeZones[k * 2] = zoneA;
+    this.laneBridgeZones[k * 2 + 1] = zoneB;
+    this.laneRooms[k] = room;
+    return room;
+  }
+
+  /** How far from its a end (`atA`) or b end a walker on the given side of edge `edgeIdx` keeps to the middle line:
+   *  where their lane would pass a bridge's foot, or down a deployed passerella's boarding ramp (0 where neither). */
+  private laneClearZone(edgeIdx: number, rightOfAB: boolean, atA: boolean, passerelleDeployed: boolean): number {
+    this.laneRoom(edgeIdx, rightOfAB);
+    const bridge = this.laneBridgeZones[(edgeIdx * 2 + (rightOfAB ? 0 : 1)) * 2 + (atA ? 0 : 1)];
+    if (!passerelleDeployed) return bridge;
+    const ramp = atA ? this.rampZoneA[edgeIdx] : this.rampZoneB[edgeIdx];
+    return ramp > bridge ? ramp : bridge;
+  }
+
+  /** Drifts `p`'s lane offset toward (`laneTx`, `laneTy`) no faster than `laneShiftMs`. */
+  private easeLane(p: Person, dt: number): void {
+    const dx = this.laneTx - p.laneX;
+    const dy = this.laneTy - p.laneY;
+    const d = Math.hypot(dx, dy);
+    const maxStep = CONFIG.people.laneShiftMs * dt;
+    if (d <= maxStep) {
+      p.laneX = this.laneTx;
+      p.laneY = this.laneTy;
+    } else {
+      p.laneX += dx * (maxStep / d);
+      p.laneY += dy * (maxStep / d);
+    }
+  }
+
+  /** Standing still out of doors: visiting a campo or a stall, turned away from a shop, waiting for a boat, or a
+   *  porter between jobs. Such a person stands at a place of their own near the node. */
+  private wantsToStand(p: Person): boolean {
+    const s = p.state;
+    return ((s === 'visiting' || s === 'porter-idle') && !p.inside) || s === 'waiting-vaporetto' || s === 'waiting-taxi';
+  }
+
+  /** A visit too short to be worth walking off to a place of one's own. (A porter's countdown is only to their next
+   *  look for work, so it never counts as short.) */
+  private isShortStop(p: Person): boolean {
+    return p.state === 'visiting' && p.dwellRemainingS <= CONFIG.people.shortStopS;
+  }
+
+  /** Takes a standing place for `p` at their node and starts them walking out to it; at a node with no free place,
+   *  they stand at the node itself. */
+  private takeSpot(p: Person): void {
+    p.spotNode = p.nodeId;
+    p.spotIdx = -1;
+    const spread = p.state === 'visiting' && (p.goal === 'campo' || p.goal === 'market');
+    const idx = this.spots.take(p.nodeId, spread ? 'spread' : 'near-first', hashInt(p.seed, p.stopsDone));
+    if (idx < 0) {
+      p.spotLeg = 'node';
+      p.faceHeading = this.faceFor(p);
+      return;
+    }
+    p.spotIdx = idx;
+    p.spotRoute = this.spots.routeTo(p.x, p.y, p.z, p.nodeId, idx);
+    p.spotRouteM = routeLength(p.spotRoute);
+    p.spotPosM = 0;
+    p.spotLeg = 'out';
+  }
+
+  /** Gives up `p`'s standing place and starts them walking back from wherever they are on its route to the node. */
+  private turnBack(p: Person): void {
+    this.spots.release(p.spotNode, p.spotIdx);
+    p.spotIdx = -1;
+    p.spotLeg = 'back';
+  }
+
+  /** Forgets `p`'s standing place where they are (they boarded a boat or were set down elsewhere). */
+  private dropSpot(p: Person): void {
+    if (p.spotIdx >= 0) this.spots.release(p.spotNode, p.spotIdx);
+    p.spotIdx = -1;
+    p.spotLeg = 'none';
+    p.spotNode = -1;
+    p.spotRoute = NO_ROUTE;
+    p.spotRouteM = 0;
+    p.spotPosM = 0;
+  }
+
+  /** The way someone standing faces: a waiting passenger watches the pier for their boat; anyone else looks about. */
+  private faceFor(p: Person): number {
+    if ((p.state === 'waiting-vaporetto' || p.state === 'waiting-taxi') && p.waitPierId) {
+      const pier = this.marine.net.pierById.get(p.waitPierId);
+      if (pier && Math.hypot(pier.x - p.x, pier.y - p.y) > 0.5) return Math.atan2(pier.y - p.y, pier.x - p.x);
+    }
+    return (hash01(p.seed, p.stopsDone * 977 + 13) * 2 - 1) * Math.PI;
+  }
+
+  /** One sub-step along `p`'s standing-place route, out to the place or back to the node, at a stroll. */
+  private walkSpotRoute(p: Person, dt: number): void {
+    const outward = p.spotLeg === 'out';
+    const want0 = this.routeHeadingAt(p, p.spotPosM, outward);
+    const v = p.paceMs * CONFIG.people.spotPaceShare * turnPaceFactor(p.heading, want0);
+    p.speedMs = v;
+    let pos = outward ? p.spotPosM + v * dt : p.spotPosM - v * dt;
+    if (outward ? pos >= p.spotRouteM : pos <= 0) pos = outward ? p.spotRouteM : 0;
+    p.spotPosM = pos;
+    this.placeOnRoute(p, pos, outward);
+    p.heading = turnToward(p.heading, this.routeHeading, CONFIG.people.turnRateRadS * dt);
+    if (outward && pos === p.spotRouteM) {
+      p.spotLeg = 'at';
+      p.faceHeading = this.faceFor(p);
+    } else if (!outward && pos === 0) {
+      p.spotLeg = 'none';
+      p.spotNode = -1;
+      p.spotRoute = NO_ROUTE;
+      p.spotRouteM = 0;
+    }
+  }
+
+  /** The way along `p`'s route at `posM`, toward the place when `outward`, toward the node otherwise. */
+  private routeHeadingAt(p: Person, posM: number, outward: boolean): number {
+    const r = p.spotRoute;
+    let acc = 0;
+    let heading = p.heading;
+    for (let i = 0; i + 5 < r.length; i += 3) {
+      const dx = r[i + 3] - r[i];
+      const dy = r[i + 4] - r[i + 1];
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-9) continue;
+      heading = outward ? Math.atan2(dy, dx) : Math.atan2(-dy, -dx);
+      if (outward ? posM < acc + len : posM <= acc + len) return heading;
+      acc += len;
+    }
+    return heading;
+  }
+
+  /** Puts `p` at `posM` along their route and leaves the way along it there in `routeHeading`. */
+  private placeOnRoute(p: Person, posM: number, outward: boolean): void {
+    const r = p.spotRoute;
+    let acc = 0;
+    let heading = p.heading;
+    for (let i = 0; i + 5 < r.length; i += 3) {
+      const dx = r[i + 3] - r[i];
+      const dy = r[i + 4] - r[i + 1];
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-9) continue;
+      heading = outward ? Math.atan2(dy, dx) : Math.atan2(-dy, -dx);
+      if (posM <= acc + len) {
+        const t = clamp((posM - acc) / len, 0, 1);
+        p.x = r[i] + dx * t;
+        p.y = r[i + 1] + dy * t;
+        p.z = r[i + 2] + (r[i + 5] - r[i + 2]) * t;
+        this.routeHeading = heading;
+        return;
+      }
+      acc += len;
+    }
+    const j = r.length - 3;
+    p.x = r[j];
+    p.y = r[j + 1];
+    p.z = r[j + 2];
+    this.routeHeading = heading;
+  }
+
+  /** Puts `p` down at a street node (off a boat, or ashore from one), in the middle of the street, holding no place. */
+  private placeAtNode(p: Person, node: number): void {
+    if (p.spotLeg !== 'none') this.dropSpot(p);
+    p.nodeId = node;
+    p.x = this.walkNet.x(node);
+    p.y = this.walkNet.y(node);
+    p.z = this.walkNet.elev(node);
+    p.laneX = 0;
+    p.laneY = 0;
+  }
+
+  /** Keeps a passenger with their boat; if the boat is gone, they step ashore at the nearest street. */
+  private syncRider(p: Person, tide: TideSim): void {
+    const boat = this.marine.vessel(p.ridingVesselId);
+    if (boat) {
+      p.x = boat.x;
+      p.y = boat.y;
+      p.z = tide.lagoonLevelM + 1.1;
+      p.heading = boat.heading;
+      p.speedMs = boat.groundSpeedMs;
+      return;
+    }
+    p.ridingVesselId = -1;
+    this.placeAtNode(p, this.nearestCentroStreetNode(p.x, p.y));
+    p.state = 'visiting';
+    p.dwellRemainingS = 5;
+  }
+
+  /** One 10 Hz sub-step for one person: `stepMove` and `stepFullSecond` both run people through this, so the two agree
+   *  bit for bit. `index` is the person's place in `people` (-1: look it up if needed). Returns true if the person
+   *  left Venice and was removed from `people`. */
+  private moveOne(p: Person, index: number, dtMove: number, hour: number, tide: TideSim): boolean {
+    const state = p.state;
+    if (isRiding(state)) {
+      if (p.spotLeg !== 'none') this.dropSpot(p);
+      this.syncRider(p, tide);
+      return false;
+    }
+    if (p.spotLeg !== 'none' && p.spotNode !== p.nodeId) this.dropSpot(p);
+    if (this.wantsToStand(p)) {
+      if (p.spotLeg === 'none' && !this.isShortStop(p)) this.takeSpot(p);
+      if (p.spotLeg === 'none') {
+        // A short stop is spent where the walk ended (a place is taken if the stop turns into a longer one).
+        p.speedMs = 0;
+        return false;
+      }
+    } else if (p.spotLeg === 'out' || p.spotLeg === 'at') {
+      this.turnBack(p);
+    } else if (p.spotLeg === 'node') {
+      p.spotLeg = 'none';
+      p.spotNode = -1;
+    }
+    if (p.spotLeg === 'out' || p.spotLeg === 'back') {
+      this.walkSpotRoute(p, dtMove);
+      return false;
+    }
+    if (p.spotLeg === 'at' || p.spotLeg === 'node') {
+      p.speedMs = 0;
+      p.heading = turnToward(p.heading, p.faceHeading, CONFIG.people.turnRateRadS * dtMove);
+      return false;
+    }
+    if (p.role === 'porter') {
+      if (state === 'porter-to-wharf' || state === 'porter-delivering') this.stepPorterMove(p, dtMove, tide);
+      return false;
+    }
+    if (state !== 'walking') return false;
+    this.advanceWalker(p, dtMove, tide, false);
+    if (p.pathIdx < p.path.length) return false;
+    const idx = index >= 0 ? index : this.people.indexOf(p);
+    if (idx >= 0 && this.handleWalkArrival(p, idx, hour, tide)) return true;
+    // A walk can end aboard a water taxi or gondola: go with it from now on.
+    if (isRiding(p.state)) this.syncRider(p, tide);
+    return false;
+  }
+
+  /** Runs all `nSub` sub-steps of a second for `p` at once where that is exactly what the sub-steps would do (a walker
+   *  staying on one street, facing their way and keeping to their side of it), or leaves them be where the sub-steps
+   *  would do nothing (indoors, standing settled at their place, aboard a boat that the last pass of
+   *  `stepFullSecond` follows). Returns false, having changed nothing, when `p` must go through the sub-steps. */
+  private wholeSecond(p: Person, dtMove: number, nSub: number, tide: TideSim): boolean {
+    const state = p.state;
+    if (isRiding(state)) return p.spotLeg === 'none' && this.marine.vessel(p.ridingVesselId) !== undefined;
+    const isPorter = p.role === 'porter';
+    const moving = isPorter ? state === 'porter-to-wharf' || state === 'porter-delivering' : state === 'walking';
+    if (!moving) {
+      if (!this.wantsToStand(p)) return p.spotLeg === 'none';
+      // (A stop's length only changes on the 1 Hz tick, so a short stop stays short all second.)
+      if (p.spotLeg === 'none') return this.isShortStop(p) && p.speedMs === 0;
+      return (p.spotLeg === 'at' || p.spotLeg === 'node') && p.spotNode === p.nodeId && p.heading === p.faceHeading && p.speedMs === 0;
+    }
+    if (p.spotLeg !== 'none' || p.pathIdx >= p.path.length) return false;
+    const edgeIdx = p.path[p.pathIdx];
+    // (On a bridge the pace changes with the steps underfoot, so the sub-steps take it.)
+    if (this.walkNet.edgeBridgeIdx[edgeIdx] !== -1) return false;
+    const fromA = this.walkNet.streets.edges[edgeIdx].a === p.nodeId;
+    if (p.heading !== (fromA ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx])) return false;
+    const spd = p.paceMs * this.edgeSpeedMult(edgeIdx, tide, isPorter);
+    const step = spd * dtMove;
+    const startProg = p.edgeProgressM;
+    if (!(startProg + step * nSub + 1e-9 < this.edgeGeoLengths[edgeIdx])) return false;
+    let prog = startProg;
+    for (let k = 0; k < nSub; k += 1) prog += step;
+    // The lane offset must already be where it is going and stay there all second: the target only ever comes in
+    // as the walker goes on along one street, so the same target at both ends means the same target throughout.
+    // (Past a bridge's foot or down a passerella's ramp the target goes out again, which the sub-steps take.)
+    if (startProg < this.laneClearZone(edgeIdx, fromA === (p.laneSide >= 0), fromA, tide.passerelleDeployed)) return false;
+    this.laneTarget(p, edgeIdx, fromA, startProg, tide.passerelleDeployed);
+    if (p.laneX !== this.laneTx || p.laneY !== this.laneTy) return false;
+    this.laneTarget(p, edgeIdx, fromA, prog, tide.passerelleDeployed);
+    if (p.laneX !== this.laneTx || p.laneY !== this.laneTy) return false;
+    p.speedMs = spd;
+    p.edgeProgressM = prog;
+    this.placeOnEdge(p, edgeIdx, fromA, prog, tide.passerelleDeployed);
+    return true;
   }
 
   /** Execute one full 1 Hz strategic & physical second (bit-identical to beginSecond + 10x stepMove). */
@@ -1152,95 +1691,30 @@ export class PeopleSim {
   /** Fast exact execution of `nSub` consecutive `dtMove` sub-steps within one 1 Hz second (100% bit-identical to `nSub` calls to `stepMove`). */
   stepFullSecond(secEndSod: number, dtMove: number, nSub: number, tide: TideSim): void {
     const secStartSod = secEndSod - nSub * dtMove;
-    const edges = this.walkNet.streets.edges;
-    const nodes = this.walkNet.streets.nodes;
-    const passDep = tide.passerelleDeployed;
-    const crossing: Person[] = [];
-
-    // 1. Advance interior walkers that stay strictly on one edge for all `nSub` sub-steps in O(1) with exact IEEE-754 accumulation;
-    //    collect only the ~5% of walkers/porters that cross an edge boundary or arrive during this second.
+    // 1. Advance walkers that stay on one street all second in closed form and pass over everyone the sub-steps would
+    //    leave alone; collect the rest (crossing a node, arriving, turning, drifting sideways, walking to or from a
+    //    standing place) in reverse-array order.
+    const crossing: (Person | null)[] = [];
     for (let i = this.people.length - 1; i >= 0; i -= 1) {
       const p = this.people[i];
-      const isPorter = p.role === 'porter';
-      if (isPorter) {
-        if (p.state !== 'porter-to-wharf' && p.state !== 'porter-delivering') continue;
-      } else if (p.state !== 'walking') {
-        continue;
-      }
-      const pathLen = p.path.length;
-      if (p.pathIdx >= pathLen) {
-        crossing.push(p);
-        continue;
-      }
-      const edgeIdx = p.path[p.pathIdx];
-      const baseSpeed = isPorter
-        ? CONFIG.people.walkSpeedPorterMs
-        : p.role === 'resident' || p.role === 'worker'
-          ? CONFIG.people.walkSpeedResidentMs
-          : CONFIG.people.walkSpeedTouristMs;
-      const spd = baseSpeed * this.edgeSpeedMult(edgeIdx, tide, isPorter);
-      const step = spd * dtMove;
-      const curLen = this.edgeGeoLengths[edgeIdx];
-      let prog = p.edgeProgressM;
-      if (prog + step * nSub + 1e-9 < curLen) {
-        for (let k = 0; k < nSub; k += 1) prog += step;
-        p.speedMs = spd;
-        p.edgeProgressM = prog;
-        const curEdge = edges[edgeIdx];
-        const fromA = curEdge.a === p.nodeId;
-        const a3 = (fromA ? curEdge.a : curEdge.b) * 3;
-        const b3 = (fromA ? curEdge.b : curEdge.a) * 3;
-        const t = prog / curLen;
-        p.x = nodes[a3] + (nodes[b3] - nodes[a3]) * t;
-        p.y = nodes[a3 + 1] + (nodes[b3 + 1] - nodes[a3 + 1]) * t;
-        p.z = this.walkNet.elevationOnEdge(edgeIdx, fromA ? t : 1 - t, passDep);
-        p.heading = fromA ? this.edgeHeadingAB[edgeIdx] : this.edgeHeadingBA[edgeIdx];
-      } else {
-        crossing.push(p);
-      }
+      if (!this.wholeSecond(p, dtMove, nSub, tide)) crossing.push(p);
     }
 
-    // 2. Run the ~5% edge-crossing walkers/porters through all `nSub` sub-steps in exact reverse-array & sub-step order
-    //    so every arrival, departure splice, and RNG draw matches `nSub x stepMove()` bit-for-bit!
-    if (crossing.length > 0) {
-      for (let sub = 0; sub < nSub; sub += 1) {
-        const subSod = ((secStartSod + (sub + 1) * dtMove) % CONFIG.daySeconds + CONFIG.daySeconds) % CONFIG.daySeconds;
-        const hour = subSod / 3600;
-        for (let ci = 0; ci < crossing.length; ci += 1) {
-          const p = crossing[ci];
-          if (p.role === 'porter') {
-            if (p.state === 'porter-to-wharf' || p.state === 'porter-delivering') {
-              this.stepPorterMove(p, dtMove, tide);
-            }
-          } else if (p.state === 'walking') {
-            this.advanceWalker(p, dtMove, tide, false);
-            if (p.pathIdx >= p.path.length) {
-              const liveIdx = this.people.indexOf(p);
-              if (liveIdx >= 0 && this.handleWalkArrival(p, liveIdx, hour, tide)) {
-                p.state = 'visiting';
-              }
-            }
-          }
-        }
+    // 2. Run those through all `nSub` sub-steps in exact reverse-array & sub-step order, so every arrival, departure
+    //    splice, standing place taken and RNG draw matches `nSub x stepMove()` bit-for-bit.
+    for (let sub = 0; sub < nSub && crossing.length > 0; sub += 1) {
+      const subSod = ((secStartSod + (sub + 1) * dtMove) % CONFIG.daySeconds + CONFIG.daySeconds) % CONFIG.daySeconds;
+      const hour = subSod / 3600;
+      for (let ci = 0; ci < crossing.length; ci += 1) {
+        const p = crossing[ci];
+        if (p !== null && this.moveOne(p, -1, dtMove, hour, tide)) crossing[ci] = null;
       }
     }
 
     // 3. Sync riding passengers once at the final sub-step end-of-second boat pose (identical to sub = nSub - 1)
     for (let i = this.people.length - 1; i >= 0; i -= 1) {
       const p = this.people[i];
-      if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') {
-        const boat = this.marine.vessel(p.ridingVesselId);
-        if (boat) {
-          p.x = boat.x;
-          p.y = boat.y;
-          p.z = tide.lagoonLevelM + 1.1;
-          p.heading = boat.heading;
-          p.speedMs = boat.groundSpeedMs;
-        } else {
-          p.state = 'visiting';
-          p.dwellRemainingS = 5;
-        }
-      }
+      if (isRiding(p.state)) this.syncRider(p, tide);
     }
   }
 
@@ -1341,8 +1815,14 @@ export class PeopleSim {
     for (let i = this.people.length - 1; i >= 0; i -= 1) {
       const p = this.people[i];
 
+      // Someone standing on the node because no place was free looks again once a second (someone may have left).
+      if (p.spotLeg === 'node') {
+        p.spotLeg = 'none';
+        p.spotNode = -1;
+      }
+
       if (p.role === 'porter') {
-        this.stepPorterSlow(p, dt, tide);
+        this.stepPorterSlow(p, dt, tide, hour);
         continue;
       }
 
@@ -1408,35 +1888,7 @@ export class PeopleSim {
   stepMove(secondsOfDay: number, dtMove: number, tide: TideSim): void {
     const hour = secondsOfDay / 3600;
     for (let i = this.people.length - 1; i >= 0; i -= 1) {
-      const p = this.people[i];
-
-      if (p.role === 'porter') {
-        if (p.state === 'porter-to-wharf' || p.state === 'porter-delivering') {
-          this.stepPorterMove(p, dtMove, tide);
-        }
-        continue;
-      }
-
-      if (p.state === 'walking') {
-        this.advanceWalker(p, dtMove, tide, false);
-        if (p.pathIdx < p.path.length) continue;
-        if (this.handleWalkArrival(p, i, hour, tide)) continue;
-        // Fall through so anyone immediately boarding a taxi/gondola syncs pose to the vessel (matches stepFullSecond Pass 3)!
-      }
-
-      if (p.state === 'riding-vaporetto' || p.state === 'riding-taxi' || p.state === 'riding-gondola') {
-        const boat = this.marine.vessel(p.ridingVesselId);
-        if (boat) {
-          p.x = boat.x;
-          p.y = boat.y;
-          p.z = tide.lagoonLevelM + 1.1;
-          p.heading = boat.heading;
-          p.speedMs = boat.groundSpeedMs;
-        } else {
-          p.state = 'visiting';
-          p.dwellRemainingS = 5;
-        }
-      }
+      this.moveOne(this.people[i], i, dtMove, hour, tide);
     }
   }
 
@@ -1470,6 +1922,7 @@ export class PeopleSim {
             Math.imul(Math.round(p.x * 10), 19349663) ^
             Math.imul(Math.round(p.y * 10), 83492791) ^
             Math.imul(coBits ^ (p.hotelNightPaidDay * 997), 1597334677) ^
+            Math.imul(Math.round(p.heading * 10_000) + SPOT_LEG_CODES[p.spotLeg] * 7919 + (p.spotIdx + 1) * 131 + (p.inside ? 17 : 0), 1013904223) ^
             (p.budgetCents + p.nodeId * 31 + p.pathIdx * 13 + STATE_CODES[p.state] * 97 + (p.checkedInBizId ? 5 : 0)),
           2654435761,
         )

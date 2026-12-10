@@ -6,6 +6,7 @@ import { pointInFlatRing } from '../shared/geo.ts';
 import type { Land, Layout } from '../shared/layout.ts';
 import { elevationAt } from '../shared/sestieri.ts';
 import { CONFIG } from '../sim/config.ts';
+import { isOnStreet } from '../sim/people/people.ts';
 import type { Sim } from '../sim/sim.ts';
 
 export type Selection =
@@ -421,7 +422,7 @@ export function pickEntity(
   bestDist = 20;
   bestCamDist = Infinity;
   for (const person of sim.people.people) {
-    if (person.state === 'riding-vaporetto' || person.state === 'riding-taxi' || person.state === 'riding-gondola') continue;
+    if (!isOnStreet(person)) continue;
     // When rendered crowd meshes are supplied and the click ray struck an opaque façade without hitting any
     // person/cart triangle ahead of that façade, NEVER fall back to an off-ray screen-space candidate (F22)!
     if (peopleGroup && (rayOccluderDist < Infinity || exactHitDistByVessel.size > 0)) continue;

@@ -10,6 +10,23 @@
 //   3,600 x step()                                                                   -> checksum B
 // The same run also compared full dumps of every vessel, person, business and tide field at both points.
 // If one of these values changes, the simulation changed; do not update a value to make the test pass.
+//
+// Re-pinned on 2026-12-09 for Work Unit 3, which changed on purpose how people walk and stand (each person's own pace
+// and stature from one extra draw at their creation, standing places, a turn rate, lanes in the simulation, people
+// indoors, porters indoors at night) and, in the same milestone, the lagoon's tide (eight harmonic constituents of the
+// official tables in place of three terms), wakes that follow hull speed and bridges joined to their banks: the
+// checksums and the constructed simulation's checksum are now those of that simulation, printed by
+// `node test/helpers/startup-pin.ts` with the same start sequence on the tree that merged it with Work Unit 2 (which
+// changed nothing under src/sim/, src/shared/ or public/data/). The pontoon and berth-slot digests changed with them,
+// taken from this test's own output: joining the street beside the Ca' Rezzonico stop moved its pier 23.5 m onto the
+// Grand Canal node at the mouth of the Rio de San Barnaba (canals.ts anchors each pier on the nearest street node), and
+// its berth slots with it (commit ac08200 says why); the counts, 29 pontoons and 224 slots, are unchanged. They no longer compare with the simulation before the start-up speed work, which the second half of
+// this file still does index by index; they hold the start-up results against any change that is not meant.
+// Re-pinned again within that milestone for two boat rules the new tide made necessary. Vaporetti bound for San
+// Zaccaria now take their berth on the approach instead of at the Bacino junction, and a craft holding a rio mouth now
+// hands it over to a parked craft that can only leave through it. 13 of the 24 checksums B changed, all printed by the
+// same script; no checksum A changed, nor the constructed checksum, nor the pontoon and berth-slot digests, since
+// neither rule acts during start-up.
 
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
@@ -35,39 +52,39 @@ import { loadDiskLayout } from './helpers/layout.ts';
 
 type Weather = 'clear' | 'acqua-alta';
 
-/** [seed, clock label, clock in seconds of day, weather, checksum A, checksum B] from commit 107b3ce. */
+/** [seed, clock label, clock in seconds of day, weather, checksum A, checksum B]: see the header for their source. */
 const PINNED: readonly (readonly [number, string, number, Weather, number, number])[] = [
-  [7, '11:30', 11.5 * 3600, 'clear', 4168991756, 4041345809],
-  [7, '11:30', 11.5 * 3600, 'acqua-alta', 1878682289, 580944313],
-  [7, '08:30', 8.5 * 3600, 'clear', 650488256, 4011626373],
-  [7, '08:30', 8.5 * 3600, 'acqua-alta', 2781305509, 2378523189],
-  [7, '19:00', 19 * 3600, 'clear', 1488363082, 4028785318],
-  [7, '19:00', 19 * 3600, 'acqua-alta', 4285124366, 658655238],
-  [1, '11:30', 11.5 * 3600, 'clear', 3652122953, 3627655298],
-  [1, '11:30', 11.5 * 3600, 'acqua-alta', 1030161982, 3989636594],
-  [1, '08:30', 8.5 * 3600, 'clear', 1172540062, 3055793659],
-  [1, '08:30', 8.5 * 3600, 'acqua-alta', 3030288978, 4004355611],
-  [1, '19:00', 19 * 3600, 'clear', 920089823, 3772105887],
-  [1, '19:00', 19 * 3600, 'acqua-alta', 3807398732, 4126250098],
-  [2, '11:30', 11.5 * 3600, 'clear', 3135775730, 994559688],
-  [2, '11:30', 11.5 * 3600, 'acqua-alta', 2465233603, 2954047125],
-  [2, '08:30', 8.5 * 3600, 'clear', 772152999, 3852141138],
-  [2, '08:30', 8.5 * 3600, 'acqua-alta', 2999155344, 1164914945],
-  [2, '19:00', 19 * 3600, 'clear', 980779433, 594328478],
-  [2, '19:00', 19 * 3600, 'acqua-alta', 3756364571, 3789172975],
-  [3, '11:30', 11.5 * 3600, 'clear', 1943637264, 3866319328],
-  [3, '11:30', 11.5 * 3600, 'acqua-alta', 3056674097, 2821732312],
-  [3, '08:30', 8.5 * 3600, 'clear', 3610999935, 3559171809],
-  [3, '08:30', 8.5 * 3600, 'acqua-alta', 3993179505, 2377585357],
-  [3, '19:00', 19 * 3600, 'clear', 3173274664, 1244243895],
-  [3, '19:00', 19 * 3600, 'acqua-alta', 1820903932, 1056646581],
+  [7, '11:30', 11.5 * 3600, 'clear', 3823633265, 1351078560],
+  [7, '11:30', 11.5 * 3600, 'acqua-alta', 4057593332, 2995104251],
+  [7, '08:30', 8.5 * 3600, 'clear', 804375631, 1925758470],
+  [7, '08:30', 8.5 * 3600, 'acqua-alta', 745932061, 1223857944],
+  [7, '19:00', 19 * 3600, 'clear', 2937908167, 354882792],
+  [7, '19:00', 19 * 3600, 'acqua-alta', 1017549414, 1273950345],
+  [1, '11:30', 11.5 * 3600, 'clear', 657882754, 1536297842],
+  [1, '11:30', 11.5 * 3600, 'acqua-alta', 2277657794, 1137212651],
+  [1, '08:30', 8.5 * 3600, 'clear', 486556210, 842066204],
+  [1, '08:30', 8.5 * 3600, 'acqua-alta', 3302866072, 4208283129],
+  [1, '19:00', 19 * 3600, 'clear', 1853797994, 1523706182],
+  [1, '19:00', 19 * 3600, 'acqua-alta', 859001871, 3755596948],
+  [2, '11:30', 11.5 * 3600, 'clear', 3995603820, 2300812892],
+  [2, '11:30', 11.5 * 3600, 'acqua-alta', 206330526, 1439080309],
+  [2, '08:30', 8.5 * 3600, 'clear', 4123163338, 2826628511],
+  [2, '08:30', 8.5 * 3600, 'acqua-alta', 4236772086, 668096955],
+  [2, '19:00', 19 * 3600, 'clear', 2725744016, 4197624909],
+  [2, '19:00', 19 * 3600, 'acqua-alta', 174380404, 1378650323],
+  [3, '11:30', 11.5 * 3600, 'clear', 545447879, 494836191],
+  [3, '11:30', 11.5 * 3600, 'acqua-alta', 562697270, 2703169254],
+  [3, '08:30', 8.5 * 3600, 'clear', 814518330, 4026508425],
+  [3, '08:30', 8.5 * 3600, 'acqua-alta', 3972613277, 1423467923],
+  [3, '19:00', 19 * 3600, 'clear', 499115620, 465704813],
+  [3, '19:00', 19 * 3600, 'acqua-alta', 1793078252, 129823059],
 ];
 
-/** Also from commit 107b3ce: sha256 of JSON.stringify of the 29 pontoon poses and of the 224 berth slots, and the
- *  checksum of a freshly constructed seed 7 / 11:18 / clear simulation. */
-const PINNED_PONTOONS_SHA = '11e848f4eef0a3bbc0163d96b21e461315c3f3770f04a1b6d41c81b50988d10a';
-const PINNED_BERTH_SLOTS_SHA = 'ee642fe8c531a8d18421a9299b6eb0dc899ea5af50cd79062747145e3644d091';
-const PINNED_CONSTRUCTED_CHECKSUM = 865346618;
+/** From commit 107b3ce: sha256 of JSON.stringify of the 29 pontoon poses and of the 224 berth slots; and, re-pinned
+ *  with the checksums above, the checksum of a freshly constructed seed 7 / 11:18 / clear simulation. */
+const PINNED_PONTOONS_SHA = '73ee3cb38262aa51b515033dea43bec1a343b399a0bf59e921fe56a386084016';
+const PINNED_BERTH_SLOTS_SHA = 'c410ea0f0afa65033ae940a26894bf41f2a47a182d511d1e65e02f1a85b7b1a4';
+const PINNED_CONSTRUCTED_CHECKSUM = 3680890573;
 
 const WARM_S = 12 * 60;
 const sha = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');

@@ -27,7 +27,7 @@ import { CONFIG } from '../config.ts';
 import type { Rng } from '../rng.ts';
 import type { TideSim } from '../water/tide.ts';
 import { CanalNet, type DirectedEdge } from './net.ts';
-import { specFor, stepHydrodynamics, waveAttitude, type VesselClass } from './physics.ts';
+import { specFor, stepHydrodynamics, wakeEnergyFor, wakeIntensityFor, waveAttitude, type VesselClass } from './physics.ts';
 
 const HASH_F64 = new Float64Array(1);
 const HASH_U32 = new Uint32Array(HASH_F64.buffer);
@@ -2449,35 +2449,51 @@ export class MarineSim {
     return this.isPointInOpenWaterRaw(x, y, bldgPad);
   }
 
+  /** True iff (x, y) is on dry land and at least `clearM` from every building footprint: somewhere a person can
+   *  stand. It reads the same land, canal and building indexes as the hull checks. */
+  isOpenGround(x: number, y: number, clearM: number): boolean {
+    if (!this.hasTerrainIndex) return true;
+    const gx = Math.floor(x / 80);
+    const gy = Math.floor(y / 80);
+    const key = ((gx + 4096) << 13) | (gy + 4096);
+    const tc = this.terrainCell(gx, gy);
+    if (this.withinBuilding(x, y, clearM, tc ? tc.buildings : this.buildingGrid.get(key))) return false;
+    return !this.isPointInOpenWaterRaw(x, y, 0);
+  }
+
+  /** Inside a building footprint of `bList`, or within `pad` of one. */
+  private withinBuilding(x: number, y: number, pad: number, bList: readonly { minX: number; minY: number; maxX: number; maxY: number; ring: readonly number[] }[] | undefined): boolean {
+    if (!bList) return false;
+    for (let i = 0; i < bList.length; i += 1) {
+      const bp = bList[i];
+      if (x < bp.minX - pad || x > bp.maxX + pad || y < bp.minY - pad || y > bp.maxY + pad) continue;
+      if (pointInFlatRing(x, y, bp.ring)) return true;
+      if (pad > 0) {
+        const r = bp.ring;
+        for (let j = 0, k = r.length - 2; j < r.length; k = j, j += 2) {
+          const ax = r[k];
+          const ay = r[k + 1];
+          const bx = r[j];
+          const by = r[j + 1];
+          const dx = bx - ax;
+          const dy = by - ay;
+          const l2 = dx * dx + dy * dy;
+          const t = l2 > 1e-6 ? clamp(((x - ax) * dx + (y - ay) * dy) / l2, 0, 1) : 0;
+          const px = ax + dx * t;
+          const py = ay + dy * t;
+          if ((x - px) * (x - px) + (y - py) * (y - py) <= pad * pad) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private isPointInOpenWaterRaw(x: number, y: number, bldgPad: number): boolean {
     const gx = Math.floor(x / 80);
     const gy = Math.floor(y / 80);
     const key = ((gx + 4096) << 13) | (gy + 4096);
     const tc = this.terrainCell(gx, gy);
-    const bList = tc ? tc.buildings : this.buildingGrid.get(key);
-    if (bList) {
-      for (let i = 0; i < bList.length; i += 1) {
-        const bp = bList[i];
-        if (x < bp.minX - bldgPad || x > bp.maxX + bldgPad || y < bp.minY - bldgPad || y > bp.maxY + bldgPad) continue;
-        if (pointInFlatRing(x, y, bp.ring)) return false;
-        if (bldgPad > 0) {
-          const r = bp.ring;
-          for (let j = 0, k = r.length - 2; j < r.length; k = j, j += 2) {
-            const ax = r[k];
-            const ay = r[k + 1];
-            const bx = r[j];
-            const by = r[j + 1];
-            const dx = bx - ax;
-            const dy = by - ay;
-            const l2 = dx * dx + dy * dy;
-            const t = l2 > 1e-6 ? clamp(((x - ax) * dx + (y - ay) * dy) / l2, 0, 1) : 0;
-            const px = ax + dx * t;
-            const py = ay + dy * t;
-            if ((x - px) * (x - px) + (y - py) * (y - py) <= bldgPad * bldgPad) return false;
-          }
-        }
-      }
-    }
+    if (this.withinBuilding(x, y, bldgPad, tc ? tc.buildings : this.buildingGrid.get(key))) return false;
     const iList = tc ? tc.islands : this.islandGrid.get(key);
     if (!iList) return true;
     let inIsland = false;
@@ -5108,6 +5124,9 @@ export class MarineSim {
     const exitStopS = this.edgeSafeStopS.get(this.deKey(exitDe));
     for (const u of this.vessels) {
       if (u.id === v.id || (u.state !== 'underway' && u.state !== 'waiting-rio') || u.routeIndex >= u.route.length) continue;
+      // A craft still waiting at the start node to enter `exitDe` whose own entry `v` is blocking cannot go before `v` does;
+      // counting it as a stopped leader ahead of `v` would make each wait for the other (the R19 FIFO rule, applied here).
+      if (u.state === 'waiting-rio' && u.edgeProgressM <= 0.1 && this.findLaneEntryBlocker(u, exitDe) === v.id) continue;
       const uDe = u.route[u.routeIndex];
       if (uDe.edgeId !== exitDe.edgeId || uDe.reversed !== exitDe.reversed) continue;
       const hullGap = (specV.lengthM + specFor(u.kind).lengthM) * 0.5 + 3.5;
@@ -5894,7 +5913,7 @@ export class MarineSim {
       v.heading = chosen.h;
       v.groundSpeedMs = moved / Math.max(0.01, dt);
       v.waterSpeedMs = Math.min(spec.maxSpeedMs, v.groundSpeedMs);
-      v.wakeIntensity = clamp(spec.wakeFactor * Math.max(0, v.waterSpeedMs - 0.6) ** 2 * 0.15, 0, 1);
+      v.wakeIntensity = wakeIntensityFor(v.kind, v.waterSpeedMs);
       v.yieldingTo = -1;
       v.yieldSeconds = 0;
       v.stallSeconds = 0;
@@ -6164,7 +6183,7 @@ export class MarineSim {
       v.heading = chosen.h;
       v.groundSpeedMs = moved / Math.max(0.01, dt);
       v.waterSpeedMs = Math.min(spec.maxSpeedMs, v.groundSpeedMs);
-      v.wakeIntensity = clamp(spec.wakeFactor * Math.max(0, v.waterSpeedMs - 0.6) ** 2 * 0.12, 0, 1);
+      v.wakeIntensity = wakeIntensityFor(v.kind, v.waterSpeedMs);
       v.yieldingTo = -1;
       v.yieldSeconds = 0;
       v.stallSeconds = 0;
@@ -6647,10 +6666,8 @@ export class MarineSim {
         this.internalWaterSpeed[i] = nextInternal;
         v.waterSpeedMs = dispWaterSpd;
         this.reportedWaterSpeed[i] = dispWaterSpd;
-        const excess = Math.max(0, dispWaterSpd - 0.6);
-        const widthFactor = 1 / Math.sqrt(Math.max(6, this.tickEdgeWidth[i]));
-        const wakeEnergy = spec.wakeFactor * excess * excess * widthFactor * dt;
-        v.wakeIntensity = clamp(wakeEnergy * 1.4, 0, 1);
+        const wakeEnergy = wakeEnergyFor(v.kind, dispWaterSpd, this.tickEdgeWidth[i], dt);
+        v.wakeIntensity = wakeIntensityFor(v.kind, dispWaterSpd);
         if (wakeEnergy > 0) {
           this.totalWakeEnergy += wakeEnergy;
           if (wakeEnergy > 0.25) {
@@ -7667,7 +7684,7 @@ export class MarineSim {
     v.heaveM = hydro.heaveM;
     v.pitchRad = hydro.pitchRad;
     v.rollRad = hydro.rollRad;
-    v.wakeIntensity = clamp(hydro.wakeEnergy * 1.4, 0, 1);
+    v.wakeIntensity = wakeIntensityFor(v.kind, hydro.waterSpeedMs);
     // Record active edge geometry & speed limit so post-movement reconciliation computes wake energy,
     // erosion, and Polizia Locale fines strictly from actual 1-tick world displacement (F45, Round 13).
     this.tickEdgeWidth[vi] = edge.width;
@@ -7691,7 +7708,8 @@ export class MarineSim {
     const isLastEdge = v.routeIndex === v.route.length - 1;
     const nextIsFinalSpur =
       v.routeIndex === v.route.length - 2 &&
-      (v.route[v.routeIndex + 1].edge.length < 45 || (this.net.adj[v.route[v.routeIndex + 1].to]?.length ?? 0) === 1);
+      (v.route[v.routeIndex + 1].edge.length < 45 || (this.net.adj[v.route[v.routeIndex + 1].to]?.length ?? 0) === 1) &&
+      !this.takesBerthOnApproach(v, v.route[v.routeIndex + 1]);
     if (isLastEdge || nextIsFinalSpur) {
       const holdOff = Math.min(de.edge.length * 0.78, Math.max(42, spec.lengthM + 18));
       const geoStop = this.edgeSafeStopS.get(this.deKey(de));
@@ -7831,7 +7849,8 @@ export class MarineSim {
       const nextEdgeCand = v.route[v.routeIndex + 1];
       const isFinalSpur =
         v.routeIndex + 1 === v.route.length - 1 &&
-        (nextEdgeCand.edge.length < 45 || (this.net.adj[nextEdgeCand.to]?.length ?? 0) === 1);
+        (nextEdgeCand.edge.length < 45 || (this.net.adj[nextEdgeCand.to]?.length ?? 0) === 1) &&
+        !this.takesBerthOnApproach(v, nextEdgeCand);
       if (isFinalSpur) {
         const berthInfo = this.berthForVessel(v);
         if (berthInfo && v.heldBerthKey !== berthInfo.key && !this.tryAcquireBerth(v, berthInfo.key, berthInfo.cap)) {
@@ -8039,7 +8058,15 @@ export class MarineSim {
       if (blockerId !== -1 && Math.abs(dh) > 0.35) {
         // If a large single-tick heading swing (e.g. exiting an astern berth merge) sweeps into an adjacent
         // moored craft, glide forward at a smaller turn step or steady heading until clear to swing (R20).
-        for (const sh of [v.heading + clamp(dh, -0.7 * dt, 0.7 * dt), v.heading]) {
+        const alternatives = [v.heading + clamp(dh, -0.7 * dt, 0.7 * dt), v.heading];
+        // Facing against its lane beside a parked craft that can only leave through the zone or rio lock `v` holds, `v`
+        // cannot swing round without sweeping it, and it cannot leave first: carry on stern first with the hull along the
+        // lane (the steady heading leaves open water where the rio bends) until the swing is clear.
+        const swept = Math.abs(dh) > Math.PI / 2 ? this.vesselById.get(blockerId) : undefined;
+        if (swept && this.parkedNeedsWhatItHolds(swept, v)) {
+          alternatives.push(v.heading + angleDiff(pose.heading + Math.PI, v.heading));
+        }
+        for (const sh of alternatives) {
           if (
             this.findYieldBlocker(v, pose.x, pose.y, sh) === -1 &&
             this.isHullInOpenWater(pose.x, pose.y, sh, spec.lengthM, spec.beamM, 0.08) &&
@@ -8117,6 +8144,8 @@ export class MarineSim {
           if (blocker.state === 'docked' && blocker.dwellRemainingS > 0) blocker.dwellRemainingS = 0;
           this.startBerthGlide(blocker, tide.lagoonLevelM);
         }
+        // Held at a rio mouth by a parked craft that needs the zone or rio lock `v` holds: hand both over and pull aside.
+        if (blocker && v.yieldSeconds >= CONFIG.marine.rioMouthHandOverYieldS && this.pullOverAtRioMouth(v, blocker)) return;
         const blockerClearing = blocker ? blocker.yieldHoldS > 0 || blocker.backRemainingM > 0 : false;
         const mutualLock = blocker && (blocker.yieldingTo === v.id || blocker.yieldSeconds >= 3 || v.yieldSeconds >= 4);
         const standOn = blocker ? hasRightOfWay(v, blocker) : false;
@@ -8263,21 +8292,22 @@ export class MarineSim {
           sp.mode = 1;
           sp.startLat = lat;
           sp.endLat = lat;
-          // Guard against outside-bend polyline normal kinks jumping > spec.maxSpeedMs * dtMove on one 0.1 s sub-step
-          if (sp.startDe.edge.pts.length > 4 && Math.abs(lat) > 0.1) {
-            const subCap = specFor(v.kind).maxSpeedMs * CONFIG.dtMove + 1e-4;
-            let px = sp.startX;
-            let py = sp.startY;
-            for (let k = 1; k <= CONFIG.moveSubsteps; k += 1) {
-              const f = k / CONFIG.moveSubsteps;
-              const pk = k === CONFIG.moveSubsteps ? { x: sp.endX, y: sp.endY } : this.net.sampleDirected(sp.startDe, sp.startProg + (sp.endProg - sp.startProg) * f, lat);
-              if (Math.hypot(pk.x - px, pk.y - py) > subCap) {
-                sp.mode = 3;
-                break;
-              }
-              px = pk.x;
-              py = pk.y;
+          // Guard against any sub-step longer than spec.maxSpeedMs * dtMove: an outside-bend polyline normal kink, or a
+          // start or end up to 5 cm off the lane line (accepted above), which the first or last sub-step would make up
+          // alone. So it checks straight edges and the centre line too: a gondola that entered a straight edge 2.6 cm
+          // off its lane made the gap up in one sub-step, at 2.21 m/s against its 2.05 (seed 7, 11:38:29).
+          const subCap = specFor(v.kind).maxSpeedMs * CONFIG.dtMove + 1e-4;
+          let px = sp.startX;
+          let py = sp.startY;
+          for (let k = 1; k <= CONFIG.moveSubsteps; k += 1) {
+            const f = k / CONFIG.moveSubsteps;
+            const pk = k === CONFIG.moveSubsteps ? { x: sp.endX, y: sp.endY } : this.net.sampleDirected(sp.startDe, sp.startProg + (sp.endProg - sp.startProg) * f, lat);
+            if (Math.hypot(pk.x - px, pk.y - py) > subCap) {
+              sp.mode = 3;
+              break;
             }
+            px = pk.x;
+            py = pk.y;
           }
         } else {
           sp.mode = 3;
@@ -8584,6 +8614,58 @@ export class MarineSim {
       this.totalBridgeReroutes += 1;
     }
     return true;
+  }
+
+  /** Break the rio-mouth wait-for cycle: `v` (underway) sits at the start node of single-direction `route[routeIndex]`, not yet
+   *  moved onto it, and yields to `parked`, a docked craft with a route or a craft waiting at its start node to enter a rio,
+   *  which can only depart through the junction zone or the rio lock `v` holds. `v` waits for `parked` to move and `parked`
+   *  waits for what `v` holds, so neither ever moves. Node 230 at the foot of Rio de la Veste: a tide-closed onward rio turns
+   *  a gondola back up the rio it came down, beside a gondola already waiting to go up it; swinging round sweeps that one,
+   *  and no smaller turn stays in open water. The R19 reversal does not help there: it flips `v` back onto the rio it came
+   *  down, and the closed arm turns it straight back at the node. `v` hands the zone and the rio lock over and waits at the
+   *  mouth as `waiting-rio` (in a pocket if one is free), keeping its route, rider and booking and carrying the time it has
+   *  been held into `waitSeconds` so the wait stays counted. From there both leave like any rio waiters, through the zone's
+   *  FIFO: whichever of the two blocks the other's entry goes first (see `canEnterExit`), `v` by a merge that may start
+   *  stern first, carrying on stern first along the lane until it can swing clear (the underway mover's alternatives). */
+  private pullOverAtRioMouth(v: Vessel, parked: Vessel): boolean {
+    if (v.state !== 'underway' || v.mergingOntoLane || v.routeIndex >= v.route.length || v.edgeProgressM > 1.0) return false;
+    const de = v.route[v.routeIndex];
+    if (!this.isSingleDir(de.edge) || v.nodeId !== de.from) return false;
+    if (!this.parkedNeedsWhatItHolds(parked, v)) return false;
+    v.state = 'waiting-rio';
+    v.edgeProgressM = 0;
+    this.placeAtWaitingPocket(v);
+    this.releaseJunction(v);
+    this.releaseRioLock(v);
+    v.waterSpeedMs = 0;
+    v.groundSpeedMs = 0;
+    v.wakeIntensity = 0;
+    v.waitSeconds = Math.max(v.waitSeconds, v.yieldSeconds, v.stallSeconds);
+    if (v.waitSeconds > this.maxWaitSeconds) this.maxWaitSeconds = v.waitSeconds;
+    v.yieldingTo = -1;
+    v.yieldSeconds = 0;
+    return true;
+  }
+
+  /** True when `parked`, a docked craft with a route or a craft waiting at its start node to enter a rio, can only leave
+   *  through the junction zone or the rio lock that `holder` holds: the wait-for edge that closes the rio-mouth cycle when
+   *  `holder` in turn yields to `parked`. */
+  private parkedNeedsWhatItHolds(parked: Vessel, holder: Vessel): boolean {
+    if (parked.state !== 'docked' && !(parked.state === 'waiting-rio' && parked.edgeProgressM <= 0.1)) return false;
+    const rest = parked.state === 'docked' ? parked.route : parked.route.slice(parked.routeIndex);
+    if (rest.length === 0) return false;
+    if (holder.heldRioEdge !== -1 && rest[0].edgeId === holder.heldRioEdge) return true;
+    return holder.heldJunctionZone !== -1 && this.launchJunctionFor(parked, rest).zoneId === holder.heldJunctionZone;
+  }
+
+  /** True when `v` is a vaporetto whose pier sits at the end of `spur`, a two-way approach listed in
+   *  `CONFIG.marine.approachBerthPiers`: it crosses the junction at the approach's foot without its berth and takes the
+   *  berth on the approach itself (the last-edge hold-off), so the berth is held only for the last 42 m, the call and the
+   *  departure, and a boat waiting for it waits beside the approach, clear of the junction, needing no junction to go on. */
+  private takesBerthOnApproach(v: Vessel, spur: DirectedEdge): boolean {
+    if (v.kind !== 'vaporetto' || this.isSingleDir(spur.edge)) return false;
+    const pier = this.net.pierById.get(v.stopIds[v.stopCursor]);
+    return pier !== undefined && spur.to === pier.canalNode && (CONFIG.marine.approachBerthPiers as readonly string[]).includes(pier.id);
   }
 
   private berthForVessel(v: Vessel): { key: string; cap: number } | null {

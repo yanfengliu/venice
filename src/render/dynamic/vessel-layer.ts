@@ -10,6 +10,9 @@ import { flatModelMaterial, glowingModelMaterial, skinnedCrowdMaterial, type Mod
 import { CLIP_IDLE, type HumanoidMotionAtlas } from '../models/motions.ts';
 import { MAX_WAKES, type WakeEmitter } from '../static/water.ts';
 
+/** A craft whose wake strength is at or under this draws no wake: under 1 % of a breaking wake nothing shows. */
+export const WAKE_MIN_INTENSITY = 0.01;
+
 const CLASS_TO_MODEL: Record<VesselClass, { id: string; max: number; glowHex: number }> = {
   vaporetto: { id: 'venice-vaporetto', max: 32, glowHex: 0xffc870 },
   gondola: { id: 'venice-gondola', max: 40, glowHex: 0x000000 },
@@ -256,15 +259,15 @@ export class VesselLayer {
         }
       }
 
-      // Collect directional Kelvin V-wake candidates with exact 3-tier frustum priority (F24, F45):
-      // Trigger strictly on hydrodynamic wakeIntensity / waterSpeedMs (matching physics.ts — NEVER groundSpeedMs
-      // alone, so docked/drifting craft with zero water speed emit zero phantom wakes!).
-      if (v.wakeIntensity > 0.02 || v.waterSpeedMs > 0.8) {
+      // Collect directional Kelvin V-wake candidates with exact 3-tier frustum priority (F24, F45). A wake is as
+      // strong as the simulation says the hull makes it (`wakeIntensity`, physics.ts wakeIntensityFor): none for
+      // rowed craft or anything stopped, faint ripples at canal speeds, white only when a hull nears its hull speed.
+      if (v.wakeIntensity > WAKE_MIN_INTENSITY) {
         const dx = Math.cos(vh);
         const dy = Math.sin(vh);
         const back = v.kind === 'vaporetto' ? 10 : v.kind === 'cargoBarge' || v.kind === 'wasteBarge' ? 6.5 : 4.2;
         const radius = v.kind === 'vaporetto' ? 14 : v.kind === 'waterTaxi' ? 11 : 9;
-        const intensity = Math.min(1, v.wakeIntensity * 0.9 + (v.waterSpeedMs / 5.5) * 0.45);
+        const intensity = Math.min(1, v.wakeIntensity);
         const camDist = Math.hypot(vx - camX, vy - camY);
         const wx = vx - dx * back;
         const wy = vy - dy * back;

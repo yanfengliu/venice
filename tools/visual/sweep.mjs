@@ -166,8 +166,13 @@ try {
     const LONGEST_FRAME_MS = 50;
     // People on foot are posed and drawn only where the camera can see them, so the load a view carries is
     // judged twice: the crowd the layer accounted for (drawn, or left out as outside the view) must be the
-    // whole peak crowd, and each view must really show its share of it (about half of what it shows at 13:30)
-    const MIN_ON_FOOT = 1200;
+    // whole peak crowd, and each view must really show its share of it (about half of what it shows at 13:30).
+    // The whole crowd is the simulation's own count of people out of doors (`peopleOnStreet`), so a layer that
+    // leaves anyone out fails whatever the floor. MIN_ON_FOOT keeps the measurement at the midday peak. It was
+    // 1,200 while visitors served in shops, cafés and museums, and residents at home, were drawn standing in the
+    // street (1,694 on foot at 13:30). Work Unit 3 took them indoors on purpose, which left 1,085 on foot at 13:30
+    // (2026-12-09), so the floor is now 900: under 17 % below that crowd, where it was 29 % below before.
+    const MIN_ON_FOOT = 900;
     const MIN_DRAWN = { opening: 400, overview: 800, 'san-marco': 400, rialto: 120, salute: 300 };
     const onFoot = (rendered) => rendered.people + rendered.crowd.culled;
     const perfContext = await browser.newContext({ viewport: { width: WINDOWS[0].width, height: WINDOWS[0].height }, deviceScaleFactor: DEVICE_PIXEL_RATIO });
@@ -180,20 +185,21 @@ try {
     await perfPage.waitForTimeout(250);
     const workload = await perfPage.evaluate(() => {
       const st = JSON.parse(window.render_game_to_text());
-      return { activePeople: st.activePeople, vesselsUnderway: st.vesselsUnderway, rendered: window.__venice.renderedInstances() };
+      return { activePeople: st.activePeople, peopleOnStreet: st.peopleOnStreet, vesselsUnderway: st.vesselsUnderway, rendered: window.__venice.renderedInstances() };
     });
     console.log(
-      `  perf peak workload: ${workload.activePeople} people (${onFoot(workload.rendered)} on foot, ${workload.rendered.people} drawn), ${workload.vesselsUnderway} boats underway (${workload.rendered.vessels} drawn)`,
+      `  perf peak workload: ${workload.activePeople} people (${workload.peopleOnStreet} out of doors, ${onFoot(workload.rendered)} on foot, ${workload.rendered.people} drawn), ${workload.vesselsUnderway} boats underway (${workload.rendered.vessels} drawn)`,
     );
     if (
       workload.activePeople < 1500 ||
       onFoot(workload.rendered) < MIN_ON_FOOT ||
+      onFoot(workload.rendered) !== workload.peopleOnStreet ||
       workload.rendered.people < MIN_DRAWN.opening ||
       workload.rendered.vessels < 75 ||
       workload.vesselsUnderway < 35
     ) {
       errors.push(
-        `perf workload below peak floor: people=${workload.activePeople} (on foot=${onFoot(workload.rendered)}, drawn=${workload.rendered.people}), vesselsUnderway=${workload.vesselsUnderway} (drawn=${workload.rendered.vessels})`,
+        `perf workload below peak floor: people=${workload.activePeople} (out of doors=${workload.peopleOnStreet}, on foot=${onFoot(workload.rendered)}, drawn=${workload.rendered.people}), vesselsUnderway=${workload.vesselsUnderway} (drawn=${workload.rendered.vessels})`,
       );
     }
     /** Frames drawn per second over `ms`, the longest gap between two of them, and the 3D pixel ratio held. */
@@ -237,6 +243,7 @@ try {
                   gpuMs: gpuCount ? gpuSum / gpuCount : 0,
                   drawing: [canvas.width, canvas.height],
                   activePeople: st.activePeople,
+                  peopleOnStreet: st.peopleOnStreet,
                   vesselsUnderway: st.vesselsUnderway,
                   rendered: window.__venice.renderedInstances(),
                 });
@@ -267,6 +274,7 @@ try {
           const workloadOk =
             measured.activePeople >= 1500 &&
             onFoot(measured.rendered) >= MIN_ON_FOOT &&
+            onFoot(measured.rendered) === measured.peopleOnStreet &&
             measured.rendered.people >= MIN_DRAWN[id] &&
             measured.rendered.vessels >= 75 &&
             measured.vesselsUnderway >= 35;
@@ -300,7 +308,7 @@ try {
           if (!smooth) errors.push(`stall: ${win.name} ${id} ${mode} held a frame for ${Math.round(measured.longest)} ms (> ${LONGEST_FRAME_MS})`);
           if (!workloadOk) {
             errors.push(
-              `perf workload dropped at ${win.name} ${id} ${mode}: people=${measured.activePeople} (on foot=${onFoot(measured.rendered)}, drawn=${measured.rendered.people}, floor ${MIN_DRAWN[id]}), underway=${measured.vesselsUnderway} (drawn=${measured.rendered.vessels})`,
+              `perf workload dropped at ${win.name} ${id} ${mode}: people=${measured.activePeople} (out of doors=${measured.peopleOnStreet}, on foot=${onFoot(measured.rendered)}, drawn=${measured.rendered.people}, floor ${MIN_DRAWN[id]}), underway=${measured.vesselsUnderway} (drawn=${measured.rendered.vessels})`,
             );
           }
         }

@@ -11,6 +11,14 @@ export function lerpAngle(a: number, b: number, t: number): number {
   return a + angleDiff(b, a) * t;
 }
 
+/** Turns heading `from` toward `to` the shorter way by at most `maxStep` radians, landing exactly on `to` when it
+ *  is within reach (so a walker that has finished turning faces exactly along its way). */
+export function turnToward(from: number, to: number, maxStep: number): number {
+  const d = angleDiff(to, from);
+  if (Math.abs(d) <= maxStep) return to;
+  return from + (d > 0 ? maxStep : -maxStep);
+}
+
 export function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }

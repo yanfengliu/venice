@@ -13,7 +13,9 @@ import * as THREE from 'three';
 import { buildAllOriginalModels, type AuthoredModel } from './original/vessels.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const makerRoot = resolve(root, '..', '3d-maker');
+// The 3d-maker checkout beside this repo's checkout. A linked worktree outside the fleet root (AGENTS.md) has none beside
+// it, so VENICE_MAKER_ROOT may name the checkout instead.
+const makerRoot = resolve(process.env.VENICE_MAKER_ROOT ?? join(root, '..', '3d-maker'));
 const outDir = join(root, 'public', 'models');
 mkdirSync(outDir, { recursive: true });
 

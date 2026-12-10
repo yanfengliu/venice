@@ -8,7 +8,7 @@ import { resolvePontoons, vaporettoHullPontoonDistance } from '../src/shared/pon
 import { CONFIG } from '../src/sim/config.ts';
 import { angleDiff, lerpAngle } from '../src/sim/behaviour/geometry.ts';
 import { hullsOverlap } from '../src/sim/marine/marine.ts';
-import { specFor, stepHydrodynamics } from '../src/sim/marine/physics.ts';
+import { specFor, stepHydrodynamics, wakeEnergyFor, wakeIntensityFor } from '../src/sim/marine/physics.ts';
 import { Sim } from '../src/sim/sim.ts';
 import { loadDiskLayout, repoRoot } from './helpers/layout.ts';
 
@@ -1132,7 +1132,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     dockV.dockingElapsedS = 0;
     const energyBeforeDock = wakeSim.marine.totalWakeEnergy;
     wakeSim.step();
-    if (dockV.groundSpeedMs > 1.0) {
+    if (wakeIntensityFor(dockV.kind, dockV.waterSpeedMs) > 0) {
       expect(wakeSim.marine.totalWakeEnergy - energyBeforeDock, 'fast docking approach books > 0 wake energy (Round 13)').toBeGreaterThan(0);
     }
     // Round 14: Under raised MOSE (zero current), reported waterSpeedMs equals actual 1-tick displacement across 100% of vessel-ticks!
@@ -1169,6 +1169,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     let tidalStillCount = 0;
     let tidalStillMismatches = 0;
     let tidalSpeedMismatches = 0;
+    let tidalWakeMismatches = 0;
     let tidalEnergyExp = 0;
     let tidalErosionExp = 0;
     for (let s = 0; s < 300; s += 1) {
@@ -1198,8 +1199,8 @@ describe('Venice marine traffic and hydrodynamics', async () => {
         const expW = Math.min(spec.maxSpeedMs, Math.max(0, d - curTrack));
         if (preDockOrMerge[i] && Math.abs(curTrack) > 0.01) tidalDockMergeCount += 1;
         if (Math.abs(v.waterSpeedMs - expW) > 1e-6) tidalSpeedMismatches += 1;
-        const ex = Math.max(0, expW - 0.6);
-        const we = spec.wakeFactor * ex * ex * (1 / Math.sqrt(Math.max(6, tickWidth[i])));
+        if (Math.abs(v.wakeIntensity - wakeIntensityFor(v.kind, expW)) > 1e-6) tidalWakeMismatches += 1;
+        const we = wakeEnergyFor(v.kind, expW, tickWidth[i], 1);
         tidalEnergyExp += we;
         if (we > 0.25) tidalErosionExp += we * CONFIG.marine.wakeErosionCostEur * 0.01;
       }
@@ -1208,6 +1209,7 @@ describe('Venice marine traffic and hydrodynamics', async () => {
     expect(tidalStillMismatches, 'stationary (< 0.05 m/s) ticks report 0 waterSpeedMs and 0 wakeIntensity (Round 15)').toBe(0);
     expect(tidalDockMergeCount, 'sampled moving docking/merging ticks under active tidal current (Round 15)').toBeGreaterThan(20);
     expect(tidalSpeedMismatches, 'tidal-current reported waterSpeedMs matches actual displacement minus travel-direction current across all modes (Round 15)').toBe(0);
+    expect(tidalWakeMismatches, 'reported wakeIntensity is the wake of the measured water speed (physics.ts wakeIntensityFor)').toBe(0);
     expect(Math.abs(curSpdSim.marine.totalWakeEnergy - tidalEnergyExp), 'tidal-current wake energy matches measured track speeds (Round 15)').toBeLessThan(1e-6);
     expect(Math.abs(tidalErosionBooked - tidalErosionExp), 'tidal-current erosion callbacks match measured track speeds (Round 15)').toBeLessThan(1e-6);
 
@@ -1440,6 +1442,65 @@ describe('Venice marine traffic and hydrodynamics', async () => {
       expect(simDef.marine.actvScheduleCompletionRate(line), `11:30 opening line ${line}`).toBeGreaterThanOrEqual(0.95);
     }
   }, 120_000);
+
+  it('frees a gondola turned back at a rio mouth beside a gondola waiting to go up the same rio (node 230 rio-mouth cycle)', () => {
+    // Node 230 joins three single-direction rii. With e237 and e398 closed, a gondola that came down Rio de la Veste (e269)
+    // toward e237 is turned back up e269 at the node, beside a gondola waiting there to go up it: seed 42's state at 10:32:22,
+    // when the rising tide had closed e237. Swinging round sweeps the waiting gondola, and that one can only leave through
+    // the junction zone and rio lock the turning one holds, so each waits for the other. Both must get away up the rio.
+    const rSim = new Sim(layout, { seed: 19, startTime: 10.5 * 3600, weather: 'clear', moseMode: 'auto' });
+    const net = rSim.marine.net;
+    const priv = rSim.marine as unknown as {
+      nodeZone: Int32Array;
+      releaseBerthSlot: (v: unknown) => void;
+      tryAcquireJunction: (v: unknown, zoneId: number, exitDe: unknown) => boolean;
+      acquireRioLock: (v: unknown, de: unknown) => boolean;
+    };
+    const N = 230;
+    const arm = (edgeId: number) => net.adj[N].find((d) => d.edgeId === edgeId)!;
+    rSim.marine.closedEdges.add(arm(237).edgeId);
+    rSim.marine.closedEdges.add(arm(398).edgeId);
+    const [turner, waiter] = rSim.marine.vessels.filter((v) => v.kind === 'gondola');
+    const gSpec = specFor('gondola');
+    const home = net.stazioById.get(waiter.homeId)!.canalNode;
+    const legHome = () => net.findRoute(N, home, { airDraftM: gSpec.airDraftM, beamM: gSpec.beamM, lagoonLevelM: rSim.tide.lagoonLevelM, preferRio: true, closedEdges: rSim.marine.closedEdges })!;
+    // The turner, as seed 42's v40: on e269 at s 0 but 1.1 m past the node point, still facing down the rio it came down,
+    // holding the junction zone and the rio lock, its leg running on up e269 to the waiter's stazio.
+    priv.releaseBerthSlot(turner);
+    Object.assign(turner, { state: 'underway', nodeId: N, x: 72.93, y: -483.92, heading: 3.214, route: legHome(), routeIndex: 0, edgeProgressM: 0, dwellRemainingS: 0, idleGlideTarget: null });
+    expect(turner.route[0].edgeId, 'the only way out of node 230 is up e269').toBe(269);
+    expect(priv.tryAcquireJunction(turner, priv.nodeZone[N], turner.route[0]), 'turner holds the junction zone').toBe(true);
+    expect(priv.acquireRioLock(turner, turner.route[0]), 'turner holds the rio lock').toBe(true);
+    // The waiter, as seed 42's v24: waiting at node 230 to go home up e269, pulled aside north of the mouth.
+    priv.releaseBerthSlot(waiter);
+    Object.assign(waiter, { state: 'waiting-rio', nodeId: N, x: 71.5, y: -479.9, heading: 0.07, route: legHome(), routeIndex: 0, edgeProgressM: 0, dwellRemainingS: 0, idleGlideTarget: null, waitSeconds: 0 });
+    const awayUpRio = (v: typeof turner): boolean => {
+      if (v.state !== 'underway' || v.mergingOntoLane) return false;
+      const i = v.route.findIndex((d) => d.edgeId === 269 && d.from === N);
+      return i >= 0 && (v.routeIndex > i || (v.routeIndex === i && v.edgeProgressM >= 20));
+    };
+    let heldAtMouth = false;
+    let turnerAway = -1;
+    let waiterAway = -1;
+    let subTickHullOverlaps = 0;
+    const prevPose = new Map<number, { x: number; y: number; h: number }>();
+    for (let t = 1; t <= 300 && (turnerAway < 0 || waiterAway < 0); t += 1) {
+      prevPose.clear();
+      for (const v of rSim.marine.vessels) prevPose.set(v.id, { x: v.x, y: v.y, h: v.heading });
+      rSim.step();
+      subTickHullOverlaps += countSubTickHullOverlaps(rSim.marine.vessels, prevPose, true);
+      const de = turner.route[turner.routeIndex];
+      if (turner.yieldingTo === waiter.id && de?.edgeId === 269 && de.from === N) heldAtMouth = true;
+      if (turnerAway < 0 && awayUpRio(turner)) turnerAway = t;
+      if (waiterAway < 0 && awayUpRio(waiter)) waiterAway = t;
+    }
+    expect(heldAtMouth, 'the turned-back gondola is held at the mouth by the waiting one (the cycle forms)').toBe(true);
+    expect(turnerAway, 'the turned-back gondola gets away up the rio').toBeGreaterThan(0);
+    expect(waiterAway, 'the waiting gondola gets away up the rio').toBeGreaterThan(0);
+    expect(Math.max(turnerAway, waiterAway), 'both away up the rio within 180 s').toBeLessThan(180);
+    expect(subTickHullOverlaps, 'zero 60 Hz sub-tick hull overlaps').toBe(0);
+    expect(rSim.marine.totalCollisions, 'collisions').toBe(0);
+  }, 60_000);
 
   it('keeps angle interpolation parity at +-pi and catches route-clearing launch-denial loops (R22)', () => {
     expect(lerpAngle(0, -Math.PI, 0.5)).toBeCloseTo(Math.PI / 2, 10);
