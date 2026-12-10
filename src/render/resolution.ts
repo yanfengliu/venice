@@ -92,8 +92,8 @@ export const LATE_MS = 16.2;
  * and no try goes above a step at its limit.
  *
  * A step stays at its limit until the view holds there again, the prediction shows room above the step the view is on,
- * or whatever slowed the view shows itself gone: what the step it is on typically costs, every window counted, falls
- * more than `LIMIT_SPREAD` below the most it has cost there. On the owner's M5 a load beside the page raised what a window read at ratio 1 from about 12 to 14.3 to 14.6 ms
+ * or whatever slowed the view shows itself gone: what the step it is on typically costs, every window counted but a
+ * lone one, falls more than `LIMIT_SPREAD` below the most it has cost there. On the owner's M5 a load beside the page raised what a window read at ratio 1 from about 12 to 14.3 to 14.6 ms
  * (2026-12-10), and in a scene that does not change that cost does not move. Without this, a load that came on gradually
  * took the view down a step at a time, each step seemingly at its limit, and it stayed capped at 1.25 once the load had
  * gone (review 4).
@@ -168,7 +168,7 @@ export class ResolutionGovernor {
   private onTime = 0;
   /** What the last windows on time at the ratio in use cost, `CLIMB_WINDOWS` at most. */
   private readonly onTimeCosts: number[] = [];
-  /** What the last windows at the ratio in use cost, on time or not, `CLIMB_WINDOWS` at most. */
+  /** What the last windows at the ratio in use cost, on time or not but never lone (`LATE_MS`), `CLIMB_WINDOWS` at most. */
   private readonly stepCosts: number[] = [];
   /** The most the ratio in use has typically cost (the median of `stepCosts`) since it was taken. */
   private stepPeak = 0;
@@ -302,24 +302,28 @@ export class ResolutionGovernor {
 
   private judge(cost: number): void {
     const ratio = this.ratio;
-    // What the step typically costs, every window counted: a fall of more than LIMIT_SPREAD from the most it has cost
-    // here says whatever slowed the view has passed (CLIMB_WINDOWS)
-    this.stepCosts.push(cost);
-    if (this.stepCosts.length > CLIMB_WINDOWS) this.stepCosts.shift();
-    if (this.stepCosts.length === CLIMB_WINDOWS) {
-      const stepTypical = percentile(this.stepCosts, 0.5);
-      if (stepTypical < this.stepPeak * (1 - LIMIT_SPREAD)) {
-        this.forgetLimits();
-        this.stepPeak = stepTypical;
-      } else if (stepTypical > this.stepPeak) {
-        this.stepPeak = stepTypical;
-      }
-    }
     // Close to late but not late, and the window before it at this ratio was not over the ceiling: a lone window, which
     // may have been drawn before a GPU that had clocked down came back up (see LATE_MS). It decides nothing, and it
     // teaches nothing either: read as the first window after a step up from 1.5 to 1.75, one took 0.86 of the cost for
     // following the pixels where 0.03 did, and the step to 2 then never looked affordable (review 2, F2).
     const lone = cost > this.ceilingMs && cost <= LATE_MS && !this.overCeiling;
+    if (!lone) {
+      // What the step typically costs, every window counted but a lone one: a fall of more than LIMIT_SPREAD from the
+      // most it has cost here says whatever slowed the view has passed (CLIMB_WINDOWS). Counted, lone windows every other
+      // window moved the median back and forth by more than that, and each time the step at its limit was forgotten
+      // (review 5).
+      this.stepCosts.push(cost);
+      if (this.stepCosts.length > CLIMB_WINDOWS) this.stepCosts.shift();
+      if (this.stepCosts.length === CLIMB_WINDOWS) {
+        const stepTypical = percentile(this.stepCosts, 0.5);
+        if (stepTypical < this.stepPeak * (1 - LIMIT_SPREAD)) {
+          this.forgetLimits();
+          this.stepPeak = stepTypical;
+        } else if (stepTypical > this.stepPeak) {
+          this.stepPeak = stepTypical;
+        }
+      }
+    }
     if (this.moved && !lone) {
       // First window since a change (a lone one aside): the two costs either side of it say how much follows the pixels
       const before = this.moved;

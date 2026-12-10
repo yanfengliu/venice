@@ -598,6 +598,41 @@ describe('resolution governor with GPU timing', () => {
     }
   });
 
+  it('takes no lone window for a sign that whatever slowed the view has passed', () => {
+    // Review 5: what a step typically costs counted every window, lone ones too. Below a step at its limit, windows that
+    // went lone (just over the ceiling, every frame on time) every other window moved that median back and forth by more
+    // than LIMIT_SPREAD, and each time the limit and the failed tries were forgotten: the step at its limit was tried
+    // every few seconds, where it should wait minutes. Fed window by window, so that each is lone or on time throughout.
+    const governor = new ResolutionGovernor({ displayRatio: 2, cssWidth: 2560, cssHeight: 1440 });
+    let ratio = governor.ratio;
+    expect(ratio).toBe(1.5);
+    let sinceChange = 0;
+    let fell = -1;
+    const tries: number[] = [];
+    const cost = (window: number): number => {
+      // Held at 1.5, typically 14.2 ms, until two windows of 14.6 ms take it down by a hair: at its limit
+      if (fell < 0) return window < 40 ? 14.2 : 14.6;
+      // Tried again, 1.5 falls again the same way; below it, every other window is lone
+      if (ratio >= 1.5) return 14.6;
+      return window % 2 === 0 ? 12 : 14.8;
+    };
+    const frames = 2100 * GOVERNOR_WINDOW;
+    for (let f = 0; f < frames; f += 1) {
+      const next = governor.frame(cost(Math.floor((sinceChange - SETTLE_FRAMES) / GOVERNOR_WINDOW)), ratio);
+      sinceChange += 1;
+      if (next === ratio) continue;
+      if (fell < 0) fell = f;
+      else if (next > ratio) tries.push(f);
+      ratio = next;
+      sinceChange = 0;
+    }
+    expect(fell).toBeGreaterThan(0);
+    // The first try after the long wait, and the next after twice as long, beyond these 2000 windows
+    expect(tries.length).toBeGreaterThan(0);
+    expect(tries.length).toBeLessThanOrEqual(2);
+    expect(tries[0] - fell).toBeGreaterThanOrEqual(CLIMB_WINDOWS_UNPROVEN * GOVERNOR_WINDOW);
+  });
+
   it('starts again at a new view size, as if the page had opened at it', () => {
     // On a 5K window the view settles where that window's cost allows; moved to the MacBook Air's panel it starts at
     // full density, and on a GPU that clocks down it stays there, where carried over it stayed as soft as on the 5K
