@@ -19,6 +19,18 @@ Included, in milestones each merged to `main`:
 
 - **R1 Crowds, bridges and water.** Walking pace and height per person; standing places for anyone who stops (visiting a campo, waiting for a boat, a porter between jobs), kept apart across neighbouring nodes and off bridges; people indoors not drawn; a turn rate; keeping to one side of the street, on the paving, and to the middle of bridges; campi drawing visitors and residents as they really do; porters indoors at night. Delegated within R1: every bridge joined to the streets at both ends (`tools/osm/`, regenerated data); tide, boat wakes and gondola speed (`src/sim/water/`, `src/sim/marine/`).
 - **R2 Boats.** Chosen from a boat study in the same way (boarding over the pontoon, riders aboard, how boats turn, gondola routes, the night vaporetto service, moored boats). Carried over from R1: gondolas rowing at 1.0 to 1.4 m/s (commit `57fe33d` on branch `water-realism`, held because it reopens the marine jam class: a launch boxed in at its stand for over 180 s at seeds 7 and 53, two gondolas at one stand blocking each other's launch at seed 42); boats that turn in place within a second and swing into a moored gondola.
+  - **Boat traffic that locks up.** Found in R1, and the first item of R2.
+    - On `main`, 15 of 44 held-out days (seeds 1 to 13 and 20 to 51, without 42) lock up somewhere, by the measure in section 8 of the design document. With R1 it is also 15 of 44.
+    - The sites:
+      - the Vallaresso approach;
+      - the Canale di Cannaregio by Fondamente Nove;
+      - several Grand Canal piers;
+      - the Bacino junction (zone 65), which serves about one movement at a time, including two water taxis yielding to each other inside it;
+      - an emergency launch relaunching from a side slot;
+      - two gondolas wedged at the foot of the Rio de la Veste (node 230) while the tide closes it. One has stopped 0.65 m into the rio, where no first merge step is in open water. R1's hand-over frees that pair on the test days but on neither of two other days where it acted.
+    - The 24-hour test cannot see this. Its maxima are per episode and reset when a craft creeps. A gondola that falls back to docked after 90 s at a rio mouth drops its wait uncounted. And three seeds is too few at this rate.
+    - R2 starts with a gate that counts lock-ups by merged span over a fixed set of days (the R1 probe, its results and the search log are in the ignored `artifacts/wu3-r1-boat-liveness/` of the primary checkout), shown red on a known deadlock, then fixes the sites.
+    - A lead: gondolas that wait for fares at their stand, as real ones do. Keeping gondola tours local cleared two lock-ups in R1 but deadlocked two gondolas leaving one stand.
 - **R3 The city's look.** Chosen from full-resolution captures and close-ups (facades, bridges, churches, night lighting, Piazza San Marco, the horizon and San Michele).
 - **R4 People at work.** Chosen from a study (shop and café staff, seating, gondoliers rowing, groups walking together, luggage, distant figures). Found in R1: walkers pass through one another where they share the middle line (persons 140 and 1352 were drawn 7 cm apart at a bridge's foot), since nobody overtakes or waits behind a slower walker.
 
@@ -32,10 +44,10 @@ Airport's method: a study script in `tools/studies/` measures, from the app's ow
 
 ## Acceptance criteria
 
-- [ ] **R1 crowds.** `test/crowd.test.ts` and the height check in `test/people-layer-view.test.ts` pass, and each fails under its mutation (list in Implementation steps). The crowd study at seed 7, 11:30 shows no two standing people within 0.35 m at any second of ten minutes, no turn faster than 270° a second and no step over 0.20 m.
+- [x] **R1 crowds.** `test/crowd.test.ts` and the height check in `test/people-layer-view.test.ts` pass, and each fails under its mutation (list in Implementation steps). The crowd study at seed 7, 11:30 shows no two standing people within 0.35 m at any second of ten minutes, no turn faster than 270° a second and no step over 0.20 m. On the final tree: 0 such pairs in 601 checks, the fastest turn exactly 270° a second (the cap) and the longest step 0.189 m.
 - [ ] **R1 bridges and water.** The helpers' tests pass on the merged tree and fail under their mutations; captures show no bridge ending in mid-air or water.
 - [ ] **Each milestone.** `npm run typecheck`, `npm test`, `npm run build`, `npm run audit` and `npm run visual` pass on the merged tree (the timing gates as Work Unit 2 leaves them); captures and close-ups inspected at full resolution; bounded independent review recorded under `reviews/`.
-- [ ] **Records.** Each owner-visible defect class in `docs/learning/defect-register.md` with its test; the design document describes standing places, lanes in the simulation and per-person traits.
+- [x] **Records.** Each owner-visible defect class in `docs/learning/defect-register.md` with its test; the design document describes standing places, lanes in the simulation and per-person traits (section 7) and, for R1's boat rules, how boat traffic is kept moving (section 8).
 
 ## Implementation steps
 
@@ -44,6 +56,18 @@ Airport's method: a study script in `tools/studies/` measures, from the app's ow
 - [x] R1 crowd tests and mutation proofs. Each mutation was applied alone, `test/crowd.test.ts` run, and the file restored: pace spread 0 fails the pace check; stature spread 0 the height check; a turn rate of 100 rad/s the turn check; walking to a standing place at three times the pace, or a lane shift of 5 m/s, the step check; no lane offset, a lane that ignores walls, or no lookahead before bridges the lane check; drawing people indoors the stacking, indoors and night checks; ignoring campo appeal the San Marco check; residents ignoring distance the near-home check; no places around a node the stacking and standing-place checks; places beside bridges the standing-place check; porters out all night the night check; no standing places, or places shared between nodes, the stacking check; no second look at a full node the full-place check; and drawing everyone at one height the height check in `test/people-layer-view.test.ts`.
 - [x] R1 helpers' work verified and merged into `life-realism`: bridges joined (`ac08200`), tide and wakes (`f2777af`). Gondola speed is held for R2 (see Scope).
 - [x] R1 crowd fixes, second pass (`c268545`): lanes keep to the middle line beside a bridge's foot and down a deployed passerella's boarding ramp; walkers slow on steep steps; handcarts stand on their wheels; a walker's gait follows their own pace; the height spline is lifted over deck edges by deployed passerelle only. Mutation proofs, each applied alone with its test file run and the code restored: bridge-foot zones off fails both crowd bridge checks (427 and 680 steps); ramp zones off fails the ramp check (154 steps); carts seated on the old outline fails `test/handcarts.test.ts` (38 carts, one wheel 0.197 m into a deck); the old jog rule (moment's speed over 1.55 m/s) fails `test/gait.test.ts` (1,583 walkers drawn jogging) and the geometry test's tick-boundary check (11 walkers); no spline lift sinks walkers 1170 and 489 by 3.2 to 3.3 cm into a passerella deck (the geometry flood check allows 2 cm).
+- [x] R1 boats under the new tide.
+  - **The problem.** The tide reshuffled traffic, and the 24-hour marine test's longest wait at seed 53 went to 193 s, over its 180 s limit, at the Bacino junction.
+  - **The fixes.**
+    - `ecf78ef`: every 0.1 s sub-step is held to the hull's top speed on straight edges too.
+    - `5f8d559`: vaporetti bound for San Zaccaria take their berth on the approach spur, not inside the junction zone. At a one-way rio's mouth, a craft that holds what a parked craft beside it needs hands it over (design document, section 8).
+  - **Test seeds** (19, 42, 53): maxima 151, 144 and 149 s.
+  - **44 held-out days**, against `main` and the unchanged tree:
+    - lock-up days: 15 with the fixes, 15 on `main` and 19 on the unchanged tree;
+    - median maxWait on the days that lock up on neither: 155 s with the fixes, 150 s on `main`.
+  - **Clusters.** Four clusters met the touched set, written from the diff before the results were seen. An independent reviewer read the raw snapshots and an instrumented run that only logs, and ruled that none is a deadlock the fixes created.
+  - **Rejected.** Queue priority at the junction, inner stop lines, and local gondola tours (design document, section 8).
+  - **Mutation proof.** The rio-mouth test in `test/marine.test.ts` fails with only the San Zaccaria change applied.
 - [ ] Owner's question, not blocking: the tide's mean sea level is the 1999-2008 mean (+0.26 m); the 2023 tables' +0.33 m would also be defensible and would flood the Piazza on some clear spring days.
 - [ ] R1 pinned results re-derived, gates, captures, review; merge after Work Unit 2.
 - [ ] R2, R3, R4, each from its study.

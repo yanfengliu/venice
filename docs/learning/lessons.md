@@ -10,4 +10,4 @@ When the gate lands, prove it red by reintroducing the defect, record that in `g
 
 ## Rules
 
-None yet.
+- Do not judge a change to boat traffic by the three-seed marine test: about a third of days lock up somewhere on `main`, and the test's per-episode maxima miss livelocks. Count lock-ups by merged span over many held-out days, as in [the evidence](lessons-evidence.md#boat-traffic-liveness). Waiting for: the multi-day liveness gate of the next boats milestone (R2 of [work unit 3](../work/3_venice-life-realism/plan.md)).

@@ -133,3 +133,28 @@ Passing unit tests never proves pixels look good (R16). Every visual milestone M
 **Indoors and at night.** A visitor served in a shop, café, bar, museum or hotel, and a resident at home, is indoors: not drawn, not picked by the inspector, and skipped by the sub-steps. A porter with nothing to carry waits indoors by their wharf outside 05:30–20:00 and is still on call. The renderer and the inspector both ask `isOnStreet` in `src/sim/people/people.ts`.
 
 **Keeping the two step rates identical.** Every person's 10 Hz sub-step runs through one function (`moveOne`), used by `stepMove` and by `stepFullSecond`; the whole-second shortcut (`wholeSecond`) only takes people for whom it is provably exact (a walker staying on one street, facing their way, lane settled; or someone settled at their place or indoors). `test/marine.test.ts` holds `stepFullSecond` bit-identical to ten `stepMove` calls.
+
+## 8. Keeping boat traffic moving
+
+**How boats share water.** `src/sim/marine/marine.ts` plans at 1 Hz and moves at 10 Hz. Craft take turns through first-come locks: a berth's slots, a junction's zone, and a one-way rio. A craft that cannot get a lock waits at a stop line, or in a waiting pocket at a rio's mouth. Any rule that makes one craft wait for a lock while holding another can close a cycle, and nothing breaks a cycle once it closes.
+
+**Measuring a jam.** `maxWaitSeconds`, `maxStallSeconds` and `maxYieldSeconds` are counted per episode, and an episode ends whenever a craft creeps or changes state. So two craft that yield back and forth inside one zone never pass 40 s of yielding, however long they block everyone else. There is also a 90 s fall-back: a gondola stuck at a rio mouth docks and drops its leg, which ends its wait without counting it.
+- The 24-hour test in `test/marine.test.ts` runs three seeds (19, 42 and 53) against a 180 s limit. In Work Unit 3 it also passed by chance.
+- With each craft's wait, stall and yield episodes of 30 s or more merged when they lie within 30 m and under 120 s apart, a merged span of 300 s or more counts as a lock-up. On that measure, 15 of 44 other days on `main` lock up somewhere. The sites:
+  - the Vallaresso approach;
+  - the Canale di Cannaregio by Fondamente Nove;
+  - several Grand Canal piers;
+  - gondolas at the foot of the Rio de la Veste (node 230) while the tide closes the rio from about 10:30 to 12:50;
+  - the Bacino junction by San Marco (zone 65);
+  - an emergency launch relaunching from a side slot.
+- On a three-seed test, a harmless change to traffic timing and a harmful one look alike: each moves which days hit these sites. Any change to boat traffic is therefore judged on many days and by cluster, through the queue chain of who waits for whom. The probe that does this is to become the next boats milestone's gate.
+
+**Two rules added in Work Unit 3.** The new tide reshuffled traffic enough to push the three-seed test over its limit, at the Bacino junction and at the Rio de la Veste.
+- **San Zaccaria.** A vaporetto bound there now takes its berth slot on the 143 m approach spur (`approachBerthPiers` in `src/sim/config.ts`), not in a waiting pocket inside the junction zone it was blocking. It still waits for the slot to be free.
+- **The rio-mouth hand-over** (`pullOverAtRioMouth`). Take a craft that has yielded for 6 s at the mouth of a one-way rio while it holds the rio or the junction zone that a parked craft beside it needs to leave by. It pulls into the rio's waiting pocket and releases both locks, and the parked craft is let out first. The craft at the mouth may then carry on stern first, along the lane, if swinging round would sweep the craft it let go.
+- This frees the pair on the test days. On two other days it acted and the pair wedged anyway. The craft had stopped 0.65 m inside the rio, where no first step of a merge is in open water. The same wedge occurs without the rule.
+
+**Tried and dropped (Work Unit 3).**
+- **Queue priority.** Letting the vaporetto that waits in its pocket go ahead of boats outside the zone, in two strengths. The partial form still left one wait at 203 s. The full form held seeds 19 and 4 for about 480 s, where the unchanged tree waits under 150 s.
+- **Inner stop lines.** Moving the junction's stop lines inward so craft wait nearer the zone, in three variants. The variants scored on other days made new stalls in the zone.
+- **Local gondola tours.** Keeping gondola tours near their stand passed the test days but deadlocked two gondolas leaving one stand on another day.
