@@ -31,8 +31,22 @@ Included, in milestones each merged to `main`:
     - The 24-hour test cannot see this. Its maxima are per episode and reset when a craft creeps. A gondola that falls back to docked after 90 s at a rio mouth drops its wait uncounted. And three seeds is too few at this rate.
     - R2 starts with a gate that counts lock-ups by merged span over a fixed set of days (the R1 probe, its results and the search log are in the ignored `artifacts/wu3-r1-boat-liveness/` of the primary checkout), shown red on a known deadlock, then fixes the sites.
     - A lead: gondolas that wait for fares at their stand, as real ones do. Keeping gondola tours local cleared two lock-ups in R1 but deadlocked two gondolas leaving one stand.
+  - **The bridge join's building repair, held back from R1** (review finding F0, `reviews/0_implementation.md` and `reviews/1_implementation.md`).
+    - **The defect.** R1's join adds 75 walkable links that cut through drawn buildings; one runs 42 m inside a single building.
+    - **The repair.** It makes the join prefer links clear of buildings: `8d9158b`, with the measure corrected in `f5facfd`. 36 links still pass through a building, where no clear one exists within 45 m.
+    - **Why it is held back.** It was held back in `40ba175`. Its regenerated walks move the city's whole day, and on the moved day three sampled checks catch classes `main` already has: seed 53 locks up (the node 230 gondola wedge above), plus the two below.
+    - **When it lands.** After the lock-up fix, with the two fixes below. `test/walk-net.test.ts` stops the class from growing meanwhile.
+  - **R17's motion check samples one tick.**
+    - It checks that no walker's drawn motion lurches, but on a single tick.
+    - Over 120 ticks from its start, 163 walker-ticks lurch on `main` and 21 with R1. Most are walkers coming down a bridge's steps, whom the simulation moves about 0.77 m down in one tick.
+    - R2 makes the check count over many ticks, and fixes what it then finds.
+  - **F24's expected pick ignores animation.**
+    - It expects the frontmost person by the rest-pose mesh. The picker, like the GPU, poses the figures, so a neighbour's swinging limb can rightly win: person 1108 over person 153 at a Rialto pixel.
+    - R2 poses the expectation too, or keeps to pixels no other figure can reach.
 - **R3 The city's look.** Chosen from full-resolution captures and close-ups (facades, bridges, churches, night lighting, Piazza San Marco, the horizon and San Michele).
-- **R4 People at work.** Chosen from a study (shop and café staff, seating, gondoliers rowing, groups walking together, luggage, distant figures). Found in R1: walkers pass through one another where they share the middle line (persons 140 and 1352 were drawn 7 cm apart at a bridge's foot), since nobody overtakes or waits behind a slower walker.
+- **R4 People at work.** Chosen from a study (shop and café staff, seating, gondoliers rowing, groups walking together, luggage, distant figures). Found in R1:
+  - Walkers pass through one another where they share the middle line (persons 140 and 1352 were drawn 7 cm apart at a bridge's foot), since nobody overtakes or waits behind a slower walker.
+  - On `main`, walkable streets run 17.1 km more than 1.5 m inside drawn buildings, on 1,412 edges. Most of it is simplified street lines across blocks; one edge runs 102 m inside a building. `test/walk-net.test.ts` stops the class from growing.
 
 Excluded: Work Unit 2's timing gates (that unit's own work); the size of the simulated population, which leaves Piazza San Marco with about twenty people at midday (raising it changes the economy's results and the frame budget, so it needs the owner's decision); new runtime dependencies; save files; mobile.
 
@@ -68,6 +82,13 @@ Airport's method: a study script in `tools/studies/` measures, from the app's ow
   - **Clusters.** Four clusters met the touched set, written from the diff before the results were seen. An independent reviewer read the raw snapshots and an instrumented run that only logs, and ruled that none is a deadlock the fixes created.
   - **Rejected.** Queue priority at the junction, inner stop lines, and local gondola tours (design document, section 8).
   - **Mutation proof.** The rio-mouth test in `test/marine.test.ts` fails with only the San Zaccaria change applied.
+- [x] R1 review, rounds 0 and 1 (`reviews/`).
+  - **F0 (round 0).** The bridge join's links through buildings. Accepted in part; repaired, then held back to R2 (see Scope).
+  - **F1 (round 1).** The depth measure took the first of overlapping footprints. Accepted and fixed, with a unit test.
+  - **What R1 keeps.** The measure (`tools/osm/lib/footprint-depth.ts`) and the ratchet in `test/walk-net.test.ts`. Red proof: one more link through a building fails it.
+  - **The sweep's crowd check** (`tools/visual/sweep.mjs`).
+    - The old floor of 1,200 people on foot at 13:30 counted people drawn in the street while they were indoors, 1,694 in all.
+    - With them indoors, 1,085 remain. So the crowd layer must now account for exactly the simulation's count of people out of doors (`peopleOnStreet` in the page's state), and the floor is 900.
 - [ ] Owner's question, not blocking: the tide's mean sea level is the 1999-2008 mean (+0.26 m); the 2023 tables' +0.33 m would also be defensible and would flood the Piazza on some clear spring days.
 - [ ] R1 pinned results re-derived, gates, captures, review; merge after Work Unit 2.
 - [ ] R2, R3, R4, each from its study.
