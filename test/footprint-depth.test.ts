@@ -1,6 +1,6 @@
-// The depth of a point inside building footprints, as the street builder's bridge-landing join and the test of how far
-// walkable streets run inside buildings both measure it (tools/osm/lib/footprint-depth.ts). Review round 1 of Work Unit
-// 3 found both taking the first footprint that contains the point, so a point barely inside one footprint and deep
+// The depth of a point inside building footprints (tools/osm/lib/footprint-depth.ts), as the test of how far walkable
+// streets run inside buildings measures it. Review round 1 of Work Unit 3 found the measure, and the bridge-landing
+// join's repair, taking the first footprint that contains the point, so a point barely inside one footprint and deep
 // inside an overlapping one passed as nearly outside.
 import { describe, expect, it } from 'vitest';
 import { footprintDepth } from '../tools/osm/lib/footprint-depth.ts';

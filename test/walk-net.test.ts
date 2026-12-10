@@ -10,15 +10,14 @@ import { deepInBuildings } from './helpers/walk-buildings.ts';
 
 /** How far walkable streets run deep inside drawn buildings (`test/helpers/walk-buildings.ts`: more than 1.5 m inside
  *  the deepest footprint containing the point, sampled every 0.25 m), pinned on the generated data. `main` before Work
- *  Unit 3 already had 17,104 m on 1,412 edges, mostly simplified street lines across blocks (recorded in
- *  docs/work/3_venice-life-realism/plan.md). The bridge-landing join in `tools/osm/streets.ts` added links cut through
- *  buildings: 17,951 m on 1,476 edges until review round 0 of Work Unit 3 found it. With the join preferring clear
- *  links, it is 17,616 m on 1,452 edges. (Round 1 found the measure taking the first footprint containing a point
- *  instead of the deepest; corrected, it counts 3.5 m more on the same data, hence the pin of 17,617 m rather than the
- *  17,613 m first pinned.) A change that makes walkers cross more of the buildings fails here. When a fix lowers these
- *  numbers, lower the pins with it; never raise them without a recorded reason. */
-const DEEP_IN_BUILDINGS_MAX_M = 17_617;
-const DEEP_IN_BUILDINGS_MAX_EDGES = 1_452;
+ *  Unit 3 already had 17,104 m on 1,412 edges, mostly simplified street lines across blocks. The bridge-landing join in
+ *  `tools/osm/streets.ts` adds links cut through buildings, which review round 0 of Work Unit 3 found (F0): 17,951 m on
+ *  1,476 edges, the pins. A repair that makes the join prefer links clear of buildings brings it to 17,616 m on 1,452
+ *  edges; it is held back to R2 with the class itself (docs/work/3_venice-life-realism/plan.md). A change that makes
+ *  walkers cross more of the buildings fails here. When a fix lowers these numbers, lower the pins with it; never raise
+ *  them without a recorded reason. */
+const DEEP_IN_BUILDINGS_MAX_M = 17_952;
+const DEEP_IN_BUILDINGS_MAX_EDGES = 1_476;
 
 /** A side of a crossing "joins its bank" when, without the bridge, it still reaches at least this many nodes. Chosen
  *  from the data: with the fix, every joined side reaches at least 93 nodes while the dead ends left reach at most

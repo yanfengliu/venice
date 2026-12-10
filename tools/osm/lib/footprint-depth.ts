@@ -1,8 +1,10 @@
-// How deep a point lies inside drawn building footprints, for the street builder and for the test that measures how far
-// walkable streets run inside buildings, so the two cannot disagree. The depth is the largest, over every footprint
-// that contains the point (outside its courtyards), of the point's distance to the nearest ring of that footprint, and
-// 0 outside every footprint. Footprints may overlap, so the deepest counts: a point 0.4 m inside one footprint and 3 m
-// inside another lies 3 m inside a building (review round 1 of Work Unit 3 found the first containing footprint used).
+// How deep a point lies inside drawn building footprints. The test of how far walkable streets run inside buildings
+// measures with it (test/helpers/walk-buildings.ts), and the street builder's bridge-landing join is to test its links
+// with it when the repair held back to R2 lands (docs/work/3_venice-life-realism/plan.md), so the two agree; it lives
+// here, beside the builder, for that. The depth is the largest, over every footprint that contains the point (outside
+// its courtyards), of the point's distance to the nearest ring of that footprint, and 0 outside every footprint.
+// Footprints may overlap, so the deepest counts: a point 0.4 m inside one footprint and 3 m inside another lies 3 m
+// inside a building (review round 1 of Work Unit 3 found the first containing footprint used).
 import { pointInFlatRing } from '../../../src/shared/geo.ts';
 
 export interface Footprint {
