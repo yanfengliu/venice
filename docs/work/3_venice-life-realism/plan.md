@@ -3,7 +3,7 @@
 Status: active
 Owner: Claude Code session (main agent)
 Created: 2026-12-09
-Updated: 2026-12-10
+Updated: 2026-12-11
 
 ## Problem and outcome
 
@@ -18,7 +18,7 @@ Outcome: each such thing is found by a study, fixed in the simulation or the ren
 Included, in milestones each merged to `main`:
 
 - **R1 Crowds, bridges and water.** Walking pace and height per person; standing places for anyone who stops (visiting a campo, waiting for a boat, a porter between jobs), kept apart across neighbouring nodes and off bridges; people indoors not drawn; a turn rate; keeping to one side of the street, on the paving, and to the middle of bridges; campi drawing visitors and residents as they really do; porters indoors at night. Delegated within R1: every bridge joined to the streets at both ends (`tools/osm/`, regenerated data); tide, boat wakes and gondola speed (`src/sim/water/`, `src/sim/marine/`).
-- **R2 Boats.** Chosen from a boat study in the same way (boarding over the pontoon, riders aboard, how boats turn, gondola routes, the night vaporetto service, moored boats). Carried over from R1: gondolas rowing at 1.0 to 1.4 m/s (commit `57fe33d` on branch `water-realism`, held because it reopens the marine jam class: a launch boxed in at its stand for over 180 s at seeds 7 and 53, two gondolas at one stand blocking each other's launch at seed 42); boats that turn in place within a second and swing into a moored gondola.
+- **R2 Boats.** Chosen from a boat study in the same way (boarding over the pontoon, riders aboard, how boats turn, gondola routes, the night vaporetto service, moored boats). Carried over from R1: gondolas rowing at 1.0 to 1.4 m/s (below); boats that turn in place within a second and swing into a moored gondola.
   - **Boat traffic that locks up.** Found in R1, and the first item of R2.
     - On `main`, 15 of 44 held-out days (seeds 1 to 13 and 20 to 51, without 42) lock up somewhere, by the measure in section 8 of the design document. With R1 it is also 15 of 44.
     - The sites:
@@ -31,6 +31,11 @@ Included, in milestones each merged to `main`:
     - The 24-hour test cannot see this. Its maxima are per episode and reset when a craft creeps. A gondola that falls back to docked after 90 s at a rio mouth drops its wait uncounted. And three seeds is too few at this rate.
     - R2 starts with a gate that counts lock-ups by merged span over a fixed set of days (the R1 probe, its results and the search log are in the ignored `artifacts/wu3-r1-boat-liveness/` of the primary checkout), shown red on a known deadlock, then fixes the sites.
     - A lead: gondolas that wait for fares at their stand, as real ones do. Keeping gondola tours local cleared two lock-ups in R1 but deadlocked two gondolas leaving one stand.
+  - **Gondolas rowing at 1.0 to 1.4 m/s, held back from R1.**
+    - **The change.** A gondola's top speed (`maxSpeedMs` in `src/sim/config.ts`) goes from 2.05 to 1.4 m/s, and the separate 1.55 m/s cap on gondolas in a rio, in the cruising-speed step of `src/sim/marine/marine.ts`, goes with it, since 1.4 is under it. A new test checks the class speed and an hour of rowing on the Grand Canal, main canals and rii: top speed, median and 98 % of steady rowing within 1.0 to 1.4 m/s, and no wake. On the tree of 2026-12-09 it cut the 24-hour soak's wake energy from 2,350,555 to 592,807 and its wake erosion from EUR 32,039 to 7,687.
+    - **Where it is.** Only here. It was commit `57fe33d` on branch `water-realism`, which was deleted on 2026-12-11 at the owner's request (only `main` is kept), so redo it from this description.
+    - **Why it is held back.** Merged with `main` at `28a521f` and retested on 2026-12-11, it fails seven checks besides the 27 pinned checksums and digests that any change to the day moves: at the 11:30 opening a boat waits 71,566 s against the 180 s limit; a docked launch is blocked 17,374 s at seed 7 and 199 s at seed 42; seed 53 has 10 collisions and seed 19 one sub-tick hull overlap; the node 230 gondola turned back at the rio mouth is never freed; and in the 24-hour soak a boat holds a berth 61 m from its pontoon against 8.5 m. By the lessons' rule these may be classes `main` already has on other days, moved onto the test days, so census them before blaming the change.
+    - **When it lands.** After the lock-up fix, with the pinned checksums re-pinned once.
   - **The bridge join's building repair, held back from R1** (review finding F0, `reviews/0_implementation.md` and `reviews/1_implementation.md`).
     - **The defect.** R1's join adds 75 walkable links that cut through drawn buildings; one runs 42 m inside a single building.
     - **The repair.** It makes the join prefer links clear of buildings: `8d9158b`, with the measure corrected in `f5facfd`. 36 links still pass through a building, where no clear one exists within 45 m.
