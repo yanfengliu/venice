@@ -54,7 +54,7 @@ The designated coordinator reads `../fleet/docs/skills/coordinator.md` before pl
 
 ## Gates
 
-`npm run typecheck` · `npm test` · `npm run build` · `npm run audit` before every code commit; `npm test` includes the day-long marine, pedestrian and economic soak tests, conservation laws, determinism and the tracked-file size limits. After a change to anything drawn or clicked, `npm run visual` writes full-resolution captures under `artifacts/visual/` (inspect them), measures running GPU frame rates at peak load and drives every control through real input (`tools/visual/controls.mjs`). After a change to `docs/work/`, run `node ../fleet/scripts/work-docs.mjs check --repo .` from the primary checkout.
+`npm run typecheck` · `npm test` · `npm run build` · `npm run audit` before pushing or delivering (on intermediate code commits, run `npm run typecheck` and affected tests, noting skipped soak and audit gates in the commit message); `npm test` includes the day-long marine, pedestrian and economic soak tests, conservation laws, determinism and the tracked-file size limits. After a change to anything drawn or clicked, `npm run visual` writes full-resolution captures under `artifacts/visual/` (inspect them), measures running GPU frame rates at peak load and drives every control through real input (`tools/visual/controls.mjs`). After a change to `docs/work/`, run `node ../fleet/scripts/work-docs.mjs check --repo .` from the primary checkout.
 
 ## Invariants & boundaries
 
